@@ -1,4 +1,3 @@
-import type { Model } from "@microsoft/copilot-sdk";
 import {
   type ModelCapabilities,
   ProviderDriverKind,
@@ -27,6 +26,7 @@ import {
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import type * as FileSystem from "effect/FileSystem";
@@ -38,13 +38,14 @@ import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 
 import type { GitHubCopilotSettings } from "../settings.ts";
 import {
-  COPILOT_FUSION_TIERS,
   copilotLaunchCommand,
-  isCopilotFusionModel,
+  isCopilotAutoModel,
   isWindowsShim,
   makeCopilotSdkClient,
+  visibleCopilotAutoTiers,
   type CopilotSdkClient,
   type CopilotSdkCommand,
+  type CopilotSdkModelCatalog,
   type CopilotSdkQuotaResult,
 } from "./copilotSdkRuntime.ts";
 
@@ -56,21 +57,8 @@ class GitHubCopilotProbeError extends Schema.TaggedError<GitHubCopilotProbeError
 const DRIVER_KIND = ProviderDriverKind.make("githubCopilot");
 const PRESENTATION = { displayName: "GitHub Copilot" } as const;
 const EMPTY_CAPABILITIES: ModelCapabilities = createModelCapabilities({ optionDescriptors: [] });
-const FUSION_TIER_DESCRIPTOR = buildSelectOptionDescriptor({
-  id: "fusion_tier",
-  label: "Fusion Tier",
-  options: COPILOT_FUSION_TIERS.map((tier) => ({
-    value: tier.value,
-    label: tier.name,
-  })),
-});
 const BUILT_IN_MODELS: ReadonlyArray<ServerProviderModel> = [
-  {
-    slug: "auto",
-    name: "Auto",
-    isCustom: false,
-    capabilities: createModelCapabilities({ optionDescriptors: [FUSION_TIER_DESCRIPTOR] }),
-  },
+  { slug: "auto", name: "Auto", isCustom: false, capabilities: EMPTY_CAPABILITIES },
 ];
 const VERSION_PROBE_TIMEOUT_MS = 10_000;
 const LOGIN_HINT = "Run `copilot login`.";
@@ -102,6 +90,12 @@ function quotaLabel(key: string): string {
   );
 }
 
+function monthlyWindowDurationMins(resetsAt: DateTime.Utc): number | undefined {
+  const start = DateTime.subtract(resetsAt, { months: 1 });
+  const mins = Math.round(Duration.toMillis(DateTime.distance(start, resetsAt)) / 60_000);
+  return mins > 0 ? mins : undefined;
+}
+
 export function gitHubCopilotUsageLimits(
   quota: CopilotSdkQuotaResult,
   checkedAt: string,
@@ -109,25 +103,42 @@ export function gitHubCopilotUsageLimits(
   const windows: Array<ServerProviderUsageWindow> = [];
   for (const [id, entry] of Object.entries(quota.quotaSnapshots)) {
     if (entry === undefined || entry.isUnlimitedEntitlement) continue;
-    const resetsAt =
-      entry.resetDate !== undefined && !Number.isNaN(Date.parse(entry.resetDate))
-        ? entry.resetDate
-        : undefined;
+    const resetDate =
+      entry.resetDate === undefined ? Option.none() : DateTime.make(entry.resetDate);
+    const resetsAt = Option.isSome(resetDate) ? DateTime.formatIso(resetDate.value) : undefined;
+    const windowDurationMins = Option.isSome(resetDate)
+      ? monthlyWindowDurationMins(resetDate.value)
+      : undefined;
     windows.push({
       id,
       kind: "monthly",
       label: quotaLabel(id),
       usedPercent: clampPercent(Math.round((100 - entry.remainingPercentage) * 100) / 100),
       ...(resetsAt === undefined ? {} : { resetsAt }),
+      ...(windowDurationMins === undefined ? {} : { windowDurationMins }),
     });
   }
   return makeUsageLimits({ checkedAt, windows });
 }
 
 export function gitHubCopilotModels(
-  models: ReadonlyArray<Model>,
+  catalog: CopilotSdkModelCatalog,
 ): ReadonlyArray<ServerProviderModel> {
-  return models.flatMap((model) => {
+  const autoTiers = visibleCopilotAutoTiers(catalog.auto);
+  const autoTierDescriptor =
+    autoTiers.length === 0
+      ? undefined
+      : buildSelectOptionDescriptor({
+          id: "auto_tier",
+          label: "Tier",
+          options: autoTiers.map((tier) => ({
+            value: tier.id,
+            label: tier.displayName,
+            description: tier.description,
+            isDefault: tier.id === catalog.auto?.defaultTier,
+          })),
+        });
+  return catalog.models.flatMap((model) => {
     if (model.policy !== undefined && model.policy.state !== "enabled") return [];
     const efforts = model.supportedReasoningEfforts ?? [];
     const optionDescriptors = [
@@ -144,7 +155,9 @@ export function gitHubCopilotModels(
               })),
             }),
           ]),
-      ...(isCopilotFusionModel(model.id) ? [FUSION_TIER_DESCRIPTOR] : []),
+      ...(isCopilotAutoModel(model.id) && autoTierDescriptor !== undefined
+        ? [autoTierDescriptor]
+        : []),
     ];
     return [
       {
@@ -243,7 +256,14 @@ export const readGitHubCopilotAccount = (client: CopilotSdkClient) => {
   return probe(async () => {
     await client.start();
     const auth = await client.authStatus();
-    if (!auth.isAuthenticated) return { auth, models: [], commands: [], quota: undefined };
+    if (!auth.isAuthenticated) {
+      return {
+        auth,
+        models: { models: [] } as CopilotSdkModelCatalog,
+        commands: [],
+        quota: undefined,
+      };
+    }
     const [models, commands, quota] = await Promise.all([
       client.listModels(),
       client.serverCommands(),

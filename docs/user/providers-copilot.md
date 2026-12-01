@@ -28,10 +28,10 @@ reads the reason and carries on.
 In Plan mode, Copilot's plan appears as a proposal and it waits for you. Choose **Implement** to run
 it, or send feedback to refine it.
 
-## Reasoning and Fusion tier
+## Reasoning and Auto tiers
 
-Models that support reasoning show a **Reasoning** level in the model picker. Selecting **Auto** or
-**Copilot Fusion** exposes a **Fusion Tier** selector (`Standard`, `High`, `Max`).
+Models that support reasoning show a **Reasoning** level in the model picker. Selecting **Auto**
+(or **Copilot Fusion**) exposes any routing tiers advertised by the Copilot CLI for your account.
 
 ## Account quota and usage statistics
 

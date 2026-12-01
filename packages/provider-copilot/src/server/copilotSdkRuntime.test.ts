@@ -44,6 +44,7 @@ import {
   makeCopilotSdkRuntime,
   type CopilotSdkClient,
   type CopilotSdkCommandResult,
+  type CopilotSdkModelCatalog,
   type CopilotSdkSession,
 } from "./copilotSdkRuntime.ts";
 
@@ -64,9 +65,10 @@ function makeFakes() {
   let sessionConfig: Parameters<CopilotSdkClient["createSession"]>[0] | undefined;
   let commandResult: CopilotSdkCommandResult = { kind: "text", text: "Session Usage" };
   let models: ReadonlyArray<Model> = [];
+  let auto: CopilotSdkModelCatalog["auto"];
   let currentModelId = "model-a";
   let currentEffort: string | undefined = "medium";
-  let currentFusionTier: string | undefined;
+  let currentAutoTier: string | undefined;
   const session: CopilotSdkSession = {
     sessionId: "session-1",
     on: (handler) => {
@@ -87,7 +89,7 @@ function makeFakes() {
     currentModel: async () => ({
       modelId: currentModelId,
       ...(currentEffort === undefined ? {} : { reasoningEffort: currentEffort }),
-      ...(currentFusionTier === undefined ? {} : { fusionTier: currentFusionTier }),
+      ...(currentAutoTier === undefined ? {} : { autoTier: currentAutoTier }),
     }),
     switchModel: async (modelId) => {
       currentModelId = modelId;
@@ -96,9 +98,9 @@ function makeFakes() {
     setReasoningEffort: async (reasoningEffort) => {
       calls.push(`effort:${reasoningEffort}`);
     },
-    setFusionTier: async (tier) => {
-      currentFusionTier = tier;
-      calls.push(`fusion:${tier}`);
+    setAutoTier: async (tier) => {
+      currentAutoTier = tier;
+      calls.push(`autoTier:${tier}`);
     },
     setMode: async () => undefined,
     setApproveAll: async () => undefined,
@@ -133,7 +135,7 @@ function makeFakes() {
     authStatus: async () => ({ isAuthenticated: true }),
     getQuota: async () => ({ quotaSnapshots: {} }),
     serverCommands: async () => [],
-    listModels: async () => models,
+    listModels: async () => ({ models: [...models], ...(auto === undefined ? {} : { auto }) }),
     createSession: async (config) => {
       sessionConfig = config;
       return session;
@@ -179,12 +181,14 @@ function makeFakes() {
       next: ReadonlyArray<Model>,
       effort: string | undefined,
       modelId = "model-a",
-      fusionTier?: string,
+      autoTier?: string,
+      nextAuto?: CopilotSdkModelCatalog["auto"],
     ) => {
       models = next;
+      auto = nextAuto;
       currentModelId = modelId;
       currentEffort = effort;
-      currentFusionTier = fusionTier;
+      currentAutoTier = autoTier;
     },
   };
 }
@@ -648,12 +652,32 @@ it.effect("applies a reasoning level when Copilot reports no current one", () =>
 it.effect("appends T3 system instructions and exposes Fusion tier on auto/fusion models", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();
-    fakes.setModels(
-      [{ id: "fusion", name: "Copilot Fusion" } as Model],
-      undefined,
-      "fusion",
-      "high",
-    );
+    fakes.setModels([{ id: "auto", name: "Auto" } as Model], undefined, "auto", "hydrafusion", {
+      defaultTier: "balance",
+      tiers: [
+        {
+          id: "balance",
+          displayName: "Standard",
+          description: "Balanced routing",
+          type: "fusion",
+          status: { enabled: true, pickerVisible: true },
+        },
+        {
+          id: "hydrafusion",
+          displayName: "High",
+          description: "Higher capability",
+          type: "fusion",
+          status: { enabled: true, pickerVisible: true },
+        },
+        {
+          id: "hydrafusion-max",
+          displayName: "Max",
+          description: "Maximum quality",
+          type: "fusion",
+          status: { enabled: true, pickerVisible: true },
+        },
+      ],
+    });
     const runtime = yield* makeCopilotSdkRuntime({
       cwd: "/repo",
       client: fakes.client,
@@ -666,11 +690,11 @@ it.effect("appends T3 system instructions and exposes Fusion tier on auto/fusion
       content: "Follow T3 instructions.",
     });
     const options = yield* runtime.getConfigOptions;
-    const fusionOption = options.find((option) => option.id === "fusion_tier");
-    assert.strictEqual(fusionOption?.type, "select");
-    assert.strictEqual(fusionOption?.currentValue, "high");
-    yield* runtime.setConfigOption("fusion_tier", "max");
-    assert.include(fakes.calls, "fusion:max");
+    const tierOption = options.find((option) => option.id === "auto_tier");
+    assert.strictEqual(tierOption?.type, "select");
+    assert.strictEqual(tierOption?.currentValue, "hydrafusion");
+    yield* runtime.setConfigOption("auto_tier", "hydrafusion-max");
+    assert.include(fakes.calls, "autoTier:hydrafusion-max");
   }).pipe(Effect.scoped),
 );
 

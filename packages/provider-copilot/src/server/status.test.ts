@@ -7,7 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
-import type { CopilotSdkClient } from "./copilotSdkRuntime.ts";
+import { resolveQuotaResetDate, type CopilotSdkClient } from "./copilotSdkRuntime.ts";
 import {
   gitHubCopilotAuth,
   gitHubCopilotModels,
@@ -19,27 +19,75 @@ import {
 const model = (overrides: Partial<Model>) =>
   ({ id: "m", name: "M", capabilities: {}, ...overrides }) as Model;
 
-it("lists only usable models, each with its own reasoning levels and Fusion tier", () => {
-  const models = gitHubCopilotModels([
-    model({
-      id: "fast",
-      name: "Fast",
-      supportedReasoningEfforts: ["low", "high"],
-      defaultReasoningEffort: "high",
-    }),
-    model({ id: "fusion", name: "Copilot Fusion" }),
-    model({ id: "plain", name: "Plain" }),
-    model({ id: "blocked", policy: { state: "disabled", terms: "" } }),
-  ]);
+it("lists only usable models, each with its own reasoning levels and advertised Auto tiers", () => {
+  const models = gitHubCopilotModels({
+    models: [
+      model({
+        id: "fast",
+        name: "Fast",
+        supportedReasoningEfforts: ["low", "high"],
+        defaultReasoningEffort: "high",
+      }),
+      model({ id: "auto", name: "Auto" }),
+      model({ id: "plain", name: "Plain" }),
+      model({ id: "blocked", policy: { state: "disabled", terms: "" } }),
+    ],
+    auto: {
+      defaultTier: "balance",
+      tiers: [
+        {
+          id: "balance",
+          displayName: "Standard",
+          description: "Balanced routing",
+          type: "fusion",
+          status: { enabled: true, pickerVisible: true },
+        },
+        {
+          id: "hydrafusion",
+          displayName: "High",
+          description: "Higher capability",
+          type: "fusion",
+          status: { enabled: true },
+        },
+        {
+          id: "hidden",
+          displayName: "Hidden",
+          description: "Not shown in picker",
+          type: "fusion",
+          status: { enabled: true, pickerVisible: false },
+        },
+        {
+          id: "disabled",
+          displayName: "Disabled",
+          description: "Unavailable",
+          type: "fusion",
+          status: { enabled: false, pickerVisible: true },
+        },
+      ],
+    },
+  });
 
   assert.deepEqual(
     models.map((entry) => entry.slug),
-    ["fast", "fusion", "plain"],
+    ["fast", "auto", "plain"],
   );
   const [descriptor] = models[0]?.capabilities?.optionDescriptors ?? [];
   assert.strictEqual(descriptor?.id, "reasoning_effort");
-  const [fusionDescriptor] = models[1]?.capabilities?.optionDescriptors ?? [];
-  assert.strictEqual(fusionDescriptor?.id, "fusion_tier");
+  const [autoTierDescriptor] = models[1]?.capabilities?.optionDescriptors ?? [];
+  assert.strictEqual(autoTierDescriptor?.id, "auto_tier");
+  assert.deepEqual(
+    autoTierDescriptor?.type === "select"
+      ? autoTierDescriptor.options.map((option) => ({
+          id: option.id,
+          label: option.label,
+          isDefault: option.isDefault ?? false,
+        }))
+      : [],
+    [
+      { id: "balance", label: "Standard", isDefault: true },
+      { id: "hydrafusion", label: "High", isDefault: false },
+    ],
+  );
   assert.deepEqual(models[2]?.capabilities?.optionDescriptors, []);
 });
 
@@ -78,8 +126,30 @@ it("maps finite Copilot quota snapshots and skips unlimited entitlements", () =>
       label: "Premium requests",
       usedPercent: 25,
       resetsAt: "2026-12-01T00:00:00.000Z",
+      windowDurationMins: 30 * 24 * 60,
     },
   ]);
+});
+
+it("recovers account quota reset date when getQuota leaks snapshot timestamp_utc", () => {
+  assert.strictEqual(
+    resolveQuotaResetDate({
+      entryResetDate: "2026-12-01T09:53:31.770Z",
+      snapshotTimestamp: "2026-12-01T09:53:31.770Z",
+      accountResetDate: "2027-01-01T00:00:00.000Z",
+      nowMs: Date.parse("2026-12-01T09:57:00.000Z"),
+    }),
+    "2027-01-01T00:00:00.000Z",
+  );
+  assert.strictEqual(
+    resolveQuotaResetDate({
+      entryResetDate: "2026-12-08T00:00:00.000Z",
+      snapshotTimestamp: "2026-12-01T09:53:31.770Z",
+      accountResetDate: "2027-01-01T00:00:00.000Z",
+      nowMs: Date.parse("2026-12-01T09:57:00.000Z"),
+    }),
+    "2026-12-08T00:00:00.000Z",
+  );
 });
 
 it("keeps one /compact, since T3 runs compaction itself", () => {

@@ -2,7 +2,6 @@ import {
   CopilotClient,
   RuntimeConnection,
   type CopilotSession,
-  type FusionTier,
   type MCPServerConfig,
   type Model,
   type PermissionRequest,
@@ -18,6 +17,7 @@ import * as NodeFS from "node:fs";
 import type { AcpSessionRuntimeOptions } from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -76,20 +76,20 @@ const REASONING_DESCRIPTIONS: Record<string, string> = {
   high: "More thorough reasoning; slower responses.",
 };
 
-export const COPILOT_FUSION_TIERS: ReadonlyArray<{
-  readonly value: FusionTier;
-  readonly name: string;
-  readonly description: string;
-}> = [
-  { value: "standard", name: "Standard", description: "Balanced Copilot Fusion routing." },
-  { value: "high", name: "High", description: "Higher capability Copilot Fusion routing." },
-  { value: "max", name: "Max", description: "Maximum quality Copilot Fusion routing." },
-];
+export const isCopilotAutoModel = (modelId: string) => modelId === "auto" || modelId === "fusion";
 
-export const isCopilotFusionModel = (modelId: string) => modelId === "auto" || modelId === "fusion";
+export const visibleCopilotAutoTiers = (
+  auto: CopilotSdkModelCatalog["auto"],
+): ReadonlyArray<CopilotSdkAutoTier> =>
+  (auto?.tiers ?? []).filter((tier) => tier.status.enabled && tier.status.pickerVisible !== false);
 
-const isCopilotFusionTier = (value: string): value is FusionTier =>
-  value === "standard" || value === "high" || value === "max";
+const currentAutoTier = (
+  current: { readonly autoTier?: string; readonly pendingAutoTier?: string | null },
+  auto: CopilotSdkModelCatalog["auto"],
+) =>
+  current.pendingAutoTier === null
+    ? auto?.defaultTier
+    : (current.pendingAutoTier ?? current.autoTier ?? auto?.defaultTier);
 
 const makeInitializeResult = (
   carriesSystemInstructions: boolean,
@@ -141,11 +141,12 @@ export interface CopilotSdkSession {
   readonly currentModel: () => Promise<{
     readonly modelId?: string;
     readonly reasoningEffort?: string;
-    readonly fusionTier?: string;
+    readonly autoTier?: string;
+    readonly pendingAutoTier?: string | null;
   }>;
   readonly switchModel: (modelId: string) => Promise<void>;
   readonly setReasoningEffort: (effort: string) => Promise<void>;
-  readonly setFusionTier: (fusionTier: FusionTier) => Promise<void>;
+  readonly setAutoTier: (autoTier: string) => Promise<void>;
   readonly setMode: (mode: SdkMode) => Promise<void>;
   readonly setApproveAll: (enabled: boolean) => Promise<void>;
   readonly history: () => Promise<ReadonlyArray<SessionEvent>>;
@@ -193,6 +194,9 @@ export type CopilotSdkQuotaResult = Awaited<
   ReturnType<CopilotClient["rpc"]["account"]["getQuota"]>
 >;
 
+export type CopilotSdkModelCatalog = Awaited<ReturnType<CopilotClient["rpc"]["models"]["list"]>>;
+export type CopilotSdkAutoTier = NonNullable<CopilotSdkModelCatalog["auto"]>["tiers"][number];
+
 type CopilotSdkSessionConfig = Pick<
   SessionOptionsBase,
   | "clientName"
@@ -214,7 +218,7 @@ export interface CopilotSdkClient {
   }>;
   readonly getQuota: () => Promise<CopilotSdkQuotaResult>;
   readonly serverCommands: () => Promise<ReadonlyArray<CopilotSdkCommand>>;
-  readonly listModels: () => Promise<ReadonlyArray<Model>>;
+  readonly listModels: () => Promise<CopilotSdkModelCatalog>;
   readonly createSession: (config: CopilotSdkSessionConfig) => Promise<CopilotSdkSession>;
   readonly resumeSession: (
     sessionId: string,
@@ -256,8 +260,8 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
     setReasoningEffort: async (reasoningEffort) => {
       await session.rpc.model.setReasoningEffort({ reasoningEffort });
     },
-    setFusionTier: async (fusionTier) => {
-      await session.setFusionTier(fusionTier);
+    setAutoTier: async (autoTier) => {
+      await session.setAutoTier(autoTier);
     },
     setMode: async (mode) => {
       await session.rpc.mode.set({ mode });
@@ -464,6 +468,25 @@ export const copilotLaunchCommand = Effect.fnUntraced(function* (command: string
     : command;
 });
 
+export function resolveQuotaResetDate(input: {
+  readonly entryResetDate: string | undefined;
+  readonly snapshotTimestamp: string | undefined;
+  readonly accountResetDate: string | undefined;
+  readonly nowMs?: number;
+}): string | undefined {
+  const { entryResetDate, snapshotTimestamp, accountResetDate } = input;
+  if (!accountResetDate) return entryResetDate;
+  const entryMs = entryResetDate === undefined ? Number.NaN : Date.parse(entryResetDate);
+  const accountMs = Date.parse(accountResetDate);
+  const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
+  // Copilot CLI 1.0.117 maps `timestamp_utc` into `account.getQuota().resetDate`.
+  const isStaleOrSnapshot =
+    !Number.isFinite(entryMs) ||
+    entryResetDate === snapshotTimestamp ||
+    (Number.isFinite(accountMs) && entryMs <= nowMs && accountMs > nowMs);
+  return isStaleOrSnapshot ? accountResetDate : entryResetDate;
+}
+
 export function makeCopilotSdkClient(input: {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
@@ -483,9 +506,32 @@ export function makeCopilotSdkClient(input: {
     start: () => client.start(),
     ping: () => client.ping(),
     authStatus: () => client.getAuthStatus(),
-    getQuota: () => client.rpc.account.getQuota({}),
+    getQuota: async () => {
+      const [quota, currentAuth] = await Promise.all([
+        client.rpc.account.getQuota({}),
+        client.rpc.account.getCurrentAuth().catch(() => undefined),
+      ]);
+      const authInfo = currentAuth?.authInfo;
+      const copilotUser =
+        authInfo !== undefined && "copilotUser" in authInfo ? authInfo.copilotUser : undefined;
+      const accountResetDate = copilotUser?.quota_reset_date_utc ?? copilotUser?.quota_reset_date;
+      if (!accountResetDate) return quota;
+      const quotaSnapshots = Object.fromEntries(
+        Object.entries(quota.quotaSnapshots).map(([id, entry]) => {
+          if (entry === undefined) return [id, entry];
+          const snapshotTimestamp = copilotUser?.quota_snapshots?.[id]?.timestamp_utc;
+          const resetDate = resolveQuotaResetDate({
+            entryResetDate: entry.resetDate,
+            snapshotTimestamp,
+            accountResetDate,
+          });
+          return [id, resetDate === undefined ? entry : { ...entry, resetDate }];
+        }),
+      );
+      return { ...quota, quotaSnapshots };
+    },
     serverCommands: async () => (await client.rpc.commands.list()).commands,
-    listModels: () => client.listModels(),
+    listModels: () => client.rpc.models.list({}),
     createSession: async (config) => wrapSession(await client.createSession(config)),
     resumeSession: async (sessionId, config) =>
       wrapSession(await client.resumeSession(sessionId, config)),
@@ -959,14 +1005,16 @@ export function copilotPermissionDecision(
 
 function copilotSdkConfigOptions(input: {
   readonly models: ReadonlyArray<Model>;
+  readonly auto: CopilotSdkModelCatalog["auto"];
   readonly modeId: string;
   readonly modelId: string;
   readonly reasoningEffort: string | undefined;
-  readonly fusionTier: string | undefined;
+  readonly autoTier: string | undefined;
   readonly allowAll: boolean;
 }): ReadonlyArray<AcpSchema.SessionConfigOption> {
   const efforts =
     input.models.find((model) => model.id === input.modelId)?.supportedReasoningEfforts ?? [];
+  const autoTiers = isCopilotAutoModel(input.modelId) ? visibleCopilotAutoTiers(input.auto) : [];
   return [
     {
       type: "select",
@@ -1012,22 +1060,22 @@ function copilotSdkConfigOptions(input: {
             })),
           },
         ]),
-    ...(isCopilotFusionModel(input.modelId)
-      ? [
+    ...(autoTiers.length === 0
+      ? []
+      : [
           {
             type: "select" as const,
-            id: "fusion_tier",
-            name: "Fusion Tier",
-            description: "Copilot Fusion routing preference for Auto and Fusion models.",
-            currentValue: input.fusionTier ?? "",
-            options: COPILOT_FUSION_TIERS.map((tier) => ({
-              value: tier.value,
-              name: tier.name,
-              description: tier.description,
+            id: "auto_tier",
+            name: "Tier",
+            description: "Routing preference advertised by the model provider.",
+            currentValue: input.autoTier ?? input.auto?.defaultTier ?? "",
+            options: autoTiers.map((tier) => ({
+              value: tier.id,
+              name: tier.displayName,
+              ...(tier.description ? { description: tier.description } : {}),
             })),
           },
-        ]
-      : []),
+        ]),
     {
       type: "select",
       id: "allow_all",
@@ -1182,10 +1230,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
 
   let session: CopilotSdkSession | undefined;
   let models: ReadonlyArray<Model> = [];
+  let auto: CopilotSdkModelCatalog["auto"];
   let modeId: string = `${MODE_URL}agent`;
   let modelId = "";
   let reasoningEffort: string | undefined;
-  let fusionTier: string | undefined;
+  let autoTier: string | undefined;
   let allowAll = false;
   let activePrompt: ActivePrompt | undefined;
   // True while the main agent works. Interrupting after it finished loses the queued message.
@@ -1223,7 +1272,15 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   const publishConfig = Effect.suspend(() =>
     SubscriptionRef.set(
       configOptions,
-      copilotSdkConfigOptions({ models, modeId, modelId, reasoningEffort, fusionTier, allowAll }),
+      copilotSdkConfigOptions({
+        models,
+        auto,
+        modeId,
+        modelId,
+        reasoningEffort,
+        autoTier,
+        allowAll,
+      }),
     ),
   );
 
@@ -1297,7 +1354,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           reasoningEffort =
             current.value.reasoningEffort ??
             models.find((candidate) => candidate.id === modelId)?.defaultReasoningEffort;
-          fusionTier = current.value.fusionTier;
+          autoTier = currentAutoTier(current.value, auto);
           yield* publishConfig;
         }
       }
@@ -1478,7 +1535,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     modelId = current.modelId ?? models[0]?.id ?? "";
     const model = models.find((candidate) => candidate.id === modelId);
     reasoningEffort = current.reasoningEffort ?? model?.defaultReasoningEffort;
-    fusionTier = current.fusionTier;
+    autoTier = currentAutoTier(current, auto);
     yield* publishConfig;
     yield* refreshCommands.pipe(Effect.ignore);
     const result = {
@@ -1505,7 +1562,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           )
         : cause;
     }
-    models = await client.listModels();
+    const catalog = await client.listModels();
+    models = catalog.models;
+    auto = catalog.auto;
   });
 
   const resume = Effect.fnUntraced(function* (
@@ -1577,11 +1636,18 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         yield* sdk(method, () => active.setReasoningEffort(text));
         reasoningEffort = text;
         break;
-      case "fusion_tier":
-        if (!isCopilotFusionTier(text)) return yield* unsupported(`fusion_tier ${text}`);
-        yield* sdk(method, () => active.setFusionTier(text));
-        fusionTier = text;
+      case "auto_tier": {
+        const tiers = visibleCopilotAutoTiers(auto);
+        if (
+          configOptionsInput?.allowUnlistedValue !== true &&
+          !tiers.some((tier) => tier.id === text)
+        ) {
+          return yield* unsupported(`auto_tier ${text}`);
+        }
+        yield* sdk(method, () => active.setAutoTier(text));
+        autoTier = text;
         break;
+      }
       case "allow_all":
         yield* sdk(method, () => active.setApproveAll(text === "on"));
         allowAll = text === "on";
