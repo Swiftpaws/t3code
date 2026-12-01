@@ -7,7 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
-import { resolveQuotaResetDate, type CopilotSdkClient } from "./copilotSdkRuntime.ts";
+import { resolveQuotaResetDate, type CopilotSdkClient } from "./copilotSdkClient.ts";
 import {
   gitHubCopilotAuth,
   gitHubCopilotModels,

@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { unknownRecord } from "@t3tools/provider-acp/server/clientPolicy";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   parseTimestampMs,
@@ -31,12 +32,6 @@ const CopilotScanState = Schema.Struct({
 });
 
 type CopilotScanStateType = typeof CopilotScanState.Type;
-
-function record(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
 
 const nonEmptyString = (value: unknown) =>
   typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
@@ -94,17 +89,18 @@ function parseShutdownRecord(
   // Sessions that already wrote per-call usage records do not need cumulative shutdown summaries.
   if (state.hasPerCallRecords) return [];
   const metrics =
-    record(data.modelMetrics) ?? record(record(data.accountingSnapshot)?.modelMetrics);
+    unknownRecord(data.modelMetrics) ??
+    unknownRecord(unknownRecord(data.accountingSnapshot)?.modelMetrics);
   if (metrics === undefined) return [];
   const records: Array<UsageRecord> = [];
   const entryId = nonEmptyString(entry.id) ?? "";
   const nextShutdownTotals = { ...state.shutdownTotals };
   for (const [model, rawMetric] of Object.entries(metrics)) {
-    const metric = record(rawMetric);
-    const usage = record(metric?.usage);
+    const metric = unknownRecord(rawMetric);
+    const usage = unknownRecord(metric?.usage);
     if (usage === undefined) continue;
     const cumulative = totalsFromCopilotUsage(usage);
-    const calls = tokenCount(record(metric?.requests)?.count);
+    const calls = tokenCount(unknownRecord(metric?.requests)?.count);
     const previous = state.shutdownTotals[model];
     nextShutdownTotals[model] = { ...cumulative, calls };
     // A resumed session's shutdown totals grow monotonically across restarts; emit only the delta.
@@ -143,10 +139,10 @@ function parseShutdownRecord(
 }
 
 function parseRecord(parsed: unknown, state: CopilotScanStateType): readonly UsageRecord[] {
-  const entry = record(parsed);
+  const entry = unknownRecord(parsed);
   if (entry === undefined) return [];
   const type = entry.type;
-  const data = record(entry.data);
+  const data = unknownRecord(entry.data);
   if (data === undefined) return [];
   if (type === "session.start") {
     const sessionId = nonEmptyString(data.sessionId);
@@ -156,7 +152,7 @@ function parseRecord(parsed: unknown, state: CopilotScanStateType): readonly Usa
   const timestampMs = parseTimestampMs(entry.timestamp);
   if (timestampMs === null) return [];
   if (type === "session.usage_record") {
-    const usage = record(data.usage);
+    const usage = unknownRecord(data.usage);
     return usage === undefined ? [] : parsePerCallRecord(entry, data, state, timestampMs, usage);
   }
   if (type === "assistant.usage") {

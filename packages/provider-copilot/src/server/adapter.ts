@@ -40,19 +40,19 @@ import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/node
 import { resolveCommandPath } from "@t3tools/shared/shell";
 
 import { GitHubCopilotSettings } from "../settings.ts";
-import type { CopilotSdkMcpAppRequest } from "./copilotSdkRuntime.ts";
+import { copilotLaunchCommand, makeCopilotSdkClient } from "./copilotSdkClient.ts";
 import {
-  compactCopilotSdkSession,
   copilotSdkCarriesSystemInstructions,
   copilotSdkClosesAssistantMessage,
   copilotSdkForkFromTurn,
   copilotSdkMcpAppDocument,
   copilotSdkProposedPlan,
+} from "./copilotSdkEvents.ts";
+import {
+  compactCopilotSdkSession,
+  copilotSdkMcpAppControls,
   copilotSdkSteering,
-  copilotLaunchCommand,
-  makeCopilotSdkClient,
   makeCopilotSdkRuntime,
-  requestCopilotSdkMcpApp,
   rollbackCopilotSdkSession,
   stopCopilotSdkTask,
 } from "./copilotSdkRuntime.ts";
@@ -85,30 +85,29 @@ const GitHubCopilotProviderCapabilitiesV2 = {
 function makeCopilotSdkMcpApps(
   runtime: () => AcpSessionRuntime.AcpSessionRuntime["Service"],
 ): ProviderAdapter.ProviderAdapterV2McpApps {
-  const request = (payload: CopilotSdkMcpAppRequest) =>
-    requestCopilotSdkMcpApp(runtime(), payload).pipe(
+  const run = <A>(
+    operation: string,
+    call: (
+      mcpApps: Effect.Success<ReturnType<typeof copilotSdkMcpAppControls>>,
+    ) => Effect.Effect<A, AcpErrors.AcpError>,
+  ) =>
+    copilotSdkMcpAppControls(runtime()).pipe(
+      Effect.flatMap(call),
       Effect.mapError(
         (cause) =>
           new ProviderAdapter.ProviderAdapterProtocolError({
             driver: GITHUB_COPILOT_PROVIDER,
-            detail: `Copilot MCP App ${payload.operation} request failed`,
+            detail: `Copilot MCP App ${operation} request failed`,
             cause,
           }),
       ),
     );
   return {
-    listTools: ({ server }) =>
-      request({ operation: "listTools", server }).pipe(
-        Effect.map((tools) => tools as ReadonlyArray<ProviderAdapter.ProviderAdapterV2McpTool>),
-      ),
+    listTools: ({ server }) => run("listTools", (mcpApps) => mcpApps.listTools(server)),
     callTool: ({ server, tool, arguments: toolArguments }) =>
-      request({ operation: "callTool", server, tool, arguments: toolArguments }).pipe(
-        Effect.map((result) => result as ProviderAdapter.ProviderAdapterV2McpCallToolResult),
-      ),
+      run("callTool", (mcpApps) => mcpApps.callTool({ server, tool, arguments: toolArguments })),
     readResource: ({ server, uri }) =>
-      request({ operation: "readResource", server, uri }).pipe(
-        Effect.map((result) => result as { readonly contents: ReadonlyArray<unknown> }),
-      ),
+      run("readResource", (mcpApps) => mcpApps.readResource({ server, uri })),
   };
 }
 

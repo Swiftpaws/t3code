@@ -1,5 +1,6 @@
 import type { ProviderInteractionMode } from "@t3tools/contracts";
 import type { McpToolExposureMode } from "./mcpSession.ts";
+import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "./runtimeInstructions.ts";
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 export const t3CodeOrchestrationSections = (nativeSubagents = true): ReadonlyArray<string> => [
@@ -100,6 +101,9 @@ export function t3SessionSystemInstructions(input: {
     if (input.toolExposure === "deferred-proxy") {
       sections.push(T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS);
     }
+  }
+  if (input.includePullRequestLinking === true) {
+    sections.push(PULL_REQUEST_LINKING_INSTRUCTIONS);
   }
   return sections.length > 0 ? sections.join("\n\n") : undefined;
 }

@@ -144,10 +144,7 @@ import {
   t3SessionSystemInstructions,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
-import {
-  buildRuntimeInstructions,
-  PULL_REQUEST_LINKING_INSTRUCTIONS,
-} from "@t3tools/provider-core/server/runtimeInstructions";
+import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -2543,6 +2540,11 @@ type AcpCarryoverSubagents = {
   readonly subagents: ReadonlyArray<ActiveAcpSubagent>;
 };
 
+type PendingApprovalResolution = {
+  readonly decision: ProviderApprovalDecision;
+  readonly feedback?: string;
+};
+
 type PendingRuntimeRequest = {
   readonly generation: number;
   readonly nativeResponseAcknowledgement: Deferred.Deferred<void, EffectAcpErrors.AcpError>;
@@ -2554,7 +2556,7 @@ type PendingRuntimeRequest = {
 } & (
   | {
       readonly type: "approval";
-      readonly decision: Deferred.Deferred<ProviderApprovalDecision>;
+      readonly decision: Deferred.Deferred<PendingApprovalResolution>;
     }
   | {
       readonly type: "user_input";
@@ -2860,7 +2862,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const activeTurn = yield* Ref.make<ActiveAcpTurn | null>(null);
         // Keyed by the agent's steer id; an injection can arrive before its send returns.
         const steerInjections = new Map<string, Deferred.Deferred<void>>();
-        const approvalFeedback = new Map<string, string>();
         const steerInjection = (steerId: string) => {
           const existing = steerInjections.get(steerId);
           if (existing !== undefined) return existing;
@@ -3662,18 +3663,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           onTermination: AcpAdapterV2RuntimeInput["onTermination"] = () =>
             handleRuntimeTerminationAtGeneration(runtimeGeneration),
         ): AcpAdapterV2RuntimeInput => {
-          const systemInstructions = [
+          const systemInstructions =
             t3SessionSystemInstructions({
               hasT3Mcp: mcpContext.hasT3Mcp,
               hasDeviceTools: mcpContext.hasDeviceTools,
               ...(mcpContext.toolExposure === undefined
                 ? {}
                 : { toolExposure: mcpContext.toolExposure }),
-            }),
-            PULL_REQUEST_LINKING_INSTRUCTIONS,
-          ]
-            .filter((section): section is string => section !== undefined && section.length > 0)
-            .join("\n\n");
+              includePullRequestLinking: true,
+            }) ?? "";
           return {
             cwd: input.runtimePolicy.cwd ?? process.cwd(),
             runtimePolicy: input.runtimePolicy,
@@ -7699,7 +7697,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             providerTurnId: context.providerTurnId,
             nativeRequestId,
           });
-          const decision = yield* Deferred.make<ProviderApprovalDecision>();
+          const decision = yield* Deferred.make<PendingApprovalResolution>();
           const nativeResponseAcknowledgement = yield* Deferred.make<
             void,
             EffectAcpErrors.AcpError
@@ -8015,7 +8013,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (request) =>
               Effect.gen(function* () {
                 const cancelled = yield* request.type === "approval"
-                  ? Deferred.succeed(request.decision, "cancel")
+                  ? Deferred.succeed(request.decision, { decision: "cancel" })
                   : Deferred.succeed(request.answers, null);
                 if (!cancelled) return;
 
@@ -8824,7 +8822,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 transportRequestId: pendingTransportRequestId,
               } = admitted.value.pending;
               const parsedPermission = parsePermissionRequest(params);
-              const answered = yield* Deferred.await(pendingDecision).pipe(
+              const { decision: answered, feedback } = yield* Deferred.await(pendingDecision).pipe(
                 Effect.ensuring(
                   runRuntimeCallbackAtGeneration(
                     handlerGeneration,
@@ -8853,8 +8851,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   turnKey: String(context.providerTurnId),
                 });
               }
-              const feedback = approvalFeedback.get(String(requestId));
-              approvalFeedback.delete(String(requestId));
               const response = (() => {
                 if (decision === "cancel") {
                   return { outcome: { outcome: "cancelled" } } as const;
@@ -11543,7 +11539,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               requests,
               (request) =>
                 request.type === "approval"
-                  ? Deferred.succeed(request.decision, "cancel").pipe(Effect.ignore)
+                  ? Deferred.succeed(request.decision, { decision: "cancel" }).pipe(Effect.ignore)
                   : Deferred.succeed(request.answers, null).pipe(Effect.ignore),
               { discard: true },
             );
@@ -12342,14 +12338,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             driver,
                             detail: `ACP approval request ${requestInput.requestId} requires a decision`,
                           })
-                        : yield* Effect.suspend(() => {
-                            if (requestInput.feedback !== undefined) {
-                              approvalFeedback.set(
-                                String(requestInput.requestId),
-                                requestInput.feedback,
-                              );
-                            }
-                            return Deferred.succeed(pending.decision, requestInput.decision!);
+                        : yield* Deferred.succeed(pending.decision, {
+                            decision: requestInput.decision,
+                            ...(requestInput.feedback === undefined
+                              ? {}
+                              : { feedback: requestInput.feedback }),
                           });
                   if (!settled) {
                     return yield* new ProviderAdapter.ProviderAdapterProtocolError({

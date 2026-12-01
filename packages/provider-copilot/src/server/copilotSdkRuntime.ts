@@ -1,23 +1,14 @@
-import {
-  CopilotClient,
-  RuntimeConnection,
-  type CopilotSession,
-  type MCPServerConfig,
-  type Model,
-  type PermissionRequest,
-  type PermissionRequestResult,
-  type SessionEvent,
-  type SessionOptionsBase,
+import type {
+  Model,
+  PermissionRequestResult,
+  SessionEvent,
+  SessionOptionsBase,
 } from "@microsoft/copilot-sdk";
-// @effect-diagnostics-next-line nodeBuiltinImport:off - The SDK calls its hooks outside any Effect runtime.
-import * as NodeFSP from "node:fs/promises";
-// @effect-diagnostics-next-line nodeBuiltinImport:off - The SDK client is built synchronously, outside any Effect runtime.
-import * as NodeFS from "node:fs";
 
 import type { AcpSessionRuntimeOptions } from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as DateTime from "effect/DateTime";
+import { unknownRecord } from "@t3tools/provider-acp/server/clientPolicy";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -31,1149 +22,63 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import type * as AcpSchema from "effect-acp/compat";
 import * as AcpErrors from "effect-acp/errors";
 
-const COPILOT_META_KEY = "github.com/copilot";
-const COPILOT_SESSION_EVENT = "github.com/copilot/sessionEvent";
-export const COPILOT_SDK_STEER_METHOD = "t3/copilot/steer";
-export const COPILOT_SDK_COMPACT_METHOD = "t3/copilot/compact";
-export const COPILOT_SDK_ROLLBACK_METHOD = "t3/copilot/rollback";
-export const COPILOT_SDK_MCP_APP_METHOD = "t3/copilot/mcp-app";
-export const COPILOT_SDK_STOP_TASK_METHOD = "t3/copilot/stop-task";
-const PLAN_TOOL_CALL_PREFIX = "copilot-plan:";
-const PLAN_DECLINED_FEEDBACK =
-  "T3 Code is showing this plan to the user. Stop now and wait for their decision.";
+import {
+  ACP_MODES,
+  ACP_MODE_BY_SDK_MODE,
+  DEFAULT_ACP_MODE_ID,
+  sdkModeForAcpMode,
+  type CopilotSdkClient,
+  type CopilotSdkCommand,
+  type CopilotSdkModelCatalog,
+  type CopilotSdkSession,
+  type CopilotSdkSessionConfig,
+} from "./copilotSdkClient.ts";
+import {
+  COPILOT_SESSION_EVENT,
+  FORK_EVENT_META_KEY,
+  FORWARDED_SESSION_EVENTS,
+  PERMISSION_OPTIONS,
+  PLAN_DECLINED_FEEDBACK,
+  copilotCommandResultText,
+  copilotPermissionDecision,
+  copilotPermissionToolCall,
+  copilotSdkConfigOptions,
+  copilotSdkForkBoundary,
+  copilotSdkHistoryMessage,
+  copilotSdkInjectedSteerId,
+  copilotSdkMcpServers,
+  copilotSdkPrompt,
+  copilotSlashCommand,
+  currentAutoTier,
+  makeCopilotSdkEventTranslator,
+  makeInitializeResult,
+  stringField,
+  visibleCopilotAutoTiers,
+} from "./copilotSdkEvents.ts";
 
-const MODE_URL = "https://agentclientprotocol.com/protocol/session-modes#";
-const SDK_MODE_BY_ACP_MODE = {
-  [`${MODE_URL}agent`]: "interactive",
-  [`${MODE_URL}plan`]: "plan",
-  [`${MODE_URL}autopilot`]: "autopilot",
-} as const;
-type AcpModeId = keyof typeof SDK_MODE_BY_ACP_MODE;
-type SdkMode = (typeof SDK_MODE_BY_ACP_MODE)[AcpModeId];
-
-const ACP_MODES = [
-  {
-    id: `${MODE_URL}agent`,
-    name: "Agent",
-    description: "Default agent mode for conversational interactions",
-  },
-  {
-    id: `${MODE_URL}plan`,
-    name: "Plan",
-    description: "Plan mode for creating and executing multi-step plans",
-  },
-  {
-    id: `${MODE_URL}autopilot`,
-    name: "Autopilot",
-    description:
-      "Autonomous mode that enables allow-all and runs until task completion without user interaction (experimental)",
-  },
-] as const;
-
-const REASONING_DESCRIPTIONS: Record<string, string> = {
-  low: "Minimal reasoning before responding.",
-  medium: "Balanced reasoning and speed.",
-  high: "More thorough reasoning; slower responses.",
-};
-
-export const isCopilotAutoModel = (modelId: string) => modelId === "auto" || modelId === "fusion";
-
-export const visibleCopilotAutoTiers = (
-  auto: CopilotSdkModelCatalog["auto"],
-): ReadonlyArray<CopilotSdkAutoTier> =>
-  (auto?.tiers ?? []).filter((tier) => tier.status.enabled && tier.status.pickerVisible !== false);
-
-const currentAutoTier = (
-  current: { readonly autoTier?: string; readonly pendingAutoTier?: string | null },
-  auto: CopilotSdkModelCatalog["auto"],
-) =>
-  current.pendingAutoTier === null
-    ? auto?.defaultTier
-    : (current.pendingAutoTier ?? current.autoTier ?? auto?.defaultTier);
-
-const makeInitializeResult = (
-  carriesSystemInstructions: boolean,
-): AcpSchema.InitializeResponse => ({
-  ...INITIALIZE_RESULT,
-  ...(carriesSystemInstructions
-    ? { _meta: { [COPILOT_META_KEY]: { carriesSystemInstructions: true } } }
-    : {}),
-});
-
-export function copilotSdkCarriesSystemInstructions(
-  initializeResult: AcpSchema.InitializeResponse,
-): boolean {
-  return (
-    record(record(initializeResult._meta)?.[COPILOT_META_KEY])?.carriesSystemInstructions === true
-  );
-}
-
-// The SDK exposes no connection-closed hook, so a dead runtime would otherwise hang the prompt.
 const CONNECTION_WATCHDOG_INTERVAL = Duration.seconds(10);
 const CONNECTION_PING_TIMEOUT = Duration.seconds(30);
 const STOP_TIMEOUT = Duration.seconds(10);
 
-const INITIALIZE_RESULT = {
-  protocolVersion: 1,
-  agentCapabilities: {
-    loadSession: true,
-    mcpCapabilities: { http: true, sse: true },
-    promptCapabilities: { image: true, audio: false, embeddedContext: true },
-    sessionCapabilities: { close: {}, fork: {}, list: {} },
-  },
-  agentInfo: { name: "Copilot", title: "Copilot", version: "sdk" },
-  authMethods: [],
-} satisfies AcpSchema.InitializeResponse;
+const ignoreHandler = () => Effect.void;
 
-export interface CopilotSdkSession {
-  readonly sessionId: string;
-  readonly on: (handler: (event: SessionEvent) => void) => () => void;
-  readonly send: (options: {
-    readonly prompt: string;
-    readonly attachments?: ReadonlyArray<{
-      readonly type: "blob";
-      readonly data: string;
-      readonly mimeType: string;
-    }>;
-  }) => Promise<string>;
-  readonly abort: () => Promise<void>;
-  readonly interruptMainTurn: (flushQueued: boolean) => Promise<void>;
-  readonly currentModel: () => Promise<{
-    readonly modelId?: string;
-    readonly reasoningEffort?: string;
-    readonly autoTier?: string;
-    readonly pendingAutoTier?: string | null;
-  }>;
-  readonly switchModel: (modelId: string) => Promise<void>;
-  readonly setReasoningEffort: (effort: string) => Promise<void>;
-  readonly setAutoTier: (autoTier: string) => Promise<void>;
-  readonly setMode: (mode: SdkMode) => Promise<void>;
-  readonly setApproveAll: (enabled: boolean) => Promise<void>;
-  readonly history: () => Promise<ReadonlyArray<SessionEvent>>;
-  readonly disconnect: () => Promise<void>;
-  readonly compact: () => Promise<{ readonly success: boolean }>;
-  /** Removes this event and everything after it. */
-  readonly truncate: (eventId: string) => Promise<void>;
-  readonly commands: () => Promise<ReadonlyArray<CopilotSdkCommand>>;
-  readonly invokeCommand: (
-    name: string,
-    input: string | undefined,
-  ) => Promise<CopilotSdkCommandResult>;
-  /** Copilot cancels by agent id, while T3 holds the id of the tool call that started the agent. */
-  readonly cancelTask: (toolCallId: string) => Promise<boolean>;
-  readonly mcpAppTools: (server: string) => Promise<ReadonlyArray<Record<string, unknown>>>;
-  readonly callMcpAppTool: (input: {
-    readonly server: string;
-    readonly tool: string;
-    readonly arguments: Record<string, unknown>;
-  }) => Promise<unknown>;
-  readonly readMcpAppResource: (server: string, uri: string) => Promise<unknown>;
-}
-
-export type CopilotSdkMcpAppRequest =
-  | { readonly operation: "listTools"; readonly server: string }
-  | {
-      readonly operation: "callTool";
-      readonly server: string;
-      readonly tool: string;
-      readonly arguments: Record<string, unknown>;
-    }
-  | { readonly operation: "readResource"; readonly server: string; readonly uri: string };
-
-export interface CopilotSdkCommand {
-  readonly name: string;
-  readonly description: string;
-  readonly input?: { readonly hint: string };
-}
-
-export type CopilotSdkCommandResult = Awaited<
-  ReturnType<CopilotSession["rpc"]["commands"]["invoke"]>
->;
-
-export type CopilotSdkQuotaResult = Awaited<
-  ReturnType<CopilotClient["rpc"]["account"]["getQuota"]>
->;
-
-export type CopilotSdkModelCatalog = Awaited<ReturnType<CopilotClient["rpc"]["models"]["list"]>>;
-export type CopilotSdkAutoTier = NonNullable<CopilotSdkModelCatalog["auto"]>["tiers"][number];
-
-type CopilotSdkSessionConfig = Pick<
-  SessionOptionsBase,
-  | "clientName"
-  | "workingDirectory"
-  | "systemMessage"
-  | "events"
-  | "mcp"
-  | "tools"
-  | "permissions"
-  | "interaction"
->;
-
-export interface CopilotSdkClient {
-  readonly start: () => Promise<void>;
-  readonly ping: () => Promise<unknown>;
-  readonly authStatus: () => Promise<{
-    readonly isAuthenticated: boolean;
-    readonly login?: string;
-  }>;
-  readonly getQuota: () => Promise<CopilotSdkQuotaResult>;
-  readonly serverCommands: () => Promise<ReadonlyArray<CopilotSdkCommand>>;
-  readonly listModels: () => Promise<CopilotSdkModelCatalog>;
-  readonly createSession: (config: CopilotSdkSessionConfig) => Promise<CopilotSdkSession>;
-  readonly resumeSession: (
-    sessionId: string,
-    config: CopilotSdkSessionConfig,
-  ) => Promise<CopilotSdkSession>;
-  readonly fork: (sessionId: string, toEventId: string | undefined) => Promise<string>;
-  /** A session's saved events, without resuming it. */
-  readonly sessionHistory: (sessionId: string) => Promise<ReadonlyArray<SessionEvent>>;
-  /** One prompt in a throwaway session with no tools, removed afterwards to keep history clean. */
-  readonly generateText: (input: {
-    readonly cwd: string;
-    readonly model: string;
-    readonly prompt: string;
-    readonly timeoutMs: number;
-    /** Lets the model read the checkout, limited by `copilotInvestigationToolDecision`. */
-    readonly investigate?: boolean;
-  }) => Promise<string>;
-  readonly stop: () => Promise<unknown>;
-  readonly forceStop: () => Promise<void>;
-}
-
-function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>>) {
-  return {
-    sessionId: session.sessionId,
-    on: (handler) => session.on(handler),
-    send: (options) =>
-      session.send({
-        prompt: options.prompt,
-        ...(options.attachments === undefined ? {} : { attachments: [...options.attachments] }),
-      }),
-    abort: () => session.abort(),
-    interruptMainTurn: async (flushQueued) => {
-      await session.rpc.interruptMainTurn({ flushQueued });
-    },
-    currentModel: () => session.rpc.model.getCurrent(),
-    switchModel: async (modelId) => {
-      await session.rpc.model.switchTo({ modelId });
-    },
-    setReasoningEffort: async (reasoningEffort) => {
-      await session.rpc.model.setReasoningEffort({ reasoningEffort });
-    },
-    setAutoTier: async (autoTier) => {
-      await session.setAutoTier(autoTier);
-    },
-    setMode: async (mode) => {
-      await session.rpc.mode.set({ mode });
-    },
-    setApproveAll: async (enabled) => {
-      await session.rpc.permissions.setApproveAll({ enabled });
-    },
-    history: () => session.getEvents(),
-    disconnect: () => session.disconnect(),
-    compact: () => session.rpc.history.compact({ trigger: "manual" }),
-    truncate: async (eventId) => {
-      await session.rpc.history.truncate({ eventId });
-    },
-    commands: async () => (await session.rpc.commands.list()).commands,
-    invokeCommand: (name, input) =>
-      session.rpc.commands.invoke({ name, ...(input === undefined ? {} : { input }) }),
-    mcpAppTools: async (serverName) =>
-      (await session.rpc.mcp.apps.listTools({ serverName, originServerName: serverName })).tools,
-    callMcpAppTool: ({ server, tool, arguments: toolArguments }) =>
-      session.rpc.mcp.apps.callTool({
-        serverName: server,
-        toolName: tool,
-        arguments: toolArguments as Record<string, never>,
-        originServerName: server,
-      }),
-    readMcpAppResource: (serverName, uri) => session.rpc.mcp.apps.readResource({ serverName, uri }),
-    cancelTask: async (toolCallId) => {
-      const { tasks } = await session.rpc.tasks.list();
-      const task = tasks.find(
-        (candidate) => "toolCallId" in candidate && candidate.toolCallId === toolCallId,
-      );
-      if (task === undefined) return false;
-      return (await session.rpc.tasks.cancel({ id: task.id })).cancelled;
-    },
-  } satisfies CopilotSdkSession;
-}
-
-const INVESTIGATION_TOOLS = ["view", "grep", "glob", "bash"];
-const READ_ONLY_GIT_COMMAND = /^git (?:diff|log|show)(?: [\w./:@^~=+,%-]+)*$/;
-// An allow list: git has too many options that write or read files, and new ones keep arriving.
-const SAFE_GIT_OPTION =
-  /^(?:--|-p|-s|-n\d*|-\d+|-U\d+|-w|--patch|--no-patch|--stat|--numstat|--shortstat|--summary|--name-only|--name-status|--oneline|--(?:format|pretty)=[\w%:.,+-]*|--max-count=\d+|--unified=\d+|--diff-filter=[A-Za-z]+|--reverse|--no-merges|--first-parent|--follow|--cached|--staged|--no-color|--no-renames)$/;
-const INVESTIGATION_FEEDBACK =
-  "Read-only: only plain git diff, git log, and git show run, with common options and no pipes, and only files in this checkout can be read.";
-
-// `git diff` compares files anywhere once a path leaves the checkout, even without `--no-index`.
-const staysInCheckout = (word: string) =>
-  !/^(?:[/~]|[A-Za-z]:)/.test(word) && !word.split("/").includes("..");
-
-const isReadOnlyGitCommand = (command: string) =>
-  READ_ONLY_GIT_COMMAND.test(command) &&
-  command
-    .split(" ")
-    .slice(2)
-    .every((word) => (word.startsWith("-") ? SAFE_GIT_OPTION.test(word) : staysInCheckout(word)));
-
-// Any other text argument counts as a path, so an argument we have not seen fails closed.
-const NON_PATH_TOOL_ARGS = new Set(["pattern", "glob", "output_mode", "type", "description"]);
-
-const isCheckoutPattern = (pattern: string) =>
-  !pattern.includes("..") && !/(?:^|[{,])\s*[/~]/.test(pattern);
-
-/** A change request can add a symlink out of the checkout, so its real path has to be inside. */
-async function resolvesInsideDirectory(
-  directory: string,
-  path: string,
-  resolvePath: (path: string) => Promise<string>,
-) {
-  if (!isInsideDirectory(directory, path)) return false;
-  try {
-    const [root, target] = await Promise.all([
-      resolvePath(directory),
-      resolvePath(path.startsWith("/") ? path : `${directory}/${path}`),
-    ]);
-    return isInsideDirectory(root, target);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * The enforcement point: Copilot runs commands it considers read-only, `git diff --output`
- * included, without a permission request, but this hook sees every tool call.
- */
-export async function copilotInvestigationToolDecision(
-  input: { readonly toolName: string; readonly toolArgs: unknown },
-  cwd: string,
-  resolvePath: (path: string) => Promise<string> = NodeFSP.realpath,
-) {
-  const args = record(input.toolArgs);
-  const glob = stringField(args, input.toolName === "glob" ? "pattern" : "glob");
-  const paths = Object.entries(args ?? {}).flatMap(([name, value]) =>
-    NON_PATH_TOOL_ARGS.has(name) ? [] : [value].flat().filter((item) => typeof item === "string"),
-  );
-  const allowed =
-    input.toolName === "bash"
-      ? isReadOnlyGitCommand(stringField(args, "command") ?? "")
-      : INVESTIGATION_TOOLS.includes(input.toolName) &&
-        (glob === undefined || isCheckoutPattern(glob)) &&
-        (
-          await Promise.all(paths.map((path) => resolvesInsideDirectory(cwd, path, resolvePath)))
-        ).every(Boolean);
-  return allowed
-    ? ({ permissionDecision: "allow" } as const)
-    : ({ permissionDecision: "deny", permissionDecisionReason: INVESTIGATION_FEEDBACK } as const);
-}
-
-/** Second line behind the hook, for anything that still asks. */
-export function copilotInvestigationDecision(
-  request: PermissionRequest,
-  cwd: string,
-): PermissionRequestResult {
-  const allowed =
-    request.kind === "read"
-      ? isInsideDirectory(cwd, request.resolvedPath ?? request.path)
-      : request.kind === "shell" &&
-        !request.hasWriteFileRedirection &&
-        isReadOnlyGitCommand(request.fullCommandText);
-  return allowed ? { kind: "approve-once" } : { kind: "reject", feedback: INVESTIGATION_FEEDBACK };
-}
-
-function isInsideDirectory(directory: string, path: string) {
-  const absolute = path.startsWith("/") ? path : `${directory}/${path}`;
-  return (
-    (absolute === directory || absolute.startsWith(`${directory}/`)) &&
-    !absolute.split("/").includes("..")
-  );
-}
-
-export async function generateCopilotText(
-  client: Pick<CopilotClient, "start" | "createSession" | "deleteSession" | "stop">,
-  input: {
-    readonly cwd: string;
-    readonly model: string;
-    readonly prompt: string;
-    readonly timeoutMs: number;
-    readonly investigate?: boolean;
-  },
-) {
-  try {
-    await client.start();
-    const session = await client.createSession({
-      model: input.model,
-      workingDirectory: input.cwd,
-      tools: { availableTools: input.investigate === true ? INVESTIGATION_TOOLS : [] },
-      permissions: {
-        onRequest: (request) =>
-          input.investigate === true
-            ? copilotInvestigationDecision(request, input.cwd)
-            : { kind: "reject" },
-      },
-      ...(input.investigate === true
-        ? {
-            hooks: {
-              handlers: {
-                onPreToolUse: (tool) => copilotInvestigationToolDecision(tool, input.cwd),
-              },
-            },
-          }
-        : {}),
-    });
-    try {
-      return (await session.sendAndWait(input.prompt, input.timeoutMs))?.data.content ?? "";
-    } finally {
-      await session.disconnect().catch(() => undefined);
-      await client.deleteSession(session.sessionId).catch(() => undefined);
-    }
-  } finally {
-    await client.stop();
-  }
-}
-
-function definedEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(env).flatMap(([key, value]) => (value === undefined ? [] : [[key, value]])),
-  );
-}
-
-export const isWindowsShim = (command: string) => /\.(?:cmd|bat|ps1)$/i.test(command);
-
-/** The SDK starts the CLI without a shell, so npm's shim has to become the binary behind it. */
-export function copilotWindowsExecutable(
-  command: string,
-  arch: string,
-  exists: (path: string) => boolean = NodeFS.existsSync,
-) {
-  if (!isWindowsShim(command)) return command;
-  const directory = command.slice(0, Math.max(command.lastIndexOf("\\"), command.lastIndexOf("/")));
-  // Global npm puts the shim next to `node_modules`; a project install puts it in `.bin`.
-  const packageRoot = /\.bin$/i.test(directory)
-    ? directory.replace(/[\\/][^\\/]+$/, "")
-    : `${directory}\\node_modules`;
-  const binary = `@github\\copilot-win32-${arch}\\copilot.exe`;
-  return (
-    [`${packageRoot}\\@github\\copilot\\node_modules\\${binary}`, `${packageRoot}\\${binary}`].find(
-      exists,
-    ) ?? command
-  );
-}
-
-export const copilotLaunchCommand = Effect.fnUntraced(function* (command: string) {
-  return (yield* HostProcess.Platform) === "win32"
-    ? copilotWindowsExecutable(command, yield* HostProcess.Architecture)
-    : command;
-});
-
-export function resolveQuotaResetDate(input: {
-  readonly entryResetDate: string | undefined;
-  readonly snapshotTimestamp: string | undefined;
-  readonly accountResetDate: string | undefined;
-  readonly nowMs?: number;
-}): string | undefined {
-  const { entryResetDate, snapshotTimestamp, accountResetDate } = input;
-  if (!accountResetDate) return entryResetDate;
-  const entryMs = entryResetDate === undefined ? Number.NaN : Date.parse(entryResetDate);
-  const accountMs = Date.parse(accountResetDate);
-  const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
-  // Copilot CLI 1.0.117 maps `timestamp_utc` into `account.getQuota().resetDate`.
-  const isStaleOrSnapshot =
-    !Number.isFinite(entryMs) ||
-    entryResetDate === snapshotTimestamp ||
-    (Number.isFinite(accountMs) && entryMs <= nowMs && accountMs > nowMs);
-  return isStaleOrSnapshot ? accountResetDate : entryResetDate;
-}
-
-export function makeCopilotSdkClient(input: {
-  readonly command: string;
-  readonly args: ReadonlyArray<string>;
-  readonly env: NodeJS.ProcessEnv | undefined;
-}): CopilotSdkClient {
-  const client = new CopilotClient({
-    mode: "coding-agent",
-    runtime: RuntimeConnection.forSpawnedStdio({
-      path: input.command,
-      // The SDK starts the runtime in its own mode; `--acp` would select the wrong protocol.
-      args: input.args.filter((arg) => arg !== "--acp"),
-      // Copilot drops `enableMcpApps` unless this override or its own rollout flag is on.
-      env: { ...definedEnvironment(input.env ?? {}), COPILOT_MCP_APPS: "true" },
-    }),
-  });
-  return {
-    start: () => client.start(),
-    ping: () => client.ping(),
-    authStatus: () => client.getAuthStatus(),
-    getQuota: async () => {
-      const [quota, currentAuth] = await Promise.all([
-        client.rpc.account.getQuota({}),
-        client.rpc.account.getCurrentAuth().catch(() => undefined),
-      ]);
-      const authInfo = currentAuth?.authInfo;
-      const copilotUser =
-        authInfo !== undefined && "copilotUser" in authInfo ? authInfo.copilotUser : undefined;
-      const accountResetDate = copilotUser?.quota_reset_date_utc ?? copilotUser?.quota_reset_date;
-      if (!accountResetDate) return quota;
-      const quotaSnapshots = Object.fromEntries(
-        Object.entries(quota.quotaSnapshots).map(([id, entry]) => {
-          if (entry === undefined) return [id, entry];
-          const snapshotTimestamp = copilotUser?.quota_snapshots?.[id]?.timestamp_utc;
-          const resetDate = resolveQuotaResetDate({
-            entryResetDate: entry.resetDate,
-            snapshotTimestamp,
-            accountResetDate,
-          });
-          return [id, resetDate === undefined ? entry : { ...entry, resetDate }];
-        }),
-      );
-      return { ...quota, quotaSnapshots };
-    },
-    serverCommands: async () => (await client.rpc.commands.list()).commands,
-    listModels: () => client.rpc.models.list({}),
-    createSession: async (config) => wrapSession(await client.createSession(config)),
-    resumeSession: async (sessionId, config) =>
-      wrapSession(await client.resumeSession(sessionId, config)),
-    fork: async (sessionId, toEventId) =>
-      (
-        await client.rpc.sessions.fork({
-          sessionId,
-          ...(toEventId === undefined ? {} : { toEventId }),
-        })
-      ).sessionId,
-    sessionHistory: async (sessionId) => {
-      const events: Array<SessionEvent> = [];
-      let cursor: string | undefined;
-      do {
-        const page = await client.rpc.sessions.readPersistedEvents({
-          sessionId,
-          direction: "forward",
-          max: 1000,
-          ...(cursor === undefined ? {} : { cursor }),
-        });
-        // An expired cursor ends in an empty page, which would pass for the end of the history.
-        if (page.cursorStatus !== "ok") throw new Error(`Copilot session ${sessionId} expired.`);
-        events.push(...page.events);
-        cursor = page.hasMore ? page.cursor : undefined;
-      } while (cursor !== undefined);
-      return events;
-    },
-    generateText: (input) => generateCopilotText(client, input),
-    stop: () => client.stop(),
-    forceStop: () => client.forceStop(),
-  };
-}
-
-const TOOL_KINDS: Record<string, AcpSchema.ToolKind> = {
-  bash: "execute",
-  create: "edit",
-  edit: "edit",
-  fetch_copilot_cli_documentation: "fetch",
-  glob: "search",
-  grep: "search",
-  list_bash: "execute",
-  list_powershell: "execute",
-  powershell: "execute",
-  read_bash: "execute",
-  read_powershell: "execute",
-  stop_bash: "execute",
-  stop_powershell: "execute",
-  str_replace_editor: "edit",
-  view: "read",
-  web_fetch: "fetch",
-  write_bash: "execute",
-};
-
-function record(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-const stringField = (value: Record<string, unknown> | undefined, key: string) =>
-  typeof value?.[key] === "string" ? value[key] : undefined;
-
-interface ToolIdentity {
-  readonly serverId?: string;
-  readonly toolName?: string;
-}
-
-/** `serverId` and `toolName` are the top-level keys ACP tool parsing reads an MCP identity from. */
-function toolMeta(
-  agentId: string | undefined,
-  identity: ToolIdentity | undefined,
-  uiResource?: unknown,
-) {
-  const copilot = {
-    ...(agentId === undefined ? {} : { agentId }),
-    ...(uiResource === undefined ? {} : { uiResource }),
-  };
-  const meta = {
-    ...identity,
-    ...(Object.keys(copilot).length === 0 ? {} : { [COPILOT_META_KEY]: copilot }),
-  } as Record<string, Schema.Json>;
-  return Object.keys(meta).length === 0 ? {} : { _meta: meta };
-}
-
-/** Remembers each tool's input so a completed edit can report the same diff ACP does. */
-export function makeCopilotSdkEventTranslator() {
-  const toolInputs = new Map<string, Record<string, unknown>>();
-  const openMainTools = new Set<string>();
-  const toolIdentities = new Map<string, ToolIdentity>();
-
-  return (event: SessionEvent): ReadonlyArray<AcpSchema.SessionUpdate> => {
-    switch (event.type) {
-      case "assistant.message_delta":
-        return [
-          {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: event.data.deltaContent },
-          },
-        ];
-      case "assistant.reasoning_delta":
-        return [
-          {
-            sessionUpdate: "agent_thought_chunk",
-            content: { type: "text", text: event.data.deltaContent },
-          },
-        ];
-      case "tool.execution_start": {
-        const input = record(event.data.arguments) ?? {};
-        toolInputs.set(event.data.toolCallId, input);
-        if (
-          event.agentId === undefined &&
-          stringField(record(event.data), "parentToolCallId") === undefined
-        ) {
-          openMainTools.add(event.data.toolCallId);
-        }
-        const path = stringField(input, "path");
-        const identity =
-          event.data.mcpServerName === undefined || event.data.mcpToolName === undefined
-            ? undefined
-            : { serverId: event.data.mcpServerName, toolName: event.data.mcpToolName };
-        if (identity !== undefined) toolIdentities.set(event.data.toolCallId, identity);
-        return [
-          {
-            sessionUpdate: "tool_call",
-            toolCallId: event.data.toolCallId,
-            title: stringField(input, "description") ?? event.data.toolTitle ?? event.data.toolName,
-            kind: TOOL_KINDS[event.data.toolName] ?? "other",
-            status: "pending",
-            rawInput: input,
-            ...(path === undefined ? {} : { locations: [{ path }] }),
-            ...toolMeta(event.agentId, identity),
-          },
-        ];
-      }
-      case "tool.shell_output":
-        return [
-          {
-            sessionUpdate: "tool_call_update",
-            toolCallId: event.data.toolCallId,
-            content: [{ type: "content", content: { type: "text", text: event.data.text } }],
-            ...toolMeta(event.agentId, toolIdentities.get(event.data.toolCallId)),
-          },
-        ];
-      case "tool.execution_complete": {
-        const input = toolInputs.get(event.data.toolCallId);
-        toolInputs.delete(event.data.toolCallId);
-        openMainTools.delete(event.data.toolCallId);
-        const path = stringField(input, "path");
-        const newText = stringField(input, "new_str");
-        const identity = toolIdentities.get(event.data.toolCallId);
-        toolIdentities.delete(event.data.toolCallId);
-        // The UI document travels in `_meta` so it never lands in the stored tool output.
-        const { uiResource, ...result } = event.data.result ?? {};
-        const text = event.data.result?.content ?? event.data.error?.message;
-        const content: ReadonlyArray<AcpSchema.ToolCallContent> =
-          event.data.success && path !== undefined && newText !== undefined
-            ? [
-                {
-                  type: "diff",
-                  path,
-                  oldText: stringField(input, "old_str") ?? null,
-                  newText,
-                },
-              ]
-            : text === undefined
-              ? []
-              : [{ type: "content", content: { type: "text", text } }];
-        return [
-          {
-            sessionUpdate: "tool_call_update",
-            toolCallId: event.data.toolCallId,
-            status: event.data.success ? "completed" : "failed",
-            ...(content.length === 0 ? {} : { content: [...content] }),
-            rawOutput: event.data.result === undefined ? (event.data.error ?? null) : result,
-            ...toolMeta(event.agentId, identity, uiResource),
-          },
-        ];
-      }
-      case "exit_plan_mode.requested":
-        return [
-          {
-            sessionUpdate: "tool_call",
-            toolCallId: `${PLAN_TOOL_CALL_PREFIX}${event.data.requestId}`,
-            title: "Plan",
-            kind: "switch_mode",
-            status: "completed",
-            rawInput: { planContent: event.data.planContent, summary: event.data.summary },
-          },
-        ];
-      case "abort": {
-        // Copilot kills the main agent's running tools here and never reports them again.
-        const interrupted = [...openMainTools];
-        openMainTools.clear();
-        return interrupted.map((toolCallId) => {
-          toolInputs.delete(toolCallId);
-          return { sessionUpdate: "tool_call_update", toolCallId, status: "failed" } as const;
-        });
-      }
-      case "session.usage_info":
-        return [
-          {
-            sessionUpdate: "usage_update",
-            used: event.data.currentTokens,
-            size: event.data.tokenLimit,
-          },
-        ];
-      case "session.title_changed":
-        return [{ sessionUpdate: "session_info_update", title: event.data.title }];
-      case "assistant.message":
-        return event.agentId === undefined &&
-          stringField(record(event.data), "parentToolCallId") === undefined
-          ? [
-              {
-                sessionUpdate: "session_info_update",
-                _meta: { [COPILOT_META_KEY]: { assistantMessageComplete: true } },
-              },
-            ]
-          : [];
-      case "user.message":
-        return event.data.messageId === undefined
-          ? []
-          : [
-              {
-                sessionUpdate: "session_info_update",
-                _meta: {
-                  [COPILOT_META_KEY]: { userMessageId: event.data.messageId, eventId: event.id },
-                },
-              },
-            ];
-      default: {
-        // Persisted sessions from older Copilot CLIs may still replay `tool.execution_partial_result`.
-        const raw = record(event);
-        if (raw?.type === "tool.execution_partial_result") {
-          const data = record(raw.data);
-          const toolCallId = stringField(data, "toolCallId");
-          const partialOutput = stringField(data, "partialOutput");
-          if (toolCallId !== undefined && partialOutput !== undefined) {
-            return [
-              {
-                sessionUpdate: "tool_call_update",
-                toolCallId,
-                content: [{ type: "content", content: { type: "text", text: partialOutput } }],
-                ...toolMeta(stringField(raw, "agentId"), toolIdentities.get(toolCallId)),
-              },
-            ];
-          }
-        }
-        return [];
-      }
-    }
-  };
-}
-
-const withoutT3Instructions = (prompt: string) =>
-  prompt.replace(/^<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*/, "");
-
-/** History leaves out streaming deltas, so a replay renders each complete message instead. */
-export function copilotSdkHistoryMessage(event: SessionEvent): AcpSchema.SessionUpdate | undefined {
-  if (event.agentId !== undefined) return undefined;
-  const content = { type: "text", text: "" } as const;
-  switch (event.type) {
-    case "user.message":
-      return {
-        sessionUpdate: "user_message_chunk",
-        content: { ...content, text: withoutT3Instructions(event.data.content) },
-        ...(event.data.messageId === undefined ? {} : { messageId: event.data.messageId }),
-      };
-    case "assistant.message":
-      return stringField(record(event.data), "parentToolCallId") === undefined &&
-        event.data.content.length > 0
-        ? {
-            sessionUpdate: "agent_message_chunk",
-            content: { ...content, text: event.data.content },
-            messageId: event.data.messageId,
-          }
-        : undefined;
-    case "assistant.reasoning":
-      return {
-        sessionUpdate: "agent_thought_chunk",
-        content: { ...content, text: event.data.content },
-        messageId: event.data.reasoningId,
-      };
-    default:
-      return undefined;
-  }
-}
-
-const decodeUserMessageMeta = Schema.decodeUnknownOption(
-  Schema.Struct({
-    [COPILOT_META_KEY]: Schema.Struct({ userMessageId: Schema.String }),
-  }),
-);
-
-export function copilotSdkInjectedSteerId(
-  notification: AcpSchema.SessionNotification,
-): string | undefined {
-  if (notification.update.sessionUpdate !== "session_info_update") return undefined;
-  const decoded = decodeUserMessageMeta(notification.update._meta);
-  return decoded._tag === "Some" ? decoded.value[COPILOT_META_KEY].userMessageId : undefined;
-}
-
-const decodeUserMessageEventMeta = Schema.decodeUnknownOption(
-  Schema.Struct({ [COPILOT_META_KEY]: Schema.Struct({ eventId: Schema.String }) }),
-);
-
-const FORK_EVENT_META_KEY = "copilotForkEventId";
-
-/** `toEventId` is exclusive, so a fork through a turn ends at the following user message. */
-export function copilotSdkForkBoundary(
-  history: ReadonlyArray<Pick<SessionEvent, "id" | "type">>,
-  turnEventId: string,
-): string | undefined {
-  const start = history.findIndex((event) => event.id === turnEventId);
-  if (start < 0) return undefined;
-  return history.slice(start + 1).find((event) => event.type === "user.message")?.id;
-}
-
-export const copilotSdkForkFromTurn = {
-  supported: () => true,
-  nativeTurnId: (notification: AcpSchema.SessionNotification) => {
-    if (notification.update.sessionUpdate !== "session_info_update") return undefined;
-    const decoded = decodeUserMessageEventMeta(notification.update._meta);
-    return decoded._tag === "Some" ? decoded.value[COPILOT_META_KEY].eventId : undefined;
-  },
-  forkMeta: (eventId: string) => ({ [FORK_EVENT_META_KEY]: eventId }),
-};
-
-export function copilotSdkProposedPlan(
-  notification: AcpSchema.SessionNotification,
-): string | undefined {
-  const { update } = notification;
-  return update.sessionUpdate === "tool_call" && update.toolCallId.startsWith(PLAN_TOOL_CALL_PREFIX)
-    ? stringField(record(update.rawInput), "planContent")
-    : undefined;
-}
-
-/** The UI document a finished MCP tool returned, shaped for T3's app snapshot. */
-export function copilotSdkMcpAppDocument(meta: unknown, rawOutput: unknown) {
-  const resource = record(record(record(meta)?.[COPILOT_META_KEY])?.uiResource);
-  const resourceUri = stringField(resource, "uri");
-  if (resource === undefined || resourceUri === undefined) return undefined;
-  const output = record(rawOutput);
-  const text = stringField(output, "content");
-  return {
-    resourceUri,
-    contents: [resource],
-    result: {
-      content: text === undefined ? [] : [{ type: "text", text }],
-      ...(output?.structuredContent === undefined
-        ? {}
-        : { structuredContent: output.structuredContent }),
-    },
-  };
-}
-
-export const requestCopilotSdkMcpApp = (
-  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
-  payload: CopilotSdkMcpAppRequest,
-) => runtime.request(COPILOT_SDK_MCP_APP_METHOD, payload);
-
-export const rollbackCopilotSdkSession = (
-  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
-  _sessionId: string,
-  turnEventId: string,
-) => runtime.request(COPILOT_SDK_ROLLBACK_METHOD, { turnEventId }).pipe(Effect.asVoid);
-
-export const compactCopilotSdkSession = (
-  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
-  sessionId: string,
-) => runtime.request(COPILOT_SDK_COMPACT_METHOD, { sessionId }).pipe(Effect.asVoid);
-
-export const stopCopilotSdkTask = (
-  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
-  taskId: string,
-) => runtime.request(COPILOT_SDK_STOP_TASK_METHOD, { taskId }).pipe(Effect.asVoid);
-
-const decodeAssistantMessageMeta = Schema.decodeUnknownOption(
-  Schema.Struct({
-    [COPILOT_META_KEY]: Schema.Struct({ assistantMessageComplete: Schema.Literal(true) }),
-  }),
-);
-
-export function copilotSdkClosesAssistantMessage(notification: AcpSchema.SessionNotification) {
-  return (
-    notification.update.sessionUpdate === "session_info_update" &&
-    decodeAssistantMessageMeta(notification.update._meta)._tag === "Some"
-  );
-}
-
-export const copilotSdkSteering = {
-  send: (
-    runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
-    sessionId: string,
-    text: string,
-    images: ReadonlyArray<AcpSchema.ContentBlock>,
-  ) =>
-    runtime
-      .request(COPILOT_SDK_STEER_METHOD, {
-        sessionId,
-        text,
-        images: images.flatMap((block) =>
-          block.type === "image" ? [{ data: block.data, mimeType: block.mimeType }] : [],
-        ),
-      })
-      .pipe(
-        Effect.flatMap((result) => {
-          const messageId = stringField(record(result), "messageId");
-          return messageId === undefined
-            ? Effect.fail(
-                new AcpErrors.AcpRequestError({
-                  code: -32603,
-                  errorMessage: "Copilot did not accept the steering message.",
-                  method: COPILOT_SDK_STEER_METHOD,
-                  data: result,
-                }),
-              )
-            : Effect.succeed(messageId);
-        }),
-      ),
-  injectedSteerId: copilotSdkInjectedSteerId,
-};
-
-const FORWARDED_SESSION_EVENTS: ReadonlySet<string> = new Set([
-  "assistant.message_delta",
-  "assistant.reasoning_delta",
-  "subagent.started",
-  "subagent.completed",
-  "subagent.failed",
-]);
-
-function copilotPermissionToolCall(
-  request: PermissionRequest,
-): AcpSchema.RequestPermissionRequest["toolCall"] {
-  const input = record(request) ?? {};
-  const toolCallId = stringField(input, "toolCallId") ?? `permission:${request.kind}`;
-  const title = stringField(input, "intention") ?? request.kind;
-  const kind: AcpSchema.ToolKind =
-    request.kind === "shell"
-      ? "execute"
-      : request.kind === "write"
-        ? "edit"
-        : request.kind === "read"
-          ? "read"
-          : request.kind === "url"
-            ? "fetch"
-            : "other";
-  return { toolCallId, title, kind, status: "pending", rawInput: input };
-}
-
-const PERMISSION_OPTIONS = [
-  { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-  { optionId: "allow_always", kind: "allow_always", name: "Always allow" },
-  { optionId: "reject_once", kind: "reject_once", name: "Deny" },
-] satisfies AcpSchema.RequestPermissionRequest["options"];
-
-export function copilotPermissionDecision(
-  response: AcpSchema.RequestPermissionResponse,
-): PermissionRequestResult {
-  if (response.outcome.outcome !== "selected") return { kind: "reject" };
-  switch (response.outcome.optionId) {
-    case "allow_once":
-      return { kind: "approve-once" };
-    case "allow_always":
-      return { kind: "approve-for-session" };
-    default: {
-      const feedback = stringField(record(response._meta), "feedback");
-      return { kind: "reject", ...(feedback === undefined ? {} : { feedback }) };
-    }
-  }
-}
-
-function copilotSdkConfigOptions(input: {
-  readonly models: ReadonlyArray<Model>;
-  readonly auto: CopilotSdkModelCatalog["auto"];
-  readonly modeId: string;
-  readonly modelId: string;
-  readonly reasoningEffort: string | undefined;
-  readonly autoTier: string | undefined;
-  readonly allowAll: boolean;
-}): ReadonlyArray<AcpSchema.SessionConfigOption> {
-  const efforts =
-    input.models.find((model) => model.id === input.modelId)?.supportedReasoningEfforts ?? [];
-  const autoTiers = isCopilotAutoModel(input.modelId) ? visibleCopilotAutoTiers(input.auto) : [];
-  return [
-    {
-      type: "select",
-      id: "mode",
-      name: "Mode",
-      category: "mode",
-      description:
-        "Controls how Copilot responds: a conversational agent, planning multi-step work, or autonomous autopilot.",
-      currentValue: input.modeId,
-      options: ACP_MODES.map((mode) => ({
-        value: mode.id,
-        name: mode.name,
-        description: mode.description,
-      })),
-    },
-    {
-      type: "select",
-      id: "model",
-      name: "Model",
-      category: "model",
-      description: "The AI model Copilot uses to generate responses.",
-      currentValue: input.modelId,
-      options: input.models.map((model) => ({ value: model.id, name: model.name })),
-    },
-    ...(efforts.length === 0
-      ? []
-      : [
-          {
-            type: "select" as const,
-            id: "reasoning_effort",
-            name: "Reasoning Effort",
-            category: "thought_level",
-            description:
-              "How much reasoning the model performs before responding. Higher effort can improve quality at the cost of speed.",
-            // Copilot often reports no level; an empty value still lets one be chosen.
-            currentValue: input.reasoningEffort ?? "",
-            options: efforts.map((effort) => ({
-              value: effort,
-              name: effort,
-              ...(REASONING_DESCRIPTIONS[effort] === undefined
-                ? {}
-                : { description: REASONING_DESCRIPTIONS[effort] }),
-            })),
-          },
-        ]),
-    ...(autoTiers.length === 0
-      ? []
-      : [
-          {
-            type: "select" as const,
-            id: "auto_tier",
-            name: "Tier",
-            description: "Routing preference advertised by the model provider.",
-            currentValue: input.autoTier ?? input.auto?.defaultTier ?? "",
-            options: autoTiers.map((tier) => ({
-              value: tier.id,
-              name: tier.displayName,
-              ...(tier.description ? { description: tier.description } : {}),
-            })),
-          },
-        ]),
-    {
-      type: "select",
-      id: "allow_all",
-      name: "Allow All",
-      category: "permissions",
-      description:
-        "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
-      currentValue: input.allowAll ? "on" : "off",
-      options: [
-        {
-          value: "on",
-          name: "On",
-          description: "Automatically approve all tool, path, and URL requests",
-        },
-        {
-          value: "off",
-          name: "Off",
-          description: "Require approval for tool, path, and URL requests",
-        },
-      ],
-    },
-  ];
-}
-
-export function copilotSdkMcpServers(
-  servers: ReadonlyArray<AcpSchema.McpServer>,
-): Record<string, MCPServerConfig> {
-  const entries = servers.flatMap((server): ReadonlyArray<[string, MCPServerConfig]> => {
-    const fields = record(server);
-    const type = fields?.type;
-    const name = stringField(fields, "name");
-    const url = stringField(fields, "url");
-    if ((type !== "http" && type !== "sse") || name === undefined || url === undefined) return [];
-    const headers = Array.isArray(fields?.headers) ? fields.headers : [];
-    return [
-      [
-        name,
-        {
-          type,
-          url,
-          headers: Object.fromEntries(
-            headers.flatMap((header) => {
-              const headerName = stringField(record(header), "name");
-              const value = stringField(record(header), "value");
-              return headerName === undefined || value === undefined ? [] : [[headerName, value]];
-            }),
-          ),
-          tools: ["*"],
-        },
-      ],
-    ];
-  });
-  return Object.fromEntries(entries);
-}
-
-function copilotSdkPrompt(prompt: ReadonlyArray<AcpSchema.ContentBlock>) {
-  const text: Array<string> = [];
-  const attachments: Array<{
-    readonly type: "blob";
-    readonly data: string;
-    readonly mimeType: string;
-  }> = [];
-  for (const block of prompt) {
-    if (block.type === "text") text.push(block.text);
-    if (block.type === "image") {
-      attachments.push({ type: "blob", data: block.data, mimeType: block.mimeType });
-    }
-    if (block.type === "resource_link") text.push(block.uri);
-  }
-  return {
-    prompt: text.join("\n\n"),
-    ...(attachments.length === 0 ? {} : { attachments }),
-  };
-}
-
-/** T3 prepends its instructions to a session's first prompt; a command is what follows them. */
-export function copilotSlashCommand(prompt: string) {
-  const text = withoutT3Instructions(prompt);
-  const match = /^\/([\w-]+)(?:\s+([\s\S]*\S))?\s*$/.exec(text);
-  return match === null ? undefined : { name: match[1]!, input: match[2] };
-}
-
-function copilotCommandResultText(result: CopilotSdkCommandResult): string | undefined {
-  switch (result.kind) {
-    case "text":
-      return result.text;
-    case "completed":
-      return result.message;
-    case "set-plan-model":
-      return result.message;
-    case "select-subcommand":
-      return [result.title, ...result.options.map((option) => `- ${option.name}`)].join("\n");
-    case "show-dialog":
-      return "Choose a model with T3 Code's model picker.";
-    default:
-      return undefined;
-  }
-}
+const UNUSED_ACP_CLIENT_HANDLERS = {
+  handleMcpConnect: ignoreHandler,
+  handleMcpMessage: ignoreHandler,
+  handleMcpDisconnect: ignoreHandler,
+  handleMcpNotification: ignoreHandler,
+  handleReadTextFile: ignoreHandler,
+  handleWriteTextFile: ignoreHandler,
+  handleCreateTerminal: ignoreHandler,
+  handleTerminalOutput: ignoreHandler,
+  handleTerminalWaitForExit: ignoreHandler,
+  handleTerminalKill: ignoreHandler,
+  handleTerminalRelease: ignoreHandler,
+  handleElicitationComplete: ignoreHandler,
+  handleUnknownExtRequest: ignoreHandler,
+  handleUnknownExtNotification: ignoreHandler,
+  handleExtRequest: ignoreHandler,
+} as const;
 
 const requestError = (method: string, cause: unknown) =>
   new AcpErrors.AcpRequestError({
@@ -1193,9 +98,99 @@ const unsupported = (method: string) =>
     }),
   );
 
+export interface CopilotSdkControls {
+  readonly steer: (input: {
+    readonly text: string;
+    readonly images?: ReadonlyArray<{ readonly data: string; readonly mimeType: string }>;
+  }) => Effect.Effect<string, AcpErrors.AcpError>;
+  readonly compact: Effect.Effect<void, AcpErrors.AcpError>;
+  readonly rollback: (turnEventId: string) => Effect.Effect<void, AcpErrors.AcpError>;
+  readonly stopTask: (taskId: string) => Effect.Effect<void, AcpErrors.AcpError>;
+  readonly mcpApps: {
+    readonly listTools: (
+      server: string,
+    ) => Effect.Effect<ReadonlyArray<ProviderAdapter.ProviderAdapterV2McpTool>, AcpErrors.AcpError>;
+    readonly callTool: (input: {
+      readonly server: string;
+      readonly tool: string;
+      readonly arguments: Record<string, unknown>;
+    }) => Effect.Effect<ProviderAdapter.ProviderAdapterV2McpCallToolResult, AcpErrors.AcpError>;
+    readonly readResource: (input: {
+      readonly server: string;
+      readonly uri: string;
+    }) => Effect.Effect<{ readonly contents: ReadonlyArray<unknown> }, AcpErrors.AcpError>;
+  };
+}
+
+export type CopilotSdkSessionRuntime = AcpSessionRuntime.AcpSessionRuntime["Service"] & {
+  readonly copilotSdk: CopilotSdkControls;
+};
+
+const controlsByRuntime = new WeakMap<
+  AcpSessionRuntime.AcpSessionRuntime["Service"],
+  CopilotSdkControls
+>();
+
+const requireControls = (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  method: string,
+): Effect.Effect<CopilotSdkControls, AcpErrors.AcpError> => {
+  const controls = controlsByRuntime.get(runtime);
+  return controls === undefined ? unsupported(method) : Effect.succeed(controls);
+};
+
+export const copilotSdkSteering = {
+  send: (
+    runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+    _sessionId: string,
+    text: string,
+    images: ReadonlyArray<AcpSchema.ContentBlock>,
+  ) =>
+    requireControls(runtime, "copilot/steer").pipe(
+      Effect.flatMap((controls) =>
+        controls.steer({
+          text,
+          images: images.flatMap((block) =>
+            block.type === "image" ? [{ data: block.data, mimeType: block.mimeType }] : [],
+          ),
+        }),
+      ),
+    ),
+  injectedSteerId: copilotSdkInjectedSteerId,
+};
+
+export const compactCopilotSdkSession = (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  _sessionId: string,
+) =>
+  requireControls(runtime, "copilot/compact").pipe(Effect.flatMap((controls) => controls.compact));
+
+export const rollbackCopilotSdkSession = (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  _sessionId: string,
+  turnEventId: string,
+) =>
+  requireControls(runtime, "copilot/rollback").pipe(
+    Effect.flatMap((controls) => controls.rollback(turnEventId)),
+  );
+
+export const stopCopilotSdkTask = (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  taskId: string,
+) =>
+  requireControls(runtime, "copilot/stop-task").pipe(
+    Effect.flatMap((controls) => controls.stopTask(taskId)),
+  );
+
+export const copilotSdkMcpAppControls = (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+): Effect.Effect<CopilotSdkControls["mcpApps"], AcpErrors.AcpError> =>
+  requireControls(runtime, "copilot/mcp-app").pipe(Effect.map((controls) => controls.mcpApps));
+
 interface ActivePrompt {
   readonly done: Deferred.Deferred<AcpSchema.PromptResponse, AcpErrors.AcpError>;
   steered: boolean;
+  userCancelled: boolean;
 }
 
 export type CopilotSdkRuntimeOptions = Pick<
@@ -1215,12 +210,15 @@ export type CopilotSdkRuntimeOptions = Pick<
 
 export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function* (
   options: CopilotSdkRuntimeOptions,
-) {
+): Effect.fn.Return<CopilotSdkSessionRuntime, never, Scope.Scope> {
   const scope = yield* Scope.Scope;
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
   const client = options.client;
   const initializeResult = makeInitializeResult(options.systemInstructions !== undefined);
-  const updates = yield* Queue.unbounded<SessionEvent>();
+  const updates = yield* Queue.unbounded<{
+    readonly event: SessionEvent;
+    readonly steered: boolean;
+  }>();
   const configOptions = yield* SubscriptionRef.make<ReadonlyArray<AcpSchema.SessionConfigOption>>(
     [],
   );
@@ -1228,10 +226,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     undefined,
   );
 
+  let connectPromise: Promise<void> | undefined;
   let session: CopilotSdkSession | undefined;
   let models: ReadonlyArray<Model> = [];
   let auto: CopilotSdkModelCatalog["auto"];
-  let modeId: string = `${MODE_URL}agent`;
+  let modeId: string = DEFAULT_ACP_MODE_ID;
   let modelId = "";
   let reasoningEffort: string | undefined;
   let autoTier: string | undefined;
@@ -1259,7 +258,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     (params: unknown) => Effect.Effect<void, AcpErrors.AcpError>
   >();
 
-  const translate = makeCopilotSdkEventTranslator();
+  let translate = makeCopilotSdkEventTranslator();
   const requestSequence = { next: 0 };
   const nextRequestContext = (method: string) => ({
     requestId: `copilot-sdk:${requestSequence.next++}`,
@@ -1315,7 +314,13 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     });
   });
 
-  const dispatch = Effect.fnUntraced(function* (event: SessionEvent) {
+  const dispatch = Effect.fnUntraced(function* ({
+    event,
+    steered,
+  }: {
+    readonly event: SessionEvent;
+    readonly steered: boolean;
+  }) {
     const sessionId = session?.sessionId;
     if (sessionId === undefined) return;
     if (FORWARDED_SESSION_EVENTS.has(event.type)) {
@@ -1334,7 +339,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     if (
       event.type === "assistant.usage" &&
       event.agentId === undefined &&
-      stringField(record(event.data), "parentToolCallId") === undefined
+      stringField(unknownRecord(event.data), "parentToolCallId") === undefined
     ) {
       promptUsage = {
         inputTokens: (promptUsage?.inputTokens ?? 0) + (event.data.inputTokens ?? 0),
@@ -1373,11 +378,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       );
     } else if (event.type === "session.idle" || event.type === "session.autopilot_stopped") {
       // Settling here keeps a turn from ending ahead of its own queued output.
-      const cancelled =
-        activePrompt?.steered !== true &&
-        (event.type === "session.idle"
+      const abortedEvent =
+        event.type === "session.idle"
           ? event.data.aborted === true
-          : event.data.reason === "aborted");
+          : event.data.reason === "aborted";
+      const cancelled = activePrompt?.userCancelled === true || (!steered && abortedEvent);
       const usage = promptUsage;
       promptUsage = undefined;
       yield* settlePrompt(
@@ -1404,13 +409,15 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   });
 
   yield* Queue.take(updates).pipe(
-    Effect.flatMap((event) => dispatch(event).pipe(Effect.ignore)),
+    Effect.flatMap((entry) => dispatch(entry).pipe(Effect.ignore)),
     Effect.forever,
     Effect.forkIn(scope),
   );
 
   // Runs on the SDK's delivery callback so a steer always sees the current turn state.
   const observe = (event: SessionEvent) => {
+    // Capture steered at arrival so a subsequent turn_start in the same tick cannot clobber it.
+    const steered = activePrompt?.steered === true;
     // Subagent events carry agentId; only the root agent drives interrupt/steer state.
     if (event.agentId === undefined) {
       if (event.type === "assistant.turn_start") {
@@ -1425,7 +432,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         mainAgentBusy = false;
       }
     }
-    Queue.offerUnsafe(updates, event);
+    Queue.offerUnsafe(updates, { event, steered });
   };
 
   // The adapter holds an answer as unconfirmed until its transport reports the response sent.
@@ -1493,14 +500,20 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         ),
       ),
     ).then((response) => {
-      const answer = stringField(record(record(response)?.content), "answer");
+      const answer =
+        response.action === "accept"
+          ? stringField(unknownRecord(response.content), "answer")
+          : undefined;
       if (answer === undefined) throw new Error("The question was declined.");
       return { answer, wasFreeform: !choices.includes(answer) };
     });
   };
 
-  const sessionConfig = (activation?: AcpSessionRuntime.AcpSessionActivationOptions) =>
-    ({
+  const sessionConfig = (activation?: AcpSessionRuntime.AcpSessionActivationOptions) => {
+    const httpServers = activation?.httpMcpServers ?? options.httpMcpServers ?? [];
+    const selectedServers =
+      httpServers.length > 0 ? httpServers : (activation?.mcpServers ?? options.mcpServers ?? []);
+    return {
       clientName: "t3-code",
       workingDirectory: options.cwd,
       ...(options.systemInstructions === undefined
@@ -1512,10 +525,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       },
       mcp: {
         enableApps: true,
-        servers: copilotSdkMcpServers([
-          ...(activation?.mcpServers ?? options.mcpServers ?? []),
-          ...(activation?.httpMcpServers ?? options.httpMcpServers ?? []),
-        ]),
+        servers: copilotSdkMcpServers(selectedServers),
       },
       // Deferred tools halved how often models found the right one, and saved no tokens per task.
       tools: { search: { enabled: false } },
@@ -1525,12 +535,27 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         // T3 owns plan approval: the plan is shown as a proposal and a later turn implements it.
         onExitPlanModeRequest: () => ({ approved: false, feedback: PLAN_DECLINED_FEEDBACK }),
       },
-    }) satisfies CopilotSdkSessionConfig;
+    } satisfies CopilotSdkSessionConfig;
+  };
 
   const adopt = Effect.fnUntraced(function* (next: CopilotSdkSession) {
+    const previousSessionId = session?.sessionId;
     unsubscribe?.();
     session = next;
+    if (previousSessionId !== next.sessionId) {
+      allowAll = false;
+      mainAgentBusy = false;
+      promptUsage = undefined;
+      translate = makeCopilotSdkEventTranslator();
+    }
     unsubscribe = next.on(observe);
+    const currentMode =
+      next.currentMode === undefined
+        ? undefined
+        : yield* sdk("session/mode", () => next.currentMode!()).pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+    modeId = currentMode !== undefined ? ACP_MODE_BY_SDK_MODE[currentMode] : DEFAULT_ACP_MODE_ID;
     const current = yield* sdk("session/new", () => next.currentModel());
     modelId = current.modelId ?? models[0]?.id ?? "";
     const model = models.find((candidate) => candidate.id === modelId);
@@ -1552,19 +577,27 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     return result;
   });
 
-  const connect = sdk("initialize", async () => {
-    try {
-      await client.start();
-    } catch (cause) {
-      throw String(cause).includes("protocol version mismatch")
-        ? new Error(
-            "This Copilot CLI is not compatible with T3 Code's SDK transport. Update Copilot, or set Copilot transport to ACP.",
-          )
-        : cause;
-    }
-    const catalog = await client.listModels();
-    models = catalog.models;
-    auto = catalog.auto;
+  const connect = sdk("initialize", () => {
+    if (connectPromise !== undefined) return connectPromise;
+    const pending = (async () => {
+      try {
+        await client.start();
+      } catch (cause) {
+        throw String(cause).includes("protocol version mismatch")
+          ? new Error(
+              "This Copilot CLI is not compatible with T3 Code's SDK transport. Update the GitHub Copilot CLI and try again.",
+            )
+          : cause;
+      }
+      const catalog = await client.listModels();
+      models = catalog.models;
+      auto = catalog.auto;
+    })();
+    connectPromise = pending;
+    return pending.catch((error) => {
+      if (connectPromise === pending) connectPromise = undefined;
+      throw error;
+    });
   });
 
   const resume = Effect.fnUntraced(function* (
@@ -1615,7 +648,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const text = String(value);
     switch (configId) {
       case "mode": {
-        const mode = SDK_MODE_BY_ACP_MODE[text as AcpModeId];
+        const mode = sdkModeForAcpMode(text);
         if (mode === undefined) return yield* unsupported(`mode ${text}`);
         yield* sdk(method, () => active.setMode(mode));
         modeId = text;
@@ -1664,7 +697,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     activation?: AcpSessionRuntime.AcpSessionActivationOptions,
     meta?: unknown,
   ) {
-    const turnEventId = stringField(record(meta), FORK_EVENT_META_KEY);
+    const turnEventId = stringField(unknownRecord(meta), FORK_EVENT_META_KEY);
     const active = yield* requireSession;
     let boundary: string | undefined;
     if (turnEventId !== undefined) {
@@ -1685,90 +718,88 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     return yield* resume(forked, activation);
   });
 
-  const steer = Effect.fnUntraced(function* (payload: unknown) {
-    const text = stringField(record(payload), "text");
-    if (text === undefined) return yield* unsupported(COPILOT_SDK_STEER_METHOD);
-    const active = yield* requireSession;
-    const images = record(payload)?.images;
-    const attachments = (Array.isArray(images) ? images : []).flatMap((image) => {
-      const data = stringField(record(image), "data");
-      const mimeType = stringField(record(image), "mimeType");
-      return data === undefined || mimeType === undefined
-        ? []
-        : [{ type: "blob" as const, data, mimeType }];
-    });
-    const messageId = yield* sdk(COPILOT_SDK_STEER_METHOD, () =>
-      active.send({ prompt: text, ...(attachments.length === 0 ? {} : { attachments }) }),
-    );
-    // Only an interrupt that lands on a working main agent flushes the queue.
-    if (mainAgentBusy) {
-      // The interrupt's abort belongs to the steer, not to a user cancelling the prompt.
-      if (activePrompt !== undefined) activePrompt.steered = true;
-      yield* sdk(COPILOT_SDK_STEER_METHOD, () => active.interruptMainTurn(true));
-    }
-    return { messageId };
-  });
-
-  const compact = Effect.gen(function* () {
-    const active = yield* requireSession;
-    const result = yield* sdk(COPILOT_SDK_COMPACT_METHOD, () => active.compact());
-    if (!result.success) {
-      return yield* requestError(
-        COPILOT_SDK_COMPACT_METHOD,
-        "Copilot could not compact the conversation.",
+  const controls: CopilotSdkControls = {
+    steer: Effect.fnUntraced(function* (input) {
+      const active = yield* requireSession;
+      const attachments = (input.images ?? []).map((image) => ({
+        type: "blob" as const,
+        data: image.data,
+        mimeType: image.mimeType,
+      }));
+      const messageId = yield* sdk("copilot/steer", () =>
+        active.send({
+          prompt: input.text,
+          ...(attachments.length === 0 ? {} : { attachments }),
+        }),
       );
-    }
-    return result;
-  });
-
-  const rollback = Effect.fnUntraced(function* (payload: unknown) {
-    const turnEventId = stringField(record(payload), "turnEventId");
-    if (turnEventId === undefined) return yield* unsupported(COPILOT_SDK_ROLLBACK_METHOD);
-    const active = yield* requireSession;
-    const history = yield* sdk(COPILOT_SDK_ROLLBACK_METHOD, () => active.history());
-    if (!history.some((event) => event.id === turnEventId)) {
-      return yield* new AcpErrors.AcpRequestError({
-        code: -32603,
-        errorMessage: `Copilot session ${active.sessionId} has no turn ${turnEventId}.`,
-        method: COPILOT_SDK_ROLLBACK_METHOD,
-      });
-    }
-    const boundary = copilotSdkForkBoundary(history, turnEventId);
-    // No later user message means the session already ends at this turn.
-    if (boundary !== undefined) {
-      yield* sdk(COPILOT_SDK_ROLLBACK_METHOD, () => active.truncate(boundary));
-    }
-    return {};
-  });
-
-  const mcpApp = Effect.fnUntraced(function* (payload: unknown) {
-    const request = payload as CopilotSdkMcpAppRequest;
-    const active = yield* requireSession;
-    return yield* sdk(COPILOT_SDK_MCP_APP_METHOD, async (): Promise<unknown> => {
-      switch (request.operation) {
-        case "listTools":
-          return await active.mcpAppTools(request.server);
-        case "callTool":
-          return await active.callMcpAppTool(request);
-        case "readResource":
-          return await active.readMcpAppResource(request.server, request.uri);
+      // Only an interrupt that lands on a working main agent flushes the queue.
+      if (mainAgentBusy) {
+        const target = activePrompt;
+        // The interrupt's abort belongs to the steer, not to a user cancelling the prompt.
+        if (target !== undefined && !target.userCancelled) target.steered = true;
+        yield* sdk("copilot/steer", () => active.interruptMainTurn(true)).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              if (target !== undefined) target.steered = false;
+            }),
+          ),
+        );
       }
-    });
-  });
-
-  const stopTask = Effect.fnUntraced(function* (payload: unknown) {
-    const taskId = stringField(record(payload), "taskId");
-    if (taskId === undefined) return yield* unsupported(COPILOT_SDK_STOP_TASK_METHOD);
-    const active = yield* requireSession;
-    const cancelled = yield* sdk(COPILOT_SDK_STOP_TASK_METHOD, () => active.cancelTask(taskId));
-    if (!cancelled) {
-      return yield* requestError(
-        COPILOT_SDK_STOP_TASK_METHOD,
-        `Copilot has no running task for ${taskId}.`,
-      );
-    }
-    return {};
-  });
+      return messageId;
+    }),
+    compact: Effect.gen(function* () {
+      const active = yield* requireSession;
+      const result = yield* sdk("copilot/compact", () => active.compact());
+      if (!result.success) {
+        return yield* requestError(
+          "copilot/compact",
+          "Copilot could not compact the conversation.",
+        );
+      }
+    }),
+    rollback: Effect.fnUntraced(function* (turnEventId) {
+      const active = yield* requireSession;
+      const history = yield* sdk("copilot/rollback", () => active.history());
+      if (!history.some((event) => event.id === turnEventId)) {
+        return yield* new AcpErrors.AcpRequestError({
+          code: -32603,
+          errorMessage: `Copilot session ${active.sessionId} has no turn ${turnEventId}.`,
+          method: "copilot/rollback",
+        });
+      }
+      const boundary = copilotSdkForkBoundary(history, turnEventId);
+      // No later user message means the session already ends at this turn.
+      if (boundary !== undefined) {
+        yield* sdk("copilot/rollback", () => active.truncate(boundary));
+      }
+    }),
+    stopTask: Effect.fnUntraced(function* (taskId) {
+      const active = yield* requireSession;
+      const cancelled = yield* sdk("copilot/stop-task", () => active.cancelTask(taskId));
+      if (!cancelled) {
+        return yield* requestError(
+          "copilot/stop-task",
+          `Copilot has no running task for ${taskId}.`,
+        );
+      }
+    }),
+    mcpApps: {
+      listTools: (server) =>
+        requireSession.pipe(
+          Effect.flatMap((active) => sdk("copilot/mcp-app", () => active.mcpAppTools(server))),
+        ),
+      callTool: (input) =>
+        requireSession.pipe(
+          Effect.flatMap((active) => sdk("copilot/mcp-app", () => active.callMcpAppTool(input))),
+        ),
+      readResource: ({ server, uri }) =>
+        requireSession.pipe(
+          Effect.flatMap((active) =>
+            sdk("copilot/mcp-app", () => active.readMcpAppResource(server, uri)),
+          ),
+        ),
+    },
+  };
 
   const watchConnection = (prompt: ActivePrompt) =>
     Effect.sleep(CONNECTION_WATCHDOG_INTERVAL).pipe(
@@ -1832,7 +863,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       outgoing = { ...message, prompt: result.prompt };
     }
     const done = yield* Deferred.make<AcpSchema.PromptResponse, AcpErrors.AcpError>();
-    const current: ActivePrompt = { done, steered: false };
+    const current: ActivePrompt = { done, steered: false, userCancelled: false };
     activePrompt = current;
     mainAgentBusy = true;
     promptUsage = undefined;
@@ -1843,7 +874,21 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         yield* Deferred.succeed(promptOptions.dispatched, undefined);
       }
       return yield* Deferred.await(done);
-    }).pipe(Effect.ensuring(Fiber.interrupt(watchdog)));
+    }).pipe(
+      Effect.ensuring(
+        Fiber.interrupt(watchdog).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              if (activePrompt === current) {
+                activePrompt = undefined;
+                mainAgentBusy = false;
+                promptUsage = undefined;
+              }
+            }),
+          ),
+        ),
+      ),
+    );
   });
 
   yield* Effect.addFinalizer(() =>
@@ -1856,9 +901,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     }),
   );
 
-  const ignoreHandler = () => Effect.void;
-
-  return {
+  const runtime: CopilotSdkSessionRuntime = {
+    ...UNUSED_ACP_CLIENT_HANDLERS,
+    copilotSdk: controls,
     handleRequestPermission: (handler) =>
       Effect.sync(() => {
         permissionHandler = handler;
@@ -1883,21 +928,6 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           ),
         );
       }),
-    handleMcpConnect: ignoreHandler,
-    handleMcpMessage: ignoreHandler,
-    handleMcpDisconnect: ignoreHandler,
-    handleMcpNotification: ignoreHandler,
-    handleReadTextFile: ignoreHandler,
-    handleWriteTextFile: ignoreHandler,
-    handleCreateTerminal: ignoreHandler,
-    handleTerminalOutput: ignoreHandler,
-    handleTerminalWaitForExit: ignoreHandler,
-    handleTerminalKill: ignoreHandler,
-    handleTerminalRelease: ignoreHandler,
-    handleElicitationComplete: ignoreHandler,
-    handleUnknownExtRequest: ignoreHandler,
-    handleUnknownExtNotification: ignoreHandler,
-    handleExtRequest: ignoreHandler,
     initialize: () => Effect.succeed(initializeResult),
     start,
     getEvents: () => Stream.empty,
@@ -1917,6 +947,15 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     closeSession: () =>
       requireSession.pipe(
         Effect.flatMap((active) => sdk("session/close", () => active.disconnect())),
+        Effect.tap(() =>
+          Effect.sync(() => {
+            unsubscribe?.();
+            unsubscribe = undefined;
+            session = undefined;
+            mainAgentBusy = false;
+            promptUsage = undefined;
+          }).pipe(Effect.andThen(Ref.set(started, undefined))),
+        ),
         Effect.as({}),
       ),
     deleteSession: () => unsupported("session/delete"),
@@ -1926,24 +965,23 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     logout: unsupported("logout"),
     prompt,
     cancel: requireSession.pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          if (activePrompt !== undefined) {
+            activePrompt.userCancelled = true;
+            activePrompt.steered = false;
+          }
+        }),
+      ),
       Effect.flatMap((active) => sdk("session/cancel", () => active.abort())),
     ),
     setMode: (nextModeId) => setConfigOption("mode", nextModeId).pipe(Effect.as({})),
     setSessionModel: (nextModelId) => setConfigOption("model", nextModelId).pipe(Effect.as({})),
     setConfigOption,
     setModel: (nextModelId) => setConfigOption("model", nextModelId).pipe(Effect.asVoid),
-    request: (method, payload) =>
-      method === COPILOT_SDK_STEER_METHOD
-        ? steer(payload)
-        : method === COPILOT_SDK_COMPACT_METHOD
-          ? compact
-          : method === COPILOT_SDK_STOP_TASK_METHOD
-            ? stopTask(payload)
-            : method === COPILOT_SDK_ROLLBACK_METHOD
-              ? rollback(payload)
-              : method === COPILOT_SDK_MCP_APP_METHOD
-                ? mcpApp(payload)
-                : unsupported(method),
+    request: (method) => unsupported(method),
     notify: (method) => unsupported(method),
-  } satisfies AcpSessionRuntime.AcpSessionRuntime["Service"];
+  };
+  controlsByRuntime.set(runtime, controls);
+  return runtime;
 });
