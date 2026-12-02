@@ -16,13 +16,19 @@ const INVESTIGATION_FEEDBACK =
   "Read-only: only plain git diff, git log, and git show run, with common options and no pipes, and only files in this checkout can be read.";
 
 // `git diff` compares files anywhere once a path leaves the checkout, even without `--no-index`.
+const hasParentTraversal = (segment: string) => segment.split(/[\\/]/).includes("..");
 const hasUnsafePath = (segment: string) =>
-  /^(?:[/~\\]|[A-Za-z]:)/.test(segment) || segment.split(/[\\/]/).includes("..");
+  /^(?:[/~\\]|[A-Za-z]:)/.test(segment) || hasParentTraversal(segment);
+// After a rev colon (`HEAD:~x`), `~` is a literal tree path rather than shell home expansion.
+const hasUnsafeRevPath = (segment: string) =>
+  /^(?:[/\\]|[A-Za-z]:)/.test(segment) || hasParentTraversal(segment);
 
 const staysInCheckout = (word: string) => {
   if (hasUnsafePath(word)) return false;
-  for (let index = word.indexOf(":"); index !== -1; index = word.indexOf(":", index + 1)) {
-    if (hasUnsafePath(word.slice(index + 1))) return false;
+  // Leading `:/` is git's commit-message search or repo-root pathspec, not an OS root path.
+  const start = word.startsWith(":/") ? 1 : 0;
+  for (let index = word.indexOf(":", start); index !== -1; index = word.indexOf(":", index + 1)) {
+    if (hasUnsafeRevPath(word.slice(index + 1))) return false;
   }
   return true;
 };

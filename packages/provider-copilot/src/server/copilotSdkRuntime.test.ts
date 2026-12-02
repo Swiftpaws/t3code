@@ -348,7 +348,7 @@ it.effect("cleans up activePrompt when send rejects so a subsequent prompt settl
   }).pipe(Effect.scoped),
 );
 
-it.effect("connects only once across concurrent and subsequent session calls", () =>
+it.effect("starts the client once across concurrent and subsequent session calls", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();
     const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
@@ -358,7 +358,7 @@ it.effect("connects only once across concurrent and subsequent session calls", (
     yield* runtime.resumeSession("session-3");
 
     assert.strictEqual(fakes.startCalls(), 1);
-    assert.strictEqual(fakes.listModelsCalls(), 1);
+    assert.strictEqual(fakes.listModelsCalls(), 3);
   }).pipe(Effect.scoped),
 );
 
@@ -1013,5 +1013,41 @@ it.effect("carries a steer's images to Copilot", () =>
     ]);
     fakes.emit(event("session.idle"));
     yield* Fiber.join(prompt);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("keeps an earlier steer's abort from counting as a cancel when a later steer fails", () =>
+  Effect.gen(function* () {
+    const fakes = makeFakes();
+    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
+    const prompt = yield* startPrompt(runtime);
+    fakes.emit(event("assistant.turn_start"));
+    yield* runtime.copilotSdk.steer({ text: "a" });
+
+    // Steer "a" interrupted the turn, but its idle has not arrived, so the agent still looks busy.
+    fakes.failNextInterrupt(new Error("interrupt rejected"));
+    const failure = yield* runtime.copilotSdk.steer({ text: "b" }).pipe(Effect.flip);
+    assert.include(failure.message, "interrupt rejected");
+
+    fakes.emit(event("session.idle", { aborted: true }));
+    assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("offers a model the catalog gained before a later session load", () =>
+  Effect.gen(function* () {
+    const fakes = makeFakes();
+    fakes.setModels([{ id: "model-a", name: "A" } as Model], undefined);
+    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
+    yield* runtime.start();
+
+    fakes.setModels(
+      [{ id: "model-a", name: "A" } as Model, { id: "model-b", name: "B" } as Model],
+      undefined,
+    );
+    yield* runtime.loadSession("session-2");
+
+    yield* runtime.setConfigOption("model", "model-b");
+    assert.include(fakes.calls, "model:model-b");
   }).pipe(Effect.scoped),
 );

@@ -226,7 +226,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     undefined,
   );
 
-  let connectPromise: Promise<void> | undefined;
+  let startPromise: Promise<void> | undefined;
   let session: CopilotSdkSession | undefined;
   let models: ReadonlyArray<Model> = [];
   let auto: CopilotSdkModelCatalog["auto"];
@@ -577,8 +577,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     return result;
   });
 
-  const connect = sdk("initialize", () => {
-    if (connectPromise !== undefined) return connectPromise;
+  const startClient = () => {
+    if (startPromise !== undefined) return startPromise;
     const pending = (async () => {
       try {
         await client.start();
@@ -589,15 +589,19 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
             )
           : cause;
       }
-      const catalog = await client.listModels();
-      models = catalog.models;
-      auto = catalog.auto;
     })();
-    connectPromise = pending;
+    startPromise = pending;
     return pending.catch((error) => {
-      if (connectPromise === pending) connectPromise = undefined;
+      if (startPromise === pending) startPromise = undefined;
       throw error;
     });
+  };
+
+  const connect = sdk("initialize", async () => {
+    await startClient();
+    const catalog = await client.listModels();
+    models = catalog.models;
+    auto = catalog.auto;
   });
 
   const resume = Effect.fnUntraced(function* (
@@ -735,12 +739,13 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       // Only an interrupt that lands on a working main agent flushes the queue.
       if (mainAgentBusy) {
         const target = activePrompt;
+        const previousSteered = target?.steered === true;
         // The interrupt's abort belongs to the steer, not to a user cancelling the prompt.
         if (target !== undefined && !target.userCancelled) target.steered = true;
         yield* sdk("copilot/steer", () => active.interruptMainTurn(true)).pipe(
           Effect.tapError(() =>
             Effect.sync(() => {
-              if (target !== undefined) target.steered = false;
+              if (target !== undefined) target.steered = previousSteered;
             }),
           ),
         );

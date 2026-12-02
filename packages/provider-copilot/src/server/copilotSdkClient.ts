@@ -171,10 +171,9 @@ function normalizeMcpAppTool(raw: unknown): ProviderAdapter.ProviderAdapterV2Mcp
   const entry = unknownRecord(raw);
   if (entry === undefined || typeof entry.name !== "string") return undefined;
   return {
+    ...entry,
     name: entry.name,
     inputSchema: entry.inputSchema ?? {},
-    ...(entry._meta === undefined ? {} : { _meta: entry._meta }),
-    ...(entry.annotations === undefined ? {} : { annotations: entry.annotations }),
   };
 }
 
