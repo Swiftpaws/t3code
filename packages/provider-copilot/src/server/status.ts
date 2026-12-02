@@ -39,15 +39,14 @@ import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 import type { GitHubCopilotSettings } from "../settings.ts";
 import {
   copilotLaunchCommand,
-  isCopilotAutoModel,
   isWindowsShim,
   makeCopilotSdkClient,
-  visibleCopilotAutoTiers,
   type CopilotSdkClient,
   type CopilotSdkCommand,
   type CopilotSdkModelCatalog,
   type CopilotSdkQuotaResult,
-} from "./copilotSdkRuntime.ts";
+} from "./copilotSdkClient.ts";
+import { isCopilotAutoModel, visibleCopilotAutoTiers } from "./copilotSdkEvents.ts";
 
 class GitHubCopilotProbeError extends Schema.TaggedError<GitHubCopilotProbeError>()(
   "GitHubCopilotProbeError",
@@ -64,24 +63,24 @@ const VERSION_PROBE_TIMEOUT_MS = 10_000;
 const LOGIN_HINT = "Run `copilot login`.";
 
 /** Only the models this account can use, each with its own reasoning levels. */
-const REASONING_LABELS: Readonly<Record<string, string>> = {
-  none: "None",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra High",
-  max: "Max",
-};
+const REASONING_LABELS: ReadonlyMap<string, string> = new Map([
+  ["none", "None"],
+  ["low", "Low"],
+  ["medium", "Medium"],
+  ["high", "High"],
+  ["xhigh", "Extra High"],
+  ["max", "Max"],
+]);
 
-const QUOTA_LABELS: Readonly<Record<string, string>> = {
-  premium_interactions: "Premium requests",
-  chat: "Chat",
-  completions: "Completions",
-};
+const QUOTA_LABELS: ReadonlyMap<string, string> = new Map([
+  ["premium_interactions", "Premium requests"],
+  ["chat", "Chat"],
+  ["completions", "Completions"],
+]);
 
 function quotaLabel(key: string): string {
   return (
-    QUOTA_LABELS[key] ??
+    QUOTA_LABELS.get(key) ??
     key
       .split("_")
       .filter((part) => part.length > 0)
@@ -150,7 +149,7 @@ export function gitHubCopilotModels(
               label: "Reasoning",
               options: efforts.map((effort) => ({
                 value: effort,
-                label: REASONING_LABELS[effort] ?? effort,
+                label: REASONING_LABELS.get(effort) ?? effort,
                 isDefault: effort === model.defaultReasoningEffort,
               })),
             }),
@@ -238,11 +237,13 @@ const CLIENT_STOP_TIMEOUT_MS = 2_000;
 // A first start took 9.7s on a fresh Windows machine, against 0.9s once warm.
 const ACCOUNT_PROBE_TIMEOUT_MS = 30_000;
 
-/** Reads everything without opening a session, so a status check leaves no Copilot history. */
-export const readGitHubCopilotAccount = (client: CopilotSdkClient) => {
-  const probe = <A>(run: () => Promise<A>) =>
+const withCopilotSdkProbe = <A>(
+  client: CopilotSdkClient,
+  run: (client: CopilotSdkClient) => Promise<A>,
+) => {
+  const probe = <B>(action: () => Promise<B>) =>
     Effect.tryPromise({
-      try: run,
+      try: action,
       catch: (cause) => new GitHubCopilotProbeError({ cause }),
     });
   const forceStop = probe(() => client.forceStop()).pipe(Effect.ignore);
@@ -253,9 +254,17 @@ export const readGitHubCopilotAccount = (client: CopilotSdkClient) => {
     Effect.interruptible,
   );
   // A CLI that never finishes its handshake leaves `start` pending, and only `forceStop` ends it.
-  return probe(async () => {
-    await client.start();
-    const auth = await client.authStatus();
+  return probe(() => run(client)).pipe(
+    Effect.timeoutOption(ACCOUNT_PROBE_TIMEOUT_MS),
+    Effect.onExit((exit) => (Exit.isSuccess(exit) && Option.isSome(exit.value) ? stop : forceStop)),
+  );
+};
+
+/** Reads everything without opening a session, so a status check leaves no Copilot history. */
+export const readGitHubCopilotAccount = (client: CopilotSdkClient) =>
+  withCopilotSdkProbe(client, async (sdk) => {
+    await sdk.start();
+    const auth = await sdk.authStatus();
     if (!auth.isAuthenticated) {
       return {
         auth,
@@ -265,40 +274,20 @@ export const readGitHubCopilotAccount = (client: CopilotSdkClient) => {
       };
     }
     const [models, commands, quota] = await Promise.all([
-      client.listModels(),
-      client.serverCommands(),
-      client.getQuota().catch(() => undefined),
+      sdk.listModels(),
+      sdk.serverCommands(),
+      sdk.getQuota().catch(() => undefined),
     ]);
     return { auth, models, commands, quota };
-  }).pipe(
-    Effect.timeoutOption(ACCOUNT_PROBE_TIMEOUT_MS),
-    Effect.onExit((exit) => (Exit.isSuccess(exit) && Option.isSome(exit.value) ? stop : forceStop)),
-  );
-};
+  });
 
-export const readGitHubCopilotQuota = (client: CopilotSdkClient) => {
-  const probe = <A>(run: () => Promise<A>) =>
-    Effect.tryPromise({
-      try: run,
-      catch: (cause) => new GitHubCopilotProbeError({ cause }),
-    });
-  const forceStop = probe(() => client.forceStop()).pipe(Effect.ignore);
-  const stop = probe(() => client.stop()).pipe(
-    Effect.timeoutOption(CLIENT_STOP_TIMEOUT_MS),
-    Effect.flatMap(Option.match({ onNone: () => forceStop, onSome: () => Effect.void })),
-    Effect.ignore,
-    Effect.interruptible,
-  );
-  return probe(async () => {
-    await client.start();
-    const auth = await client.authStatus();
+export const readGitHubCopilotQuota = (client: CopilotSdkClient) =>
+  withCopilotSdkProbe(client, async (sdk) => {
+    await sdk.start();
+    const auth = await sdk.authStatus();
     if (!auth.isAuthenticated) return { auth, quota: undefined };
-    return { auth, quota: await client.getQuota() };
-  }).pipe(
-    Effect.timeoutOption(ACCOUNT_PROBE_TIMEOUT_MS),
-    Effect.onExit((exit) => (Exit.isSuccess(exit) && Option.isSome(exit.value) ? stop : forceStop)),
-  );
-};
+    return { auth, quota: await sdk.getQuota() };
+  });
 
 export function gitHubCopilotAuth(input: {
   readonly isAuthenticated: boolean;
@@ -308,6 +297,16 @@ export function gitHubCopilotAuth(input: {
     ? { status: "authenticated", ...(input.login === undefined ? {} : { label: input.login }) }
     : { status: "unauthenticated" };
 }
+
+// The SDK only checks that the file exists, so it never searches PATH itself.
+const resolveCopilotLaunch = Effect.fnUntraced(function* (
+  settings: GitHubCopilotSettings,
+  environment: NodeJS.ProcessEnv,
+) {
+  const command = settings.binaryPath || "copilot";
+  const resolved = yield* resolveCommandPath(command, { env: environment });
+  return yield* copilotLaunchCommand(resolved ?? command);
+});
 
 export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotProviderStatus")(
   function* (
@@ -351,9 +350,7 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
     const output = versionResult.success.value;
     const version = parseGenericCliVersion(`${output.stdout}\n${output.stderr}`);
 
-    // The SDK only checks that the file exists, so it never searches PATH itself.
-    const resolved = yield* resolveCommandPath(command, { env: environment });
-    const launch = yield* copilotLaunchCommand(resolved ?? command);
+    const launch = yield* resolveCopilotLaunch(settings, environment);
     const account = yield* readGitHubCopilotAccount(
       makeClient({
         command: launch,
@@ -410,9 +407,7 @@ export const checkGitHubCopilotUsageLimits = Effect.fn("checkGitHubCopilotUsageL
   makeClient: typeof makeCopilotSdkClient = makeCopilotSdkClient,
 ): Effect.fn.Return<ServerProviderUsageLimits, never, FileSystem.FileSystem | Path.Path> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  const command = settings.binaryPath || "copilot";
-  const resolved = yield* resolveCommandPath(command, { env: environment });
-  const launch = yield* copilotLaunchCommand(resolved ?? command);
+  const launch = yield* resolveCopilotLaunch(settings, environment);
   const result = yield* readGitHubCopilotQuota(
     makeClient({ command: launch, args: [], env: environment }),
   ).pipe(Effect.result);

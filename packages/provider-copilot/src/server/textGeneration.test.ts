@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import { GitHubCopilotSettings } from "../settings.ts";
-import type { CopilotSdkClient } from "./copilotSdkRuntime.ts";
+import type { CopilotSdkClient } from "./copilotSdkClient.ts";
 import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 
 const settings = Schema.decodeSync(GitHubCopilotSettings)({ binaryPath: process.execPath });

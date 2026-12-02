@@ -1133,7 +1133,11 @@ export const OrchestrationV2Subagent = Schema.Struct({
 });
 export type OrchestrationV2Subagent = typeof OrchestrationV2Subagent.Type;
 
-/** A strong task ref is how a provider says this task can be stopped without ending its run. */
+/**
+ * Only drivers with `stopSubagent` support (currently `claudeAgent` and `githubCopilot`) can stop a
+ * provider-native subagent by its strong `nativeTaskRef`; other drivers emit strong refs for
+ * tracking without supporting individual task cancellation.
+ */
 export function canStopNativeSubagent(
   subagent: Pick<OrchestrationV2Subagent, "origin" | "driver" | "runId" | "nativeTaskRef">,
 ): boolean {
