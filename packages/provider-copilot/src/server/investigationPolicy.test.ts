@@ -1,5 +1,7 @@
 import type { PermissionRequest } from "@microsoft/copilot-sdk";
 import { assert, it } from "@effect/vitest";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - The policy resolves paths with node:path, and Windows adds a drive letter.
+import * as NodePath from "node:path";
 
 import {
   copilotInvestigationDecision,
@@ -77,7 +79,7 @@ it("lets an investigation run plain git reads and read the checkout, and nothing
 
 // Copilot skips the permission request for these, so the hook alone stops them.
 it("refuses tool calls Copilot would run without asking", async () => {
-  const links: Record<string, string> = { "/repo/out": "/etc/passwd" };
+  const links: Record<string, string> = { [NodePath.resolve("/repo/out")]: "/etc/passwd" };
   const decide = async (toolName: string, toolArgs: unknown, cwd = "/repo") =>
     (
       await copilotInvestigationToolDecision(

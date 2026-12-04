@@ -24,6 +24,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
   it.effect("reads the model's JSON reply and sends the selected model", () =>
     Effect.gen(function* () {
       let model: string | undefined;
+      let utility: boolean | undefined;
       const generation = makeGitHubCopilotTextGeneration({
         settings,
         environment: {},
@@ -31,8 +32,9 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
         path: yield* Path.Path,
         makeClient: () =>
           ({
-            generateText: async (input: { readonly model: string }) => {
+            generateText: async (input: { readonly model: string; readonly utility?: boolean }) => {
               model = input.model;
+              utility = input.utility;
               return 'Here you go: {"title":"Fix the login flow"}';
             },
           }) as unknown as CopilotSdkClient,
@@ -49,12 +51,15 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
 
       assert.strictEqual(result.title, "Fix the login flow");
       assert.strictEqual(model, "claude-haiku-4.5");
+      assert.isTrue(utility);
     }),
   );
 
   it.effect("gives a review guide read access and the investigation time limit", () =>
     Effect.gen(function* () {
-      let sent: { readonly investigate?: boolean; readonly timeoutMs: number } | undefined;
+      let sent:
+        | { readonly investigate?: boolean; readonly utility?: boolean; readonly timeoutMs: number }
+        | undefined;
       const generation = makeGitHubCopilotTextGeneration({
         settings: posixSettings,
         environment: {},
@@ -87,6 +92,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
         .pipe(Effect.ignore, Effect.provideService(HostProcess.Platform, "darwin"));
 
       assert.isTrue(sent?.investigate);
+      assert.isFalse(sent?.utility);
       assert.strictEqual(sent?.timeoutMs, 900_000);
     }),
   );

@@ -25,6 +25,7 @@ import * as AcpErrors from "effect-acp/errors";
 import {
   ACP_MODES,
   ACP_MODE_BY_SDK_MODE,
+  CopilotCliIncompatibleError,
   DEFAULT_ACP_MODE_ID,
   sdkModeForAcpMode,
   type CopilotSdkClient,
@@ -80,12 +81,16 @@ const UNUSED_ACP_CLIENT_HANDLERS = {
   handleExtRequest: ignoreHandler,
 } as const;
 
+const isCopilotCliIncompatibleError = Schema.is(CopilotCliIncompatibleError);
+
 const requestError = (method: string, cause: unknown) =>
   new AcpErrors.AcpRequestError({
     code: -32603,
     errorMessage: cause instanceof Error ? cause.message : String(cause),
     method,
     data: undefined,
+    // provider-core finds the error by its tag, so the thread shows what to update.
+    ...(isCopilotCliIncompatibleError(cause) ? { cause } : {}),
   });
 
 const unsupported = (method: string) =>
@@ -450,6 +455,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   const onPermissionRequest: NonNullable<
     NonNullable<SessionOptionsBase["permissions"]>["onRequest"]
   > = (request) => {
+    // Copilot ran these unasked until CLI 1.0.119; now it asks so the host can keep doing so.
+    if (request.kind === "shell" && request.readOnly === true) return { kind: "approve-once" };
     const handler = permissionHandler;
     if (handler === undefined) return { kind: "reject" };
     return runPromise(
@@ -579,17 +586,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
 
   const startClient = () => {
     if (startPromise !== undefined) return startPromise;
-    const pending = (async () => {
-      try {
-        await client.start();
-      } catch (cause) {
-        throw String(cause).includes("protocol version mismatch")
-          ? new Error(
-              "This Copilot CLI is not compatible with T3 Code's SDK transport. Update the GitHub Copilot CLI and try again.",
-            )
-          : cause;
-      }
-    })();
+    const pending = client.start();
     startPromise = pending;
     return pending.catch((error) => {
       if (startPromise === pending) startPromise = undefined;

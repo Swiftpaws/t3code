@@ -38,6 +38,7 @@ import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 
 import type { GitHubCopilotSettings } from "../settings.ts";
 import {
+  CopilotCliIncompatibleError,
   copilotLaunchCommand,
   isWindowsShim,
   makeCopilotSdkClient,
@@ -52,6 +53,8 @@ class GitHubCopilotProbeError extends Schema.TaggedError<GitHubCopilotProbeError
   "GitHubCopilotProbeError",
   { cause: Schema.Defect() },
 ) {}
+
+const isCopilotCliIncompatibleError = Schema.is(CopilotCliIncompatibleError);
 
 const DRIVER_KIND = ProviderDriverKind.make("githubCopilot");
 const PRESENTATION = { displayName: "GitHub Copilot" } as const;
@@ -223,7 +226,10 @@ const runCopilotVersion = Effect.fn("GitHubCopilotProvider.runCopilotVersion")(f
   command: string,
   environment: NodeJS.ProcessEnv,
 ) {
-  const spawnCommand = yield* resolveSpawnCommand(command, ["--version"], { env: environment });
+  // Without the flag an npm install answers for a newer downloaded copy that the SDK never runs.
+  const spawnCommand = yield* resolveSpawnCommand(command, ["--version", "--no-auto-update"], {
+    env: environment,
+  });
   return yield* spawnAndCollect(
     command,
     ChildProcess.make(spawnCommand.command, spawnCommand.args, {
@@ -329,8 +335,8 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
       });
     }
 
-    const command = settings.binaryPath || "copilot";
-    const versionResult = yield* runCopilotVersion(command, environment).pipe(
+    const launch = yield* resolveCopilotLaunch(settings, environment);
+    const versionResult = yield* runCopilotVersion(launch, environment).pipe(
       Effect.timeoutOption(VERSION_PROBE_TIMEOUT_MS),
       Effect.result,
     );
@@ -350,7 +356,6 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
     const output = versionResult.success.value;
     const version = parseGenericCliVersion(`${output.stdout}\n${output.stderr}`);
 
-    const launch = yield* resolveCopilotLaunch(settings, environment);
     const account = yield* readGitHubCopilotAccount(
       makeClient({
         command: launch,
@@ -359,15 +364,22 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
       }),
     ).pipe(Effect.result);
     if (Result.isFailure(account) || Option.isNone(account.success)) {
+      const incompatible =
+        Result.isFailure(account) && isCopilotCliIncompatibleError(account.failure.cause)
+          ? account.failure.cause
+          : undefined;
       return snapshot(settings, checkedAt, {
         installed: true,
         version,
-        status: "warning",
+        status: incompatible === undefined ? "warning" : "error",
         auth: { status: "unknown" },
         // The SDK cannot spawn a shim, so an unresolved one fails here while `--version` worked.
-        message: isWindowsShim(launch)
-          ? `Could not find copilot.exe behind ${launch}. Set Binary path in the provider settings to copilot.exe.`
-          : "Could not read your GitHub Copilot account from the CLI.",
+        message:
+          incompatible !== undefined
+            ? incompatible.message
+            : isWindowsShim(launch)
+              ? `Could not find copilot.exe behind ${launch}. Set Binary path in the provider settings to copilot.exe.`
+              : "Could not read your GitHub Copilot account from the CLI.",
       });
     }
     const { auth, models, commands, quota } = account.success.value;
