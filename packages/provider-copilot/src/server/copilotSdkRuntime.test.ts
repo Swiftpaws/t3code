@@ -494,7 +494,16 @@ it.effect("approves a read-only shell command without asking, and nothing else",
     assert.deepEqual(yield* decide({ kind: "shell", readOnly: false }), { kind: "reject" });
     assert.deepEqual(yield* decide({ kind: "shell" }), { kind: "reject" });
     assert.deepEqual(yield* decide({ kind: "mcp", readOnly: true }), { kind: "reject" });
-    assert.strictEqual(asked, 3);
+    for (const guard of [
+      { managedApprovalRequired: true },
+      { requestSandboxBypass: true },
+      { hasWriteFileRedirection: true },
+    ]) {
+      assert.deepEqual(yield* decide({ kind: "shell", readOnly: true, ...guard }), {
+        kind: "reject",
+      });
+    }
+    assert.strictEqual(asked, 6);
   }).pipe(Effect.scoped),
 );
 
@@ -837,8 +846,10 @@ it("answers background text on a utility model and falls back to the chosen mode
     stop: async () => [],
   };
   const input = { cwd: "/repo", model: "m", prompt: "p", timeoutMs: 1 };
-  const catalog = (models: ReadonlyArray<Partial<Model>>) => async () =>
-    ({ models }) as CopilotSdkModelCatalog;
+  const catalog = (models: ReadonlyArray<Partial<Model>>) => ({
+    list: async () => ({ models }) as CopilotSdkModelCatalog,
+    accept: async (reply: string) => reply !== "unusable",
+  });
   const utilityModels = catalog([
     { id: "paid" },
     { id: "blocked", utility: true, policy: { state: "disabled", terms: "" } },
@@ -851,11 +862,16 @@ it("answers background text on a utility model and falls back to the chosen mode
   replies.free = " ";
   assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
   assert.strictEqual(await generateCopilotText(client, input, catalog([{ id: "paid" }])), "from m");
-  const unavailable = async () => {
-    throw new Error("models unavailable");
+  const unavailable = {
+    ...utilityModels,
+    list: async () => {
+      throw new Error("models unavailable");
+    },
   };
   assert.strictEqual(await generateCopilotText(client, input, unavailable), "from m");
-  assert.deepEqual(asked, ["free", "free", "m", "free", "m", "m", "m"]);
+  replies.free = "unusable";
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
+  assert.deepEqual(asked, ["free", "free", "m", "free", "m", "m", "m", "free", "m"]);
 });
 
 it("stops the client when a text generation session cannot start", async () => {
