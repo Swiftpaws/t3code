@@ -24,7 +24,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
   it.effect("reads the model's JSON reply and sends the selected model", () =>
     Effect.gen(function* () {
       let model: string | undefined;
-      let utility: boolean | undefined;
+      let utility: ((reply: string) => Promise<boolean>) | undefined;
       const generation = makeGitHubCopilotTextGeneration({
         settings,
         environment: {},
@@ -32,7 +32,10 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
         path: yield* Path.Path,
         makeClient: () =>
           ({
-            generateText: async (input: { readonly model: string; readonly utility?: boolean }) => {
+            generateText: async (input: {
+              readonly model: string;
+              readonly utility?: (reply: string) => Promise<boolean>;
+            }) => {
               model = input.model;
               utility = input.utility;
               return 'Here you go: {"title":"Fix the login flow"}';
@@ -51,14 +54,15 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
 
       assert.strictEqual(result.title, "Fix the login flow");
       assert.strictEqual(model, "claude-haiku-4.5");
-      assert.isTrue(utility);
+      assert.isTrue(yield* Effect.promise(() => utility!('{"title":"Fix it"}')));
+      assert.isFalse(yield* Effect.promise(() => utility!("Sure, here is a title: Fix it")));
     }),
   );
 
   it.effect("gives a review guide read access and the investigation time limit", () =>
     Effect.gen(function* () {
       let sent:
-        | { readonly investigate?: boolean; readonly utility?: boolean; readonly timeoutMs: number }
+        | { readonly investigate?: boolean; readonly utility?: unknown; readonly timeoutMs: number }
         | undefined;
       const generation = makeGitHubCopilotTextGeneration({
         settings: posixSettings,
@@ -92,7 +96,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
         .pipe(Effect.ignore, Effect.provideService(HostProcess.Platform, "darwin"));
 
       assert.isTrue(sent?.investigate);
-      assert.isFalse(sent?.utility);
+      assert.isUndefined(sent?.utility);
       assert.strictEqual(sent?.timeoutMs, 900_000);
     }),
   );
