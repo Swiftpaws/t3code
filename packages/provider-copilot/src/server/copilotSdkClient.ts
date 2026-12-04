@@ -13,6 +13,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import {
   INVESTIGATION_TOOLS,
@@ -162,6 +163,8 @@ export interface CopilotSdkClient {
     readonly timeoutMs: number;
     /** Lets the model read the checkout, limited by `copilotInvestigationToolDecision`. */
     readonly investigate?: boolean;
+    /** Background work such as a title: runs on a free utility model when the account has one. */
+    readonly utility?: boolean;
   }) => Promise<string>;
   readonly stop: () => Promise<unknown>;
   readonly forceStop: () => Promise<void>;
@@ -264,6 +267,20 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
   } satisfies CopilotSdkSession;
 }
 
+const UTILITY_REPLY_TIMEOUT_MS = 30_000;
+
+async function utilityModelId(list: () => Promise<CopilotSdkModelCatalog>) {
+  try {
+    const { models } = await list();
+    return models.find(
+      (model) =>
+        model.utility === true && (model.policy === undefined || model.policy.state === "enabled"),
+    )?.id;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function generateCopilotText(
   client: Pick<CopilotClient, "start" | "createSession" | "deleteSession" | "stop">,
   input: {
@@ -273,11 +290,12 @@ export async function generateCopilotText(
     readonly timeoutMs: number;
     readonly investigate?: boolean;
   },
+  /** When given, a utility model from this catalog answers first and `input.model` is the fallback. */
+  listUtilityModels?: () => Promise<CopilotSdkModelCatalog>,
 ) {
-  try {
-    await client.start();
+  const ask = async (model: string, timeoutMs: number) => {
     const session = await client.createSession({
-      model: input.model,
+      model,
       workingDirectory: input.cwd,
       tools: { availableTools: input.investigate === true ? INVESTIGATION_TOOLS : [] },
       permissions: {
@@ -297,11 +315,24 @@ export async function generateCopilotText(
         : {}),
     });
     try {
-      return (await session.sendAndWait(input.prompt, input.timeoutMs))?.data.content ?? "";
+      return (await session.sendAndWait(input.prompt, timeoutMs))?.data.content ?? "";
     } finally {
       await session.disconnect().catch(() => undefined);
       await client.deleteSession(session.sessionId).catch(() => undefined);
     }
+  };
+  try {
+    await client.start();
+    const utility =
+      listUtilityModels === undefined ? undefined : await utilityModelId(listUtilityModels);
+    if (utility !== undefined) {
+      // Utility models are free but rate limited, so any failure falls back to the chosen model.
+      const reply = await ask(utility, Math.min(input.timeoutMs, UTILITY_REPLY_TIMEOUT_MS)).catch(
+        () => "",
+      );
+      if (reply.trim() !== "") return reply;
+    }
+    return await ask(input.model, input.timeoutMs);
   } finally {
     await client.stop();
   }
@@ -360,6 +391,42 @@ export function resolveQuotaResetDate(input: {
   return isStaleOrSnapshot ? accountResetDate : entryResetDate;
 }
 
+/**
+ * The SDK accepts one runtime protocol version, and the CLI updates on its own schedule.
+ * provider-core shows this error's message as is, so it has to tell the user what to do.
+ */
+export class CopilotCliIncompatibleError extends Schema.TaggedError<CopilotCliIncompatibleError>()(
+  "CopilotCliIncompatibleError",
+  { outdated: Schema.Literals(["cli", "t3code", "unknown"]), cause: Schema.Defect() },
+) {
+  override get message(): string {
+    if (this.outdated === "cli") {
+      return "This GitHub Copilot CLI is too old for T3 Code. Update the Copilot CLI, or set Binary path in the provider settings to a newer copy.";
+    }
+    return this.outdated === "t3code"
+      ? "This GitHub Copilot CLI is newer than this version of T3 Code supports. Update T3 Code."
+      : "This GitHub Copilot CLI and T3 Code are not compatible. Update both and try again.";
+  }
+}
+
+export function copilotStartFailure(cause: unknown): unknown {
+  const text = String(cause);
+  if (!text.includes("protocol version mismatch")) return cause;
+  const versions = /supports versions (\d+)-(\d+), but server reports version (\d+)/.exec(text);
+  const [minimum, maximum, reported] = (versions ?? []).slice(1).map(Number);
+  const outdated =
+    minimum === undefined || maximum === undefined || reported === undefined
+      ? text.includes("does not report a protocol version")
+        ? "cli"
+        : "unknown"
+      : reported < minimum
+        ? "cli"
+        : reported > maximum
+          ? "t3code"
+          : "unknown";
+  return new CopilotCliIncompatibleError({ outdated, cause });
+}
+
 export function makeCopilotSdkClient(input: {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
@@ -376,7 +443,13 @@ export function makeCopilotSdkClient(input: {
     }),
   });
   return {
-    start: () => client.start(),
+    start: async () => {
+      try {
+        await client.start();
+      } catch (cause) {
+        throw copilotStartFailure(cause);
+      }
+    },
     ping: () => client.ping(),
     authStatus: () => client.getAuthStatus(),
     getQuota: async () => {
@@ -432,7 +505,12 @@ export function makeCopilotSdkClient(input: {
       } while (cursor !== undefined);
       return events;
     },
-    generateText: (generateInput) => generateCopilotText(client, generateInput),
+    generateText: ({ utility, ...generateInput }) =>
+      generateCopilotText(
+        client,
+        generateInput,
+        utility === true ? () => client.rpc.models.list({ includeUtilityModels: true }) : undefined,
+      ),
     stop: () => client.stop(),
     forceStop: () => client.forceStop(),
   };

@@ -15,8 +15,10 @@ import type * as AcpSchema from "effect-acp/compat";
 import * as AcpErrors from "effect-acp/errors";
 
 import { isCopilotLostSessionError } from "@t3tools/provider-acp-registry/server/copilotAcp";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 
 import {
+  copilotStartFailure,
   copilotWindowsExecutable,
   generateCopilotText,
   MODE_URL,
@@ -432,16 +434,67 @@ it.effect("prefers httpMcpServers when non-empty and preserves user stdio server
   }).pipe(Effect.scoped),
 );
 
-it.effect("explains protocol mismatch without referencing nonexistent ACP transport setting", () =>
+const protocolMismatch = (reported: string) =>
+  new Error(
+    `SDK protocol version mismatch: SDK supports versions 4-4, but server ${reported}. Please update your SDK or server to ensure compatibility.`,
+  );
+
+it("names the side to update when the CLI and SDK protocols differ", () => {
+  const message = (cause: unknown) => (copilotStartFailure(cause) as Error).message;
+
+  assert.include(message(protocolMismatch("reports version 3")), "Update the Copilot CLI");
+  assert.include(
+    message(protocolMismatch("does not report a protocol version")),
+    "Update the Copilot CLI",
+  );
+  assert.include(message(protocolMismatch("reports version 5")), "Update T3 Code");
+  assert.include(message(new Error("protocol version mismatch: something new")), "Update both");
+  const unrelated = new Error("spawn ENOENT");
+  assert.strictEqual(copilotStartFailure(unrelated), unrelated);
+});
+
+// regression: the thread showed only "Failed to open githubCopilot provider session"
+it.effect("keeps the incompatible CLI message where the thread's failure text finds it", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();
-    fakes.failStart(new Error("protocol version mismatch: expected 3"));
+    const incompatible = copilotStartFailure(protocolMismatch("reports version 3")) as Error;
+    fakes.failStart(incompatible);
     const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
 
     const failure = yield* runtime.start().pipe(Effect.flip);
 
-    assert.include(failure.message, "Update the GitHub Copilot CLI");
-    assert.notInclude(failure.message, "set Copilot transport to ACP");
+    assert.strictEqual(failure.message, incompatible.message);
+    assert.strictEqual(knownProviderFailureMessage({ cause: failure }), incompatible.message);
+  }).pipe(Effect.scoped),
+);
+
+// regression: CLI 1.0.119 started asking before `ls` and `git status` in supervised threads
+it.effect("approves a read-only shell command without asking, and nothing else", () =>
+  Effect.gen(function* () {
+    const fakes = makeFakes();
+    let asked = 0;
+    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
+    yield* runtime.handleRequestPermission(() =>
+      Effect.sync(() => {
+        asked += 1;
+        return { outcome: { outcome: "selected", optionId: "reject_once" } };
+      }),
+    );
+    yield* runtime.start();
+    const onPermissionRequest = fakes.sessionConfig().permissions?.onRequest;
+    const decide = (request: object) =>
+      Effect.promise(async () =>
+        onPermissionRequest!({ toolCallId: "t1", ...request } as PermissionRequest, {
+          sessionId: "session-1",
+        }),
+      );
+
+    assert.deepEqual(yield* decide({ kind: "shell", readOnly: true }), { kind: "approve-once" });
+    assert.strictEqual(asked, 0);
+    assert.deepEqual(yield* decide({ kind: "shell", readOnly: false }), { kind: "reject" });
+    assert.deepEqual(yield* decide({ kind: "shell" }), { kind: "reject" });
+    assert.deepEqual(yield* decide({ kind: "mcp", readOnly: true }), { kind: "reject" });
+    assert.strictEqual(asked, 3);
   }).pipe(Effect.scoped),
 );
 
@@ -761,6 +814,48 @@ it("limits only an investigation to read-only tools behind the hook", async () =
   assert.isUndefined(configs[0]?.hooks);
   assert.deepEqual(configs[1]?.tools?.availableTools, ["view", "grep", "glob", "bash"]);
   assert.isDefined(configs[1]?.hooks?.handlers?.onPreToolUse);
+});
+
+it("answers background text on a utility model and falls back to the chosen model", async () => {
+  const asked: Array<string | undefined> = [];
+  const replies: Record<string, string | Error> = { free: "from free", m: "from m" };
+  const client = {
+    start: async () => undefined,
+    createSession: async (config: Parameters<CopilotClient["createSession"]>[0]) => {
+      asked.push(config.model);
+      return {
+        sessionId: "text",
+        sendAndWait: async () => {
+          const reply = replies[config.model ?? ""];
+          if (reply instanceof Error) throw reply;
+          return { data: { content: reply } };
+        },
+        disconnect: async () => undefined,
+      } as unknown as CopilotSession;
+    },
+    deleteSession: async () => undefined,
+    stop: async () => [],
+  };
+  const input = { cwd: "/repo", model: "m", prompt: "p", timeoutMs: 1 };
+  const catalog = (models: ReadonlyArray<Partial<Model>>) => async () =>
+    ({ models }) as CopilotSdkModelCatalog;
+  const utilityModels = catalog([
+    { id: "paid" },
+    { id: "blocked", utility: true, policy: { state: "disabled", terms: "" } },
+    { id: "free", utility: true },
+  ]);
+
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from free");
+  replies.free = new Error("rate limited");
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
+  replies.free = " ";
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
+  assert.strictEqual(await generateCopilotText(client, input, catalog([{ id: "paid" }])), "from m");
+  const unavailable = async () => {
+    throw new Error("models unavailable");
+  };
+  assert.strictEqual(await generateCopilotText(client, input, unavailable), "from m");
+  assert.deepEqual(asked, ["free", "free", "m", "free", "m", "m", "m"]);
 });
 
 it("stops the client when a text generation session cannot start", async () => {

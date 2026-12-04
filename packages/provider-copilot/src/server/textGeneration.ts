@@ -59,6 +59,8 @@ export function makeGitHubCopilotTextGeneration(input: {
           prompt: request.prompt,
           timeoutMs,
           investigate: request.investigate !== undefined,
+          // GitHub serves session naming from free utility models, so a title costs no quota.
+          utility: request.operation === "generateThreadTitle",
         }),
       catch: (cause) =>
         new TextGenerationError({

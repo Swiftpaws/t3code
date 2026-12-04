@@ -423,3 +423,4 @@ minimumReleaseAgeExclude:
   - gt-react-native@12.0.0-samsara.15
   - gt-react@12.0.0-samsara.15
   - gt@3.0.0-samsara.16
+  - "@microsoft/copilot-sdk@2.0.7"
