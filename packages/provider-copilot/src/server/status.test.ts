@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { Model } from "@microsoft/copilot-sdk";
 import * as Deferred from "effect/Deferred";
@@ -5,16 +6,25 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { resolveQuotaResetDate, type CopilotSdkClient } from "./copilotSdkClient.ts";
+import { GitHubCopilotSettings } from "../settings.ts";
 import {
+  CopilotCliIncompatibleError,
+  resolveQuotaResetDate,
+  type CopilotSdkClient,
+} from "./copilotSdkClient.ts";
+import {
+  checkGitHubCopilotProviderStatus,
   gitHubCopilotAuth,
   gitHubCopilotModels,
   gitHubCopilotSlashCommands,
   gitHubCopilotUsageLimits,
   readGitHubCopilotAccount,
 } from "./status.ts";
+
+const decodeSettings = Schema.decodeEffect(GitHubCopilotSettings);
 
 const model = (overrides: Partial<Model>) =>
   ({ id: "m", name: "M", capabilities: {}, ...overrides }) as Model;
@@ -222,4 +232,26 @@ it.effect("force stops a CLI that will not shut down", () =>
     assert.isTrue(Option.isSome(yield* Fiber.join(probe)));
     assert.isTrue(forced);
   }),
+);
+
+// regression: an incompatible CLI showed a generic account error in Settings
+it.effect("tells Settings which side to update when the CLI is incompatible", () =>
+  Effect.gen(function* () {
+    const incompatible = new CopilotCliIncompatibleError({ outdated: "t3code", cause: "mismatch" });
+    // Any binary that answers `--version` gets the check as far as the SDK.
+    const settings = yield* decodeSettings({
+      enabled: true,
+      binaryPath: process.execPath,
+    });
+    const status = yield* checkGitHubCopilotProviderStatus(settings, {}, () =>
+      probeClient({
+        start: async () => {
+          throw incompatible;
+        },
+      }),
+    );
+
+    assert.strictEqual(status.status, "error");
+    assert.strictEqual(status.message, incompatible.message);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -163,8 +163,8 @@ export interface CopilotSdkClient {
     readonly timeoutMs: number;
     /** Lets the model read the checkout, limited by `copilotInvestigationToolDecision`. */
     readonly investigate?: boolean;
-    /** Background work such as a title: runs on a free utility model when the account has one. */
-    readonly utility?: boolean;
+    /** Background work such as a title: a free utility model answers first when its reply passes this. */
+    readonly utility?: (reply: string) => Promise<boolean>;
   }) => Promise<string>;
   readonly stop: () => Promise<unknown>;
   readonly forceStop: () => Promise<void>;
@@ -290,8 +290,11 @@ export async function generateCopilotText(
     readonly timeoutMs: number;
     readonly investigate?: boolean;
   },
-  /** When given, a utility model from this catalog answers first and `input.model` is the fallback. */
-  listUtilityModels?: () => Promise<CopilotSdkModelCatalog>,
+  /** When given, a utility model from `list` answers first and `input.model` is the fallback. */
+  utility?: {
+    readonly list: () => Promise<CopilotSdkModelCatalog>;
+    readonly accept: (reply: string) => Promise<boolean>;
+  },
 ) {
   const ask = async (model: string, timeoutMs: number) => {
     const session = await client.createSession({
@@ -323,14 +326,15 @@ export async function generateCopilotText(
   };
   try {
     await client.start();
-    const utility =
-      listUtilityModels === undefined ? undefined : await utilityModelId(listUtilityModels);
-    if (utility !== undefined) {
-      // Utility models are free but rate limited, so any failure falls back to the chosen model.
-      const reply = await ask(utility, Math.min(input.timeoutMs, UTILITY_REPLY_TIMEOUT_MS)).catch(
-        () => "",
-      );
-      if (reply.trim() !== "") return reply;
+    const utilityModel = utility === undefined ? undefined : await utilityModelId(utility.list);
+    if (utility !== undefined && utilityModel !== undefined) {
+      // Utility models are free but rate limited and weaker, so any failure or unusable reply
+      // falls back to the chosen model.
+      const reply = await ask(
+        utilityModel,
+        Math.min(input.timeoutMs, UTILITY_REPLY_TIMEOUT_MS),
+      ).catch(() => "");
+      if (reply.trim() !== "" && (await utility.accept(reply).catch(() => false))) return reply;
     }
     return await ask(input.model, input.timeoutMs);
   } finally {
@@ -509,7 +513,9 @@ export function makeCopilotSdkClient(input: {
       generateCopilotText(
         client,
         generateInput,
-        utility === true ? () => client.rpc.models.list({ includeUtilityModels: true }) : undefined,
+        utility === undefined
+          ? undefined
+          : { list: () => client.rpc.models.list({ includeUtilityModels: true }), accept: utility },
       ),
     stop: () => client.stop(),
     forceStop: () => client.forceStop(),

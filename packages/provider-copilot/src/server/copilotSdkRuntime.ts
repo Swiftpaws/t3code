@@ -456,7 +456,16 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     NonNullable<SessionOptionsBase["permissions"]>["onRequest"]
   > = (request) => {
     // Copilot ran these unasked until CLI 1.0.119; now it asks so the host can keep doing so.
-    if (request.kind === "shell" && request.readOnly === true) return { kind: "approve-once" };
+    // Policy-managed, sandbox-escaping or file-writing commands still need a person.
+    if (
+      request.kind === "shell" &&
+      request.readOnly === true &&
+      request.managedApprovalRequired !== true &&
+      request.requestSandboxBypass !== true &&
+      request.hasWriteFileRedirection !== true
+    ) {
+      return { kind: "approve-once" };
+    }
     const handler = permissionHandler;
     if (handler === undefined) return { kind: "reject" };
     return runPromise(
