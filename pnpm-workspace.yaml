@@ -448,3 +448,4 @@ minimumReleaseAgeExclude:
   - nitro-ui-navigation@0.3.0
   - nitro-ui-renderer@0.3.0
   - nitro-ui-runtime@0.3.0
+  - "@microsoft/copilot-sdk@2.0.7"

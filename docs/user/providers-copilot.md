@@ -23,6 +23,8 @@ running and answers right away, while background agents keep working.
 When Copilot asks to run something, type a reason in the composer to decline with feedback. Copilot
 reads the reason and carries on.
 
+Commands Copilot judges to be read-only, such as `ls` or `git status`, run without asking.
+
 ## Plans
 
 In Plan mode, Copilot's plan appears as a proposal and it waits for you. Choose **Implement** to run
@@ -63,9 +65,20 @@ Copilot can write thread titles, commit messages, branch names, pull request tit
 descriptions, and review guides when you select it for text generation in **Settings**. It is not
 chosen automatically, because generated text uses your Copilot quota.
 
+Thread titles are the exception: they run on one of Copilot's free utility models when your account
+has one, whichever model you selected, and use no quota.
+
 Review guides can only read the checkout and run `git diff`, `git log`, and `git show`. They are not
 available on Windows, so choose another model for them there.
 
 ## If Copilot reports it is not compatible
 
-T3 Code needs a Copilot CLI that speaks the same protocol. If it says yours does not, update Copilot.
+T3 Code and the Copilot CLI have to speak the same protocol, and the CLI updates itself more often
+than T3 Code does. The message says which one is behind:
+
+- **The Copilot CLI is too old.** Update it. If you have more than one copy installed, set **Binary
+  path** in the provider's settings to the newest one.
+- **The Copilot CLI is newer than T3 Code supports.** Update T3 Code.
+
+The version shown in **Settings > Providers** is the copy T3 Code runs, which can be older than the
+one `copilot --version` reports in your terminal.
