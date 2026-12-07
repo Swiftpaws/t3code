@@ -23,6 +23,8 @@ running and answers right away, while background agents keep working.
 When Copilot asks to run something, type a reason in the composer to decline with feedback. Copilot
 reads the reason and carries on.
 
+Commands Copilot judges to be read-only, such as `ls` or `git status`, run without asking.
+
 ## Plans
 
 In Plan mode, Copilot's plan appears as a proposal and it waits for you. Choose **Implement** to run
@@ -68,4 +70,12 @@ available on Windows, so choose another model for them there.
 
 ## If Copilot reports it is not compatible
 
-T3 Code needs a Copilot CLI that speaks the same protocol. If it says yours does not, update Copilot.
+T3 Code and the Copilot CLI have to speak the same protocol. The message says which one is behind:
+
+- **The Copilot CLI is too old.** Update it. **Settings > Providers** offers the update when npm
+  installed Copilot; otherwise update it the way you installed it. If you have more than one copy,
+  set **Binary path** to the newest one.
+- **The Copilot CLI is newer than T3 Code supports.** Update T3 Code.
+
+The version shown in **Settings > Providers** is the copy T3 Code runs. It can be older than the one
+`copilot --version` reports in your terminal, because the interactive CLI downloads updates for itself.

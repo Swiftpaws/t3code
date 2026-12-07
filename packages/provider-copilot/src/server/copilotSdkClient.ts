@@ -20,6 +20,20 @@ import {
   copilotInvestigationToolDecision,
 } from "./investigationPolicy.ts";
 
+/**
+ * The message for a CLI the SDK refused at startup, or undefined for any other failure. The SDK
+ * accepts one protocol version, and the CLI reports its own, so the message names what to update.
+ */
+export function copilotProtocolMismatchMessage(cause: unknown): string | undefined {
+  const text = cause instanceof Error ? cause.message : String(cause);
+  if (!text.includes("protocol version mismatch")) return undefined;
+  const supported = /SDK supports versions (\d+)-(\d+)/u.exec(text);
+  const reported = /server reports version (\d+)/u.exec(text);
+  return supported !== null && reported !== null && Number(reported[1]) > Number(supported[2])
+    ? "This GitHub Copilot CLI is newer than this T3 Code release supports. Update T3 Code, or set Binary path to an older Copilot CLI."
+    : "This GitHub Copilot CLI is too old for T3 Code. Update the GitHub Copilot CLI, then retry.";
+}
+
 export const MODE_URL = "https://agentclientprotocol.com/protocol/session-modes#";
 export const SDK_MODE_BY_ACP_MODE = {
   [`${MODE_URL}agent`]: "interactive",

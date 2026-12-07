@@ -1,14 +1,22 @@
 import { assert, it } from "@effect/vitest";
 import type { Model } from "@microsoft/copilot-sdk";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProviderDriverKind } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import { resolveQuotaResetDate, type CopilotSdkClient } from "./copilotSdkClient.ts";
+import { GitHubCopilotSettings } from "../settings.ts";
 import {
+  checkGitHubCopilotProviderStatus,
   gitHubCopilotAuth,
   gitHubCopilotModels,
   gitHubCopilotSlashCommands,
@@ -222,4 +230,81 @@ it.effect("force stops a CLI that will not shut down", () =>
     assert.isTrue(Option.isSome(yield* Fiber.join(probe)));
     assert.isTrue(forced);
   }),
+);
+
+const decodeSettings = Schema.decodeSync(GitHubCopilotSettings);
+
+/** A Copilot CLI that only answers `--version`, which the status check runs before the SDK. */
+const fakeCopilot = Effect.fnUntraced(function* (version: string) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "fake-copilot-" });
+  if ((yield* HostProcess.Platform) === "win32") {
+    const command = path.join(directory, "copilot.cmd");
+    yield* fileSystem.writeFileString(command, `@echo GitHub Copilot CLI ${version}.\r\n`);
+    return command;
+  }
+  const command = path.join(directory, "copilot");
+  yield* fileSystem.writeFileString(command, `#!/bin/sh\necho "GitHub Copilot CLI ${version}."\n`);
+  yield* fileSystem.chmod(command, 0o755);
+  return command;
+});
+
+it.effect(
+  "refuses a CLI version the compatibility policy rates broken, and names what to update",
+  () =>
+    Effect.gen(function* () {
+      const binaryPath = yield* fakeCopilot("1.0.100");
+      let started = false;
+      const rated: Array<string> = [];
+      const result = yield* checkGitHubCopilotProviderStatus(
+        decodeSettings({ enabled: true, binaryPath }),
+        {},
+        (driver, version) => {
+          rated.push(`${driver}@${version}`);
+          return Effect.succeed({
+            status: "broken",
+            message: null,
+            recommendedVersion: null,
+            recommendedRange: ">=1.0.113",
+          });
+        },
+        () => {
+          started = true;
+          return probeClient({});
+        },
+      );
+
+      assert.deepEqual(rated, [`${ProviderDriverKind.make("githubCopilot")}@1.0.100`]);
+      assert.isFalse(started);
+      assert.strictEqual(result.status, "error");
+      assert.strictEqual(
+        result.message,
+        "GitHub Copilot CLI 1.0.100 does not work with this T3 Code release. Update GitHub Copilot CLI to >=1.0.113, then retry.",
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// regression: a CLI the SDK refused was reported as an unreadable account, with no fix to try
+it.effect("says which side to update when the SDK refuses the CLI's protocol", () =>
+  Effect.gen(function* () {
+    const binaryPath = yield* fakeCopilot("1.0.130");
+    const result = yield* checkGitHubCopilotProviderStatus(
+      decodeSettings({ enabled: true, binaryPath }),
+      {},
+      undefined,
+      () =>
+        probeClient({
+          start: async () => {
+            throw new Error(
+              "SDK protocol version mismatch: SDK supports versions 4-4, but server reports version 5. Please update your SDK or server to ensure compatibility.",
+            );
+          },
+        }),
+    );
+
+    assert.strictEqual(result.status, "error");
+    assert.strictEqual(result.version, "1.0.130");
+    assert.include(result.message, "Update T3 Code");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

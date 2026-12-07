@@ -432,16 +432,61 @@ it.effect("prefers httpMcpServers when non-empty and preserves user stdio server
   }).pipe(Effect.scoped),
 );
 
-it.effect("explains protocol mismatch without referencing nonexistent ACP transport setting", () =>
+it.effect("says whether the CLI or T3 Code is behind when their protocols differ", () =>
+  Effect.gen(function* () {
+    const start = (serverVersion: number) =>
+      Effect.gen(function* () {
+        const fakes = makeFakes();
+        fakes.failStart(
+          new Error(
+            `SDK protocol version mismatch: SDK supports versions 4-4, but server reports version ${serverVersion}. Please update your SDK or server to ensure compatibility.`,
+          ),
+        );
+        const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
+        return yield* runtime.start().pipe(Effect.flip);
+      });
+
+    assert.include((yield* start(3)).message, "Update the GitHub Copilot CLI");
+    assert.include((yield* start(5)).message, "Update T3 Code");
+  }).pipe(Effect.scoped),
+);
+
+// regression: CLI 1.0.119 started asking before `ls` and `git status` in supervised threads
+it.effect("approves a read-only shell command without asking, and nothing else", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();
-    fakes.failStart(new Error("protocol version mismatch: expected 3"));
+    let asked = 0;
     const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
+    yield* runtime.handleRequestPermission(() =>
+      Effect.sync(() => {
+        asked += 1;
+        return { outcome: { outcome: "selected", optionId: "reject_once" } };
+      }),
+    );
+    yield* runtime.start();
+    const onPermissionRequest = fakes.sessionConfig().permissions?.onRequest;
+    const decide = (request: object) =>
+      Effect.promise(async () =>
+        onPermissionRequest!({ toolCallId: "t1", ...request } as PermissionRequest, {
+          sessionId: "session-1",
+        }),
+      );
 
-    const failure = yield* runtime.start().pipe(Effect.flip);
-
-    assert.include(failure.message, "Update the GitHub Copilot CLI");
-    assert.notInclude(failure.message, "set Copilot transport to ACP");
+    assert.deepEqual(yield* decide({ kind: "shell", readOnly: true }), { kind: "approve-once" });
+    assert.strictEqual(asked, 0);
+    assert.deepEqual(yield* decide({ kind: "shell", readOnly: false }), { kind: "reject" });
+    assert.deepEqual(yield* decide({ kind: "shell" }), { kind: "reject" });
+    assert.deepEqual(yield* decide({ kind: "mcp", readOnly: true }), { kind: "reject" });
+    for (const guard of [
+      { managedApprovalRequired: true },
+      { requestSandboxBypass: true },
+      { hasWriteFileRedirection: true },
+    ]) {
+      assert.deepEqual(yield* decide({ kind: "shell", readOnly: true, ...guard }), {
+        kind: "reject",
+      });
+    }
+    assert.strictEqual(asked, 6);
   }).pipe(Effect.scoped),
 );
 

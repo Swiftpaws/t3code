@@ -25,6 +25,7 @@ import * as AcpErrors from "effect-acp/errors";
 import {
   ACP_MODES,
   ACP_MODE_BY_SDK_MODE,
+  copilotProtocolMismatchMessage,
   DEFAULT_ACP_MODE_ID,
   sdkModeForAcpMode,
   type CopilotSdkClient,
@@ -450,6 +451,17 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   const onPermissionRequest: NonNullable<
     NonNullable<SessionOptionsBase["permissions"]>["onRequest"]
   > = (request) => {
+    // Copilot ran these unasked until CLI 1.0.119; now it asks so the host can keep doing so.
+    // Policy-managed, sandbox-escaping or file-writing commands still need a person.
+    if (
+      request.kind === "shell" &&
+      request.readOnly === true &&
+      request.managedApprovalRequired !== true &&
+      request.requestSandboxBypass !== true &&
+      request.hasWriteFileRedirection !== true
+    ) {
+      return { kind: "approve-once" };
+    }
     const handler = permissionHandler;
     if (handler === undefined) return { kind: "reject" };
     return runPromise(
@@ -583,11 +595,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       try {
         await client.start();
       } catch (cause) {
-        throw String(cause).includes("protocol version mismatch")
-          ? new Error(
-              "This Copilot CLI is not compatible with T3 Code's SDK transport. Update the GitHub Copilot CLI and try again.",
-            )
-          : cause;
+        const mismatch = copilotProtocolMismatchMessage(cause);
+        throw mismatch === undefined ? cause : new Error(mismatch);
       }
     })();
     startPromise = pending;

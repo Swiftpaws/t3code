@@ -1,6 +1,7 @@
 import {
   type ModelCapabilities,
   ProviderDriverKind,
+  type ServerProvider,
   type ServerProviderAuth,
   type ServerProviderModel,
   type ServerProviderSlashCommand,
@@ -23,7 +24,19 @@ import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
+import {
+  brokenVersionDetail,
+  noCompatibilityPolicy,
+  type ProviderCompatibilityLookup,
+} from "@t3tools/provider-core/server/compatibility";
+import {
+  enrichProviderSnapshotWithVersionAdvisory,
+  type ProviderMaintenanceCapabilities,
+} from "@t3tools/provider-core/server/maintenanceResolver";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import { causeErrorTag } from "@t3tools/shared/observability";
+import type * as HttpClient from "effect/http/HttpClient";
 import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -39,6 +52,7 @@ import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 import type { GitHubCopilotSettings } from "../settings.ts";
 import {
   copilotLaunchCommand,
+  copilotProtocolMismatchMessage,
   isWindowsShim,
   makeCopilotSdkClient,
   type CopilotSdkClient,
@@ -223,7 +237,11 @@ const runCopilotVersion = Effect.fn("GitHubCopilotProvider.runCopilotVersion")(f
   command: string,
   environment: NodeJS.ProcessEnv,
 ) {
-  const spawnCommand = yield* resolveSpawnCommand(command, ["--version"], { env: environment });
+  // Without the flag, an npm or WinGet install reports the newer copy it downloaded for itself,
+  // which the SDK never runs.
+  const spawnCommand = yield* resolveSpawnCommand(command, ["--version", "--no-auto-update"], {
+    env: environment,
+  });
   return yield* spawnAndCollect(
     command,
     ChildProcess.make(spawnCommand.command, spawnCommand.args, {
@@ -312,6 +330,7 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
   function* (
     settings: GitHubCopilotSettings,
     environment: NodeJS.ProcessEnv,
+    compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
     makeClient: typeof makeCopilotSdkClient = makeCopilotSdkClient,
   ): Effect.fn.Return<
     ServerProviderDraft,
@@ -349,6 +368,24 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
     }
     const output = versionResult.success.value;
     const version = parseGenericCliVersion(`${output.stdout}\n${output.stderr}`);
+    // A version the policy rates broken cannot start under this SDK, so skip the account probe.
+    const broken =
+      version === null
+        ? undefined
+        : brokenVersionDetail({
+            name: "GitHub Copilot CLI",
+            version,
+            advisory: yield* compatibility(DRIVER_KIND, version),
+          });
+    if (broken !== undefined) {
+      return snapshot(settings, checkedAt, {
+        installed: true,
+        version,
+        status: "error",
+        auth: { status: "unknown" },
+        message: broken,
+      });
+    }
 
     const launch = yield* resolveCopilotLaunch(settings, environment);
     const account = yield* readGitHubCopilotAccount(
@@ -359,15 +396,20 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
       }),
     ).pipe(Effect.result);
     if (Result.isFailure(account) || Option.isNone(account.success)) {
+      const mismatch = Result.isFailure(account)
+        ? copilotProtocolMismatchMessage(account.failure.cause)
+        : undefined;
       return snapshot(settings, checkedAt, {
         installed: true,
         version,
-        status: "warning",
+        status: mismatch === undefined ? "warning" : "error",
         auth: { status: "unknown" },
         // The SDK cannot spawn a shim, so an unresolved one fails here while `--version` worked.
-        message: isWindowsShim(launch)
-          ? `Could not find copilot.exe behind ${launch}. Set Binary path in the provider settings to copilot.exe.`
-          : "Could not read your GitHub Copilot account from the CLI.",
+        message:
+          mismatch ??
+          (isWindowsShim(launch)
+            ? `Could not find copilot.exe behind ${launch}. Set Binary path in the provider settings to copilot.exe.`
+            : "Could not read your GitHub Copilot account from the CLI."),
       });
     }
     const { auth, models, commands, quota } = account.success.value;
@@ -420,3 +462,26 @@ export const checkGitHubCopilotUsageLimits = Effect.fn("checkGitHubCopilotUsageL
   }
   return gitHubCopilotUsageLimits(quota, checkedAt);
 });
+
+/** Adds the newest published version and how to update to it, as other CLI providers do. */
+export const enrichGitHubCopilotSnapshot = (input: {
+  readonly snapshot: ServerProvider;
+  readonly maintenanceCapabilities: ProviderMaintenanceCapabilities;
+  readonly enableProviderUpdateChecks?: boolean;
+  readonly publishSnapshot: (snapshot: ServerProvider) => Effect.Effect<void>;
+}): Effect.Effect<
+  void,
+  never,
+  HttpClient.HttpClient | ProviderLatestVersions.ProviderLatestVersions
+> =>
+  enrichProviderSnapshotWithVersionAdvisory(input.snapshot, input.maintenanceCapabilities, {
+    enableProviderUpdateChecks: input.enableProviderUpdateChecks,
+  }).pipe(
+    Effect.flatMap(input.publishSnapshot),
+    Effect.catchCause((cause) =>
+      Effect.logWarning("GitHub Copilot version advisory enrichment failed", {
+        errorTag: causeErrorTag(cause),
+      }),
+    ),
+    Effect.asVoid,
+  );

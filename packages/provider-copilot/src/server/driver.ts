@@ -8,7 +8,9 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as HttpClient from "effect/http/HttpClient";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -17,7 +19,11 @@ import {
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
-import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import {
+  makeCachedProviderMaintenanceResolution,
+  makePackageManagedProviderMaintenanceResolver,
+  resolveProviderMaintenanceCapabilitiesEffect,
+} from "@t3tools/provider-core/server/maintenanceResolver";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import {
   haveProviderSnapshotSettingsChanged,
@@ -29,22 +35,27 @@ import {
   buildInitialGitHubCopilotProviderSnapshot,
   checkGitHubCopilotProviderStatus,
   checkGitHubCopilotUsageLimits,
+  enrichGitHubCopilotSnapshot,
 } from "./status.ts";
 import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 import { gitHubCopilotUsageReader } from "./usage.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("githubCopilot");
 const decodeSettings = Schema.decodeSync(GitHubCopilotSettings);
-// The Copilot CLI updates itself, so T3 offers no one-click update.
-const MAINTENANCE = makeManualOnlyProviderMaintenanceCapabilities({
+// SDK sessions never update the CLI, and `copilot update` only updates the copy the interactive CLI
+// downloads for itself, so the update goes through the package manager that installed Copilot.
+const UPDATE = makePackageManagedProviderMaintenanceResolver({
   provider: DRIVER_KIND,
-  packageName: null,
+  npmPackageName: "@github/copilot",
+  nativeUpdate: null,
 });
 
 export type GitHubCopilotDriverEnv =
   | GitHubCopilotAdapterV2DriverEnv
   | ChildProcessSpawner.ChildProcessSpawner
   | SecureRandom.SecureRandom
+  | HttpClient.HttpClient
+  | ProviderLatestVersions.ProviderLatestVersions
   | ProviderHost.ProviderHost;
 
 export const GitHubCopilotDriver: ProviderDriver<
@@ -87,11 +98,25 @@ export const GitHubCopilotDriver: ProviderDriver<
       continuationGroupKey: continuationIdentity.continuationKey,
     });
     const effectiveConfig = { ...config, enabled } satisfies GitHubCopilotSettings;
+    const host = yield* ProviderHost.ProviderHost;
+    const httpClient = yield* HttpClient.HttpClient;
+    const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
+    const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
+      resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
+        binaryPath: effectiveConfig.binaryPath,
+        env: processEnv,
+        npmCacheDir: path.join(host.paths.providerStatusCacheDir, "npm"),
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      ),
+    );
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<
       ProviderSnapshotSettings<GitHubCopilotSettings>
     >({
-      resolveMaintenance: () => Effect.succeed(MAINTENANCE),
+      resolveMaintenance,
       getSettings: snapshotSettings.getSettings,
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
@@ -99,7 +124,11 @@ export const GitHubCopilotDriver: ProviderDriver<
         buildInitialGitHubCopilotProviderSnapshot(settings.provider).pipe(
           Effect.map(stampIdentity),
         ),
-      checkProvider: checkGitHubCopilotProviderStatus(effectiveConfig, processEnv).pipe(
+      checkProvider: checkGitHubCopilotProviderStatus(
+        effectiveConfig,
+        processEnv,
+        host.compatibility,
+      ).pipe(
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -110,6 +139,20 @@ export const GitHubCopilotDriver: ProviderDriver<
         Effect.provideService(Path.Path, path),
       ),
       recoverUsageOnInterval: true,
+      awaitEnrichmentOnRefresh: true,
+      enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
+        resolveMaintenance().pipe(
+          Effect.flatMap((maintenanceCapabilities) =>
+            enrichGitHubCopilotSnapshot({
+              snapshot: currentSnapshot,
+              maintenanceCapabilities,
+              enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
+              publishSnapshot,
+            }),
+          ),
+          Effect.provideService(HttpClient.HttpClient, httpClient),
+          Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
+        ),
     }).pipe(
       Effect.mapError(
         (cause) =>
