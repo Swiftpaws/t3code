@@ -51,6 +51,7 @@ export function makeGitHubCopilotTextGeneration(input: {
       env: input.environment,
     });
     const timeoutMs = request.investigate?.timeoutMs ?? TIMEOUT_MS;
+    const runPromise = Effect.runPromiseWith(yield* Effect.context<S["DecodingServices"]>());
     const reply = yield* Effect.tryPromise({
       try: () =>
         client.generateText({
@@ -59,6 +60,13 @@ export function makeGitHubCopilotTextGeneration(input: {
           prompt: request.prompt,
           timeoutMs,
           investigate: request.investigate !== undefined,
+          // GitHub serves session naming from free utility models, so a title usually costs no quota.
+          ...(request.operation === "generateThreadTitle"
+            ? {
+                utility: (reply: string) =>
+                  runPromise(Effect.isSuccess(decodeJsonReply(request, PROVIDER, reply))),
+              }
+            : {}),
         }),
       catch: (cause) =>
         new TextGenerationError({

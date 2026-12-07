@@ -176,6 +176,8 @@ export interface CopilotSdkClient {
     readonly timeoutMs: number;
     /** Lets the model read the checkout, limited by `copilotInvestigationToolDecision`. */
     readonly investigate?: boolean;
+    /** Background work such as a title: a free utility model answers first when its reply passes this. */
+    readonly utility?: (reply: string) => Promise<boolean>;
   }) => Promise<string>;
   readonly stop: () => Promise<unknown>;
   readonly forceStop: () => Promise<void>;
@@ -278,6 +280,20 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
   } satisfies CopilotSdkSession;
 }
 
+const UTILITY_REPLY_TIMEOUT_MS = 30_000;
+
+async function utilityModelId(list: () => Promise<CopilotSdkModelCatalog>) {
+  try {
+    const { models } = await list();
+    return models.find(
+      (model) =>
+        model.utility === true && (model.policy === undefined || model.policy.state === "enabled"),
+    )?.id;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function generateCopilotText(
   client: Pick<CopilotClient, "start" | "createSession" | "deleteSession" | "stop">,
   input: {
@@ -287,11 +303,15 @@ export async function generateCopilotText(
     readonly timeoutMs: number;
     readonly investigate?: boolean;
   },
+  /** When given, a utility model from `list` answers first and `input.model` is the fallback. */
+  utility?: {
+    readonly list: () => Promise<CopilotSdkModelCatalog>;
+    readonly accept: (reply: string) => Promise<boolean>;
+  },
 ) {
-  try {
-    await client.start();
+  const ask = async (model: string, timeoutMs: number) => {
     const session = await client.createSession({
-      model: input.model,
+      model,
       workingDirectory: input.cwd,
       tools: { availableTools: input.investigate === true ? INVESTIGATION_TOOLS : [] },
       permissions: {
@@ -311,11 +331,25 @@ export async function generateCopilotText(
         : {}),
     });
     try {
-      return (await session.sendAndWait(input.prompt, input.timeoutMs))?.data.content ?? "";
+      return (await session.sendAndWait(input.prompt, timeoutMs))?.data.content ?? "";
     } finally {
       await session.disconnect().catch(() => undefined);
       await client.deleteSession(session.sessionId).catch(() => undefined);
     }
+  };
+  try {
+    await client.start();
+    const utilityModel = utility === undefined ? undefined : await utilityModelId(utility.list);
+    if (utility !== undefined && utilityModel !== undefined) {
+      // Utility models are free but rate limited and weaker, so any failure or unusable reply
+      // falls back to the chosen model.
+      const reply = await ask(
+        utilityModel,
+        Math.min(input.timeoutMs, UTILITY_REPLY_TIMEOUT_MS),
+      ).catch(() => "");
+      if (reply.trim() !== "" && (await utility.accept(reply).catch(() => false))) return reply;
+    }
+    return await ask(input.model, input.timeoutMs);
   } finally {
     await client.stop();
   }
@@ -446,7 +480,14 @@ export function makeCopilotSdkClient(input: {
       } while (cursor !== undefined);
       return events;
     },
-    generateText: (generateInput) => generateCopilotText(client, generateInput),
+    generateText: ({ utility, ...generateInput }) =>
+      generateCopilotText(
+        client,
+        generateInput,
+        utility === undefined
+          ? undefined
+          : { list: () => client.rpc.models.list({ includeUtilityModels: true }), accept: utility },
+      ),
     stop: () => client.stop(),
     forceStop: () => client.forceStop(),
   };

@@ -808,6 +808,55 @@ it("limits only an investigation to read-only tools behind the hook", async () =
   assert.isDefined(configs[1]?.hooks?.handlers?.onPreToolUse);
 });
 
+it("answers background text on a utility model and falls back to the chosen model", async () => {
+  const asked: Array<string | undefined> = [];
+  const replies: Record<string, string | Error> = { free: "from free", m: "from m" };
+  const client = {
+    start: async () => undefined,
+    createSession: async (config: Parameters<CopilotClient["createSession"]>[0]) => {
+      asked.push(config.model);
+      return {
+        sessionId: "text",
+        sendAndWait: async () => {
+          const reply = replies[config.model ?? ""];
+          if (reply instanceof Error) throw reply;
+          return { data: { content: reply } };
+        },
+        disconnect: async () => undefined,
+      } as unknown as CopilotSession;
+    },
+    deleteSession: async () => undefined,
+    stop: async () => [],
+  };
+  const input = { cwd: "/repo", model: "m", prompt: "p", timeoutMs: 1 };
+  const catalog = (models: ReadonlyArray<Partial<Model>>) => ({
+    list: async () => ({ models }) as CopilotSdkModelCatalog,
+    accept: async (reply: string) => reply !== "unusable",
+  });
+  const utilityModels = catalog([
+    { id: "paid" },
+    { id: "blocked", utility: true, policy: { state: "disabled", terms: "" } },
+    { id: "free", utility: true },
+  ]);
+
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from free");
+  replies.free = new Error("rate limited");
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
+  replies.free = " ";
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
+  assert.strictEqual(await generateCopilotText(client, input, catalog([{ id: "paid" }])), "from m");
+  const unavailable = {
+    ...utilityModels,
+    list: async () => {
+      throw new Error("models unavailable");
+    },
+  };
+  assert.strictEqual(await generateCopilotText(client, input, unavailable), "from m");
+  replies.free = "unusable";
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
+  assert.deepEqual(asked, ["free", "free", "m", "free", "m", "m", "m", "free", "m"]);
+});
+
 it("stops the client when a text generation session cannot start", async () => {
   let stopped = false;
   const generated = generateCopilotText(
