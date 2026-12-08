@@ -60,7 +60,11 @@ import {
   type CopilotSdkModelCatalog,
   type CopilotSdkQuotaResult,
 } from "./copilotSdkClient.ts";
-import { isCopilotAutoModel, visibleCopilotAutoTiers } from "./copilotSdkEvents.ts";
+import {
+  copilotContextTiers,
+  isCopilotAutoModel,
+  visibleCopilotAutoTiers,
+} from "./copilotSdkEvents.ts";
 
 class GitHubCopilotProbeError extends Schema.TaggedError<GitHubCopilotProbeError>()(
   "GitHubCopilotProbeError",
@@ -154,6 +158,7 @@ export function gitHubCopilotModels(
   return catalog.models.flatMap((model) => {
     if (model.policy !== undefined && model.policy.state !== "enabled") return [];
     const efforts = model.supportedReasoningEfforts ?? [];
+    const contextTiers = copilotContextTiers(model);
     const optionDescriptors = [
       ...(efforts.length === 0
         ? []
@@ -171,6 +176,19 @@ export function gitHubCopilotModels(
       ...(isCopilotAutoModel(model.id) && autoTierDescriptor !== undefined
         ? [autoTierDescriptor]
         : []),
+      ...(contextTiers.length === 0
+        ? []
+        : [
+            buildSelectOptionDescriptor({
+              id: "context_tier",
+              label: "Context",
+              options: contextTiers.map((tier) => ({
+                value: tier.id,
+                label: tier.label,
+                isDefault: tier.id === "default",
+              })),
+            }),
+          ]),
     ];
     return [
       {

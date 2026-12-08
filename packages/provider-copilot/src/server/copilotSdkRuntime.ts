@@ -50,6 +50,7 @@ import {
   copilotSdkMcpServers,
   copilotSdkPrompt,
   copilotSlashCommand,
+  copilotContextTiers,
   currentAutoTier,
   makeCopilotSdkEventTranslator,
   makeInitializeResult,
@@ -235,6 +236,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   let modelId = "";
   let reasoningEffort: string | undefined;
   let autoTier: string | undefined;
+  let contextTier: string | undefined;
   let allowAll = false;
   let activePrompt: ActivePrompt | undefined;
   // True while the main agent works. Interrupting after it finished loses the queued message.
@@ -279,6 +281,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         modelId,
         reasoningEffort,
         autoTier,
+        contextTier,
         allowAll,
       }),
     ),
@@ -361,6 +364,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
             current.value.reasoningEffort ??
             models.find((candidate) => candidate.id === modelId)?.defaultReasoningEffort;
           autoTier = currentAutoTier(current.value, auto);
+          contextTier = current.value.contextTier;
           yield* publishConfig;
         }
       }
@@ -573,6 +577,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const model = models.find((candidate) => candidate.id === modelId);
     reasoningEffort = current.reasoningEffort ?? model?.defaultReasoningEffort;
     autoTier = currentAutoTier(current, auto);
+    contextTier = current.contextTier;
     yield* publishConfig;
     yield* refreshCommands.pipe(Effect.ignore);
     const result = {
@@ -677,6 +682,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         yield* sdk(method, () => active.switchModel(text));
         modelId = text;
         reasoningEffort = models.find((model) => model.id === text)?.defaultReasoningEffort;
+        contextTier = undefined;
         break;
       case "reasoning_effort":
         yield* sdk(method, () => active.setReasoningEffort(text));
@@ -692,6 +698,24 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         }
         yield* sdk(method, () => active.setAutoTier(text));
         autoTier = text;
+        break;
+      }
+      case "context_tier": {
+        const tier = copilotContextTiers(models.find((model) => model.id === modelId)).find(
+          (candidate) => candidate.id === text,
+        );
+        if (tier === undefined) return yield* unsupported(`context_tier ${text}`);
+        // Selecting the tier already in use would switch the model for nothing.
+        if ((contextTier ?? "default") !== tier.id) {
+          yield* sdk(method, () =>
+            active.setContextTier({
+              modelId,
+              contextTier: tier.id,
+              ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+            }),
+          );
+          contextTier = tier.id;
+        }
         break;
       }
       case "allow_all":

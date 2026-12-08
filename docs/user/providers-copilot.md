@@ -30,10 +30,16 @@ Commands Copilot judges to be read-only, such as `ls` or `git status`, run witho
 In Plan mode, Copilot's plan appears as a proposal and it waits for you. Choose **Implement** to run
 it, or send feedback to refine it.
 
-## Reasoning and Auto tiers
+## Reasoning, context and Auto tiers
 
 Models that support reasoning show a **Reasoning** level in the model picker. Selecting **Auto**
 (or **Copilot Fusion**) exposes any routing tiers advertised by the Copilot CLI for your account.
+
+Models that Copilot offers with two context windows show a **Context** choice. **Long** accepts
+larger inputs and is billed at Copilot's long-context rate. Choose it when a thread stops with "static
+system messages and tool definitions exceed this model's context budget": your instructions and
+tools, including every MCP server Copilot loads, no longer fit the default window. Removing MCP
+servers you do not use from Copilot's configuration also helps.
 
 ## Account quota and usage statistics
 

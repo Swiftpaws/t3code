@@ -117,11 +117,18 @@ export interface CopilotSdkSession {
     readonly reasoningEffort?: string;
     readonly autoTier?: string;
     readonly pendingAutoTier?: string | null;
+    readonly contextTier?: string;
   }>;
   readonly currentMode?: () => Promise<SdkMode>;
   readonly switchModel: (modelId: string) => Promise<void>;
   readonly setReasoningEffort: (effort: string) => Promise<void>;
   readonly setAutoTier: (autoTier: string) => Promise<void>;
+  /** Copilot sets the tier with the model, so the model and its reasoning level are sent again. */
+  readonly setContextTier: (input: {
+    readonly modelId: string;
+    readonly contextTier: "default" | "long_context";
+    readonly reasoningEffort?: string;
+  }) => Promise<void>;
   readonly setMode: (mode: SdkMode) => Promise<void>;
   readonly setApproveAll: (enabled: boolean) => Promise<void>;
   readonly history: () => Promise<ReadonlyArray<SessionEvent>>;
@@ -228,6 +235,9 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
     },
     setAutoTier: async (autoTier) => {
       await session.setAutoTier(autoTier);
+    },
+    setContextTier: async (input) => {
+      await session.rpc.model.switchTo(input);
     },
     setMode: async (mode) => {
       await session.rpc.mode.set({ mode });

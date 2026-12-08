@@ -134,6 +134,7 @@ function makeFakeSdkClient() {
     },
     setReasoningEffort: async () => undefined,
     setAutoTier: async () => undefined,
+    setContextTier: async () => undefined,
     setMode: async () => undefined,
     setApproveAll: async () => undefined,
     history: async () => [],

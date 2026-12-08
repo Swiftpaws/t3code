@@ -27,6 +27,36 @@ import {
 const model = (overrides: Partial<Model>) =>
   ({ id: "m", name: "M", capabilities: {}, ...overrides }) as Model;
 
+it("offers a context choice only for models with a long context window", () => {
+  const [tiered, plain] = gitHubCopilotModels({
+    models: [
+      model({
+        id: "tiered",
+        billing: {
+          tokenPrices: { maxPromptTokens: 168_000, longContext: { maxPromptTokens: 1_000_000 } },
+        },
+      }),
+      model({ id: "plain" }),
+    ],
+  });
+  const [descriptor] = tiered?.capabilities?.optionDescriptors ?? [];
+  assert.strictEqual(descriptor?.id, "context_tier");
+  assert.deepEqual(
+    descriptor?.type === "select"
+      ? descriptor.options.map((option) => ({
+          id: option.id,
+          label: option.label,
+          isDefault: option.isDefault ?? false,
+        }))
+      : [],
+    [
+      { id: "default", label: "Default (168K)", isDefault: true },
+      { id: "long_context", label: "Long (1M)", isDefault: false },
+    ],
+  );
+  assert.deepEqual(plain?.capabilities?.optionDescriptors ?? [], []);
+});
+
 it("lists only usable models, each with its own reasoning levels and advertised Auto tiers", () => {
   const models = gitHubCopilotModels({
     models: [

@@ -55,6 +55,7 @@ function makeFakes() {
   let currentModelId = "model-a";
   let currentEffort: string | undefined = "medium";
   let currentAutoTier: string | undefined;
+  let currentContextTier: string | undefined;
   let currentMode: SdkMode = "interactive";
   let currentSessionId = "session-1";
   const makeSession = (sessionId: string): CopilotSdkSession => ({
@@ -88,6 +89,7 @@ function makeFakes() {
       modelId: currentModelId,
       ...(currentEffort === undefined ? {} : { reasoningEffort: currentEffort }),
       ...(currentAutoTier === undefined ? {} : { autoTier: currentAutoTier }),
+      ...(currentContextTier === undefined ? {} : { contextTier: currentContextTier }),
     }),
     currentMode: async () => currentMode,
     switchModel: async (modelId) => {
@@ -100,6 +102,12 @@ function makeFakes() {
     setAutoTier: async (tier) => {
       currentAutoTier = tier;
       calls.push(`autoTier:${tier}`);
+    },
+    setContextTier: async (input) => {
+      currentContextTier = input.contextTier;
+      calls.push(
+        `contextTier:${input.modelId}:${input.contextTier}:${input.reasoningEffort ?? ""}`,
+      );
     },
     setMode: async (mode) => {
       currentMode = mode;
@@ -504,6 +512,51 @@ it.effect("applies a reasoning level when Copilot reports no current one", () =>
     assert.isTrue(options.some((option) => option.id === "reasoning_effort"));
     yield* runtime.setConfigOption("reasoning_effort", "low");
     assert.include(fakes.calls, "effort:low");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("offers the long context window only where a model has one, keeping its reasoning", () =>
+  Effect.gen(function* () {
+    const fakes = makeFakes();
+    fakes.setModels(
+      [
+        {
+          id: "model-a",
+          name: "A",
+          supportedReasoningEfforts: ["medium", "high"],
+          billing: {
+            tokenPrices: { maxPromptTokens: 168_000, longContext: { maxPromptTokens: 936_000 } },
+          },
+        } as Model,
+        { id: "model-b", name: "B" } as Model,
+      ],
+      "high",
+    );
+    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
+    yield* runtime.start();
+    const option = (yield* runtime.getConfigOptions).find(({ id }) => id === "context_tier");
+    assert.strictEqual(option?.currentValue, "default");
+    assert.deepEqual(option?.type === "select" ? option.options : [], [
+      { value: "default", name: "Default (168K)" },
+      { value: "long_context", name: "Long (936K)" },
+    ]);
+
+    yield* runtime.setConfigOption("context_tier", "default");
+    assert.isFalse(fakes.calls.some((call) => call.startsWith("contextTier:")));
+
+    const updated = yield* runtime.setConfigOption("context_tier", "long_context");
+    assert.include(fakes.calls, "contextTier:model-a:long_context:high");
+    assert.strictEqual(
+      updated.configOptions.find(({ id }) => id === "context_tier")?.currentValue,
+      "long_context",
+    );
+
+    const switched = yield* runtime.setConfigOption("model", "model-b");
+    assert.isFalse(switched.configOptions.some(({ id }) => id === "context_tier"));
+    const rejected = yield* runtime
+      .setConfigOption("context_tier", "long_context")
+      .pipe(Effect.flip);
+    assert.isTrue(isAcpRequestError(rejected));
   }).pipe(Effect.scoped),
 );
 

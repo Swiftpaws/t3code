@@ -86,6 +86,30 @@ export const visibleCopilotAutoTiers = (
 ): ReadonlyArray<CopilotSdkAutoTier> =>
   (auto?.tiers ?? []).filter((tier) => tier.status.enabled && tier.status.pickerVisible !== false);
 
+const formatTokens = (tokens: number) =>
+  tokens >= 1_000_000
+    ? `${Number((tokens / 1_000_000).toFixed(1))}M`
+    : `${Math.round(tokens / 1_000)}K`;
+
+/** The context windows a model can be pinned to; empty when Copilot offers only one. */
+export const copilotContextTiers = (
+  model: Pick<Model, "billing" | "supportedContextTiers"> | undefined,
+): ReadonlyArray<{ readonly id: "default" | "long_context"; readonly label: string }> => {
+  const prices = model?.billing?.tokenPrices;
+  if (
+    prices?.longContext === undefined &&
+    model?.supportedContextTiers?.includes("long_context") !== true
+  ) {
+    return [];
+  }
+  const label = (name: string, tokens: number | undefined) =>
+    tokens === undefined ? name : `${name} (${formatTokens(tokens)})`;
+  return [
+    { id: "default", label: label("Default", prices?.maxPromptTokens) },
+    { id: "long_context", label: label("Long", prices?.longContext?.maxPromptTokens) },
+  ];
+};
+
 export const currentAutoTier = (
   current: { readonly autoTier?: string; readonly pendingAutoTier?: string | null },
   auto: CopilotSdkModelCatalog["auto"],
@@ -467,10 +491,12 @@ export function copilotSdkConfigOptions(input: {
   readonly modelId: string;
   readonly reasoningEffort: string | undefined;
   readonly autoTier: string | undefined;
+  readonly contextTier: string | undefined;
   readonly allowAll: boolean;
 }): ReadonlyArray<AcpSchema.SessionConfigOption> {
-  const efforts =
-    input.models.find((model) => model.id === input.modelId)?.supportedReasoningEfforts ?? [];
+  const model = input.models.find((candidate) => candidate.id === input.modelId);
+  const efforts = model?.supportedReasoningEfforts ?? [];
+  const contextTiers = copilotContextTiers(model);
   const autoTiers = isCopilotAutoModel(input.modelId) ? visibleCopilotAutoTiers(input.auto) : [];
   return [
     {
@@ -532,6 +558,19 @@ export function copilotSdkConfigOptions(input: {
               name: tier.displayName,
               ...(tier.description ? { description: tier.description } : {}),
             })),
+          },
+        ]),
+    ...(contextTiers.length === 0
+      ? []
+      : [
+          {
+            type: "select" as const,
+            id: "context_tier",
+            name: "Context",
+            description:
+              "The context window to use. Long context accepts larger inputs and is billed at its own rate.",
+            currentValue: input.contextTier ?? "default",
+            options: contextTiers.map((tier) => ({ value: tier.id, name: tier.label })),
           },
         ]),
     {
