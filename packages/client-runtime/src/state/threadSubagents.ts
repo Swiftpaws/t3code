@@ -1,9 +1,10 @@
 import * as DateTime from "effect/DateTime";
-import type {
-  EnvironmentId,
-  OrchestrationV2Subagent,
-  OrchestrationV2ThreadProjection,
-  ThreadId,
+import {
+  canStopNativeSubagent,
+  type EnvironmentId,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadProjection,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 
@@ -211,13 +212,7 @@ export function resolveSubagentStopTarget(
       input: { threadId: subagent.threadId, subagentId: subagent.id },
     };
   }
-  if (
-    subagent.origin === "provider_native" &&
-    subagent.driver === "claudeAgent" &&
-    subagent.runId !== null &&
-    subagent.nativeTaskRef?.strength === "strong" &&
-    subagent.nativeTaskRef.nativeId !== null
-  ) {
+  if (canStopNativeSubagent(subagent)) {
     return {
       kind: "subagent" as const,
       input: { threadId: subagent.threadId, subagentId: subagent.id },
