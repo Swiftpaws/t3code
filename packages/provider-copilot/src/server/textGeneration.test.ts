@@ -170,7 +170,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
         })
         .pipe(Effect.flip, Effect.forkChild);
       yield* Deferred.await(started);
-      yield* TestClock.adjust("210 seconds");
+      yield* TestClock.adjust("240 seconds");
 
       const failure = yield* Fiber.join(title);
       assert.include(failure.detail, "did not respond");

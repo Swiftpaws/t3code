@@ -280,7 +280,20 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
   } satisfies CopilotSdkSession;
 }
 
-const UTILITY_REPLY_TIMEOUT_MS = 30_000;
+/** The longest the utility stage, catalog lookup included, may delay the chosen model. */
+export const UTILITY_STAGE_TIMEOUT_MS = 30_000;
+
+function withinUtilityStage<A>(work: Promise<A>): Promise<A | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<undefined>((resolve) => {
+      // Promise code outside any Effect runtime, like the SDK calls it wraps.
+      // @effect-diagnostics-next-line globalTimers:off
+      timer = setTimeout(() => resolve(undefined), UTILITY_STAGE_TIMEOUT_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 async function utilityModelId(list: () => Promise<CopilotSdkModelCatalog>) {
   try {
@@ -339,15 +352,21 @@ export async function generateCopilotText(
   };
   try {
     await client.start();
-    const utilityModel = utility === undefined ? undefined : await utilityModelId(utility.list);
-    if (utility !== undefined && utilityModel !== undefined) {
-      // Utility models are free but rate limited and weaker, so any failure or unusable reply
-      // falls back to the chosen model.
-      const reply = await ask(
-        utilityModel,
-        Math.min(input.timeoutMs, UTILITY_REPLY_TIMEOUT_MS),
-      ).catch(() => "");
-      if (reply.trim() !== "" && (await utility.accept(reply).catch(() => false))) return reply;
+    if (utility !== undefined) {
+      // Utility models are free but rate limited and weaker, so any failure, unusable reply or
+      // stall falls back to the chosen model.
+      const utilityReply = async () => {
+        const model = await utilityModelId(utility.list);
+        if (model === undefined) return undefined;
+        const reply = await ask(model, Math.min(input.timeoutMs, UTILITY_STAGE_TIMEOUT_MS)).catch(
+          () => "",
+        );
+        return reply.trim() !== "" && (await utility.accept(reply).catch(() => false))
+          ? reply
+          : undefined;
+      };
+      const reply = await withinUtilityStage(utilityReply());
+      if (reply !== undefined) return reply;
     }
     return await ask(input.model, input.timeoutMs);
   } finally {

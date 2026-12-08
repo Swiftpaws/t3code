@@ -14,7 +14,11 @@ import * as Path from "effect/Path";
 import type * as Schema from "effect/Schema";
 
 import type { GitHubCopilotSettings } from "../settings.ts";
-import { copilotLaunchCommand, makeCopilotSdkClient } from "./copilotSdkClient.ts";
+import {
+  copilotLaunchCommand,
+  makeCopilotSdkClient,
+  UTILITY_STAGE_TIMEOUT_MS,
+} from "./copilotSdkClient.ts";
 
 const PROVIDER = "GitHub Copilot";
 const TIMEOUT_MS = 180_000;
@@ -88,7 +92,10 @@ export function makeGitHubCopilotTextGeneration(input: {
         }).pipe(Effect.ignore),
       ),
       Effect.timeoutOrElse({
-        duration: timeoutMs + STARTUP_TIMEOUT_MS,
+        duration:
+          timeoutMs +
+          STARTUP_TIMEOUT_MS +
+          (request.operation === "generateThreadTitle" ? UTILITY_STAGE_TIMEOUT_MS : 0),
         orElse: () =>
           Effect.fail(
             new TextGenerationError({
