@@ -65,9 +65,11 @@ Copilot can write thread titles, commit messages, branch names, pull request tit
 descriptions, and review guides when you select it for text generation in **Settings**. It is not
 chosen automatically, because generated text uses your Copilot quota.
 
-Thread titles are the exception: they run on one of Copilot's free utility models when your account
-has one, whichever model you selected. If that model is unavailable or its answer is unusable, the
-title falls back to your selected model and uses your quota.
+Thread titles can avoid that. Turn on **Free thread titles** in the provider's settings and titles
+are first asked of one of Copilot's free utility models, when your account has one, whichever model
+you selected. If that model is unavailable, its answer is unusable, or it takes longer than **Free
+title time limit** (30 seconds unless you set another), the title falls back to your selected model
+and uses your quota.
 
 Review guides can only read the checkout and run `git diff`, `git log`, and `git show`. They are not
 available on Windows, so choose another model for them there.

@@ -21,7 +21,9 @@ import {
 } from "./copilotSdkClient.ts";
 import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 
-const settings = Schema.decodeSync(GitHubCopilotSettings)({ binaryPath: process.execPath });
+const decodeSettings = Schema.decodeSync(GitHubCopilotSettings);
+const settings = decodeSettings({ binaryPath: process.execPath });
+const freeTitleSettings = decodeSettings({ binaryPath: process.execPath, freeThreadTitles: true });
 const posixSettings = Schema.decodeSync(GitHubCopilotSettings)({
   binaryPath: process.execPath.replaceAll("\\", "/"),
 });
@@ -32,7 +34,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
       let model: string | undefined;
       let utility: ((reply: string) => Promise<boolean>) | undefined;
       const generation = makeGitHubCopilotTextGeneration({
-        settings,
+        settings: freeTitleSettings,
         environment: {},
         fileSystem: yield* FileSystem.FileSystem,
         path: yield* Path.Path,
@@ -170,11 +172,53 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
         })
         .pipe(Effect.flip, Effect.forkChild);
       yield* Deferred.await(started);
-      yield* TestClock.adjust("240 seconds");
+      yield* TestClock.adjust("210 seconds");
 
       const failure = yield* Fiber.join(title);
       assert.include(failure.detail, "did not respond");
       assert.isTrue(forced);
+    }),
+  );
+
+  it.effect("asks a free model for titles only when the setting is on, for the set time", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sentWith = (extra: { freeThreadTitles?: boolean; freeThreadTitleTimeout?: string }) =>
+        Effect.gen(function* () {
+          let sent: { readonly utility?: unknown; readonly utilityTimeoutMs?: number } | undefined;
+          yield* makeGitHubCopilotTextGeneration({
+            settings: decodeSettings({ binaryPath: process.execPath, ...extra }),
+            environment: {},
+            fileSystem,
+            path,
+            makeClient: () =>
+              ({
+                generateText: async (input: typeof sent) => {
+                  sent = input;
+                  return '{"title":"Fix it"}';
+                },
+              }) as unknown as CopilotSdkClient,
+          }).generateThreadTitle({
+            cwd: "/repo",
+            message: "the login is broken",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("githubCopilot"),
+              model: "claude-haiku-4.5",
+            },
+          });
+          return sent;
+        });
+
+      const off = yield* sentWith({});
+      assert.isUndefined(off?.utility);
+      assert.isUndefined(off?.utilityTimeoutMs);
+      assert.strictEqual((yield* sentWith({ freeThreadTitles: true }))?.utilityTimeoutMs, 30_000);
+      assert.strictEqual(
+        (yield* sentWith({ freeThreadTitles: true, freeThreadTitleTimeout: "5" }))
+          ?.utilityTimeoutMs,
+        5_000,
+      );
     }),
   );
 
@@ -206,7 +250,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
         stop: async () => [],
       } as unknown as Parameters<typeof generateCopilotText>[0];
       const generation = makeGitHubCopilotTextGeneration({
-        settings,
+        settings: freeTitleSettings,
         environment: {},
         fileSystem: yield* FileSystem.FileSystem,
         path: yield* Path.Path,

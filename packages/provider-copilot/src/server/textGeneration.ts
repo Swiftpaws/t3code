@@ -17,7 +17,7 @@ import type { GitHubCopilotSettings } from "../settings.ts";
 import {
   copilotLaunchCommand,
   makeCopilotSdkClient,
-  UTILITY_STAGE_TIMEOUT_MS,
+  DEFAULT_UTILITY_TIMEOUT_MS,
 } from "./copilotSdkClient.ts";
 
 const PROVIDER = "GitHub Copilot";
@@ -55,6 +55,13 @@ export function makeGitHubCopilotTextGeneration(input: {
       env: input.environment,
     });
     const timeoutMs = request.investigate?.timeoutMs ?? TIMEOUT_MS;
+    // Off unless the user turns it on: the free model adds a wait when it is slow or unusable.
+    const utilityTimeoutMs =
+      request.operation === "generateThreadTitle" && input.settings.freeThreadTitles
+        ? input.settings.freeThreadTitleTimeout === ""
+          ? DEFAULT_UTILITY_TIMEOUT_MS
+          : Number(input.settings.freeThreadTitleTimeout) * 1000
+        : undefined;
     const runPromise = Effect.runPromiseWith(yield* Effect.context<S["DecodingServices"]>());
     const reply = yield* Effect.tryPromise({
       try: () =>
@@ -65,8 +72,9 @@ export function makeGitHubCopilotTextGeneration(input: {
           timeoutMs,
           investigate: request.investigate !== undefined,
           // GitHub serves session naming from free utility models, so a title usually costs no quota.
-          ...(request.operation === "generateThreadTitle"
+          ...(utilityTimeoutMs !== undefined
             ? {
+                utilityTimeoutMs,
                 utility: (reply: string) =>
                   runPromise(Effect.isSuccess(decodeJsonReply(request, PROVIDER, reply))),
               }
@@ -92,10 +100,8 @@ export function makeGitHubCopilotTextGeneration(input: {
         }).pipe(Effect.ignore),
       ),
       Effect.timeoutOrElse({
-        duration:
-          timeoutMs +
-          STARTUP_TIMEOUT_MS +
-          (request.operation === "generateThreadTitle" ? UTILITY_STAGE_TIMEOUT_MS : 0),
+        // The free model's wait comes on top, so the selected model keeps its full reply time.
+        duration: timeoutMs + STARTUP_TIMEOUT_MS + (utilityTimeoutMs ?? 0),
         orElse: () =>
           Effect.fail(
             new TextGenerationError({

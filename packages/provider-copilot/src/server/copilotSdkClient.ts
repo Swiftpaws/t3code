@@ -178,6 +178,8 @@ export interface CopilotSdkClient {
     readonly investigate?: boolean;
     /** Background work such as a title: a free utility model answers first when its reply passes this. */
     readonly utility?: (reply: string) => Promise<boolean>;
+    /** The longest the utility model, catalog lookup included, may delay `model`. */
+    readonly utilityTimeoutMs?: number;
   }) => Promise<string>;
   readonly stop: () => Promise<unknown>;
   readonly forceStop: () => Promise<void>;
@@ -280,17 +282,16 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
   } satisfies CopilotSdkSession;
 }
 
-/** The longest the utility stage, catalog lookup included, may delay the chosen model. */
-export const UTILITY_STAGE_TIMEOUT_MS = 30_000;
+export const DEFAULT_UTILITY_TIMEOUT_MS = 30_000;
 
-function withinUtilityStage<A>(work: Promise<A>): Promise<A | undefined> {
+function withinUtilityStage<A>(work: Promise<A>, timeoutMs: number): Promise<A | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     work,
     new Promise<undefined>((resolve) => {
       // Promise code outside any Effect runtime, like the SDK calls it wraps.
       // @effect-diagnostics-next-line globalTimers:off
-      timer = setTimeout(() => resolve(undefined), UTILITY_STAGE_TIMEOUT_MS);
+      timer = setTimeout(() => resolve(undefined), timeoutMs);
     }),
   ]).finally(() => clearTimeout(timer));
 }
@@ -320,6 +321,8 @@ export async function generateCopilotText(
   utility?: {
     readonly list: () => Promise<CopilotSdkModelCatalog>;
     readonly accept: (reply: string) => Promise<boolean>;
+    /** Covers the catalog lookup and the reply together. */
+    readonly timeoutMs?: number | undefined;
   },
 ) {
   const ask = async (model: string, timeoutMs: number) => {
@@ -353,19 +356,18 @@ export async function generateCopilotText(
   try {
     await client.start();
     if (utility !== undefined) {
+      const stageTimeoutMs = utility.timeoutMs ?? DEFAULT_UTILITY_TIMEOUT_MS;
       // Utility models are free but rate limited and weaker, so any failure, unusable reply or
       // stall falls back to the chosen model.
       const utilityReply = async () => {
         const model = await utilityModelId(utility.list);
         if (model === undefined) return undefined;
-        const reply = await ask(model, Math.min(input.timeoutMs, UTILITY_STAGE_TIMEOUT_MS)).catch(
-          () => "",
-        );
+        const reply = await ask(model, Math.min(input.timeoutMs, stageTimeoutMs)).catch(() => "");
         return reply.trim() !== "" && (await utility.accept(reply).catch(() => false))
           ? reply
           : undefined;
       };
-      const reply = await withinUtilityStage(utilityReply());
+      const reply = await withinUtilityStage(utilityReply(), stageTimeoutMs);
       if (reply !== undefined) return reply;
     }
     return await ask(input.model, input.timeoutMs);
@@ -499,13 +501,17 @@ export function makeCopilotSdkClient(input: {
       } while (cursor !== undefined);
       return events;
     },
-    generateText: ({ utility, ...generateInput }) =>
+    generateText: ({ utility, utilityTimeoutMs, ...generateInput }) =>
       generateCopilotText(
         client,
         generateInput,
         utility === undefined
           ? undefined
-          : { list: () => client.rpc.models.list({ includeUtilityModels: true }), accept: utility },
+          : {
+              list: () => client.rpc.models.list({ includeUtilityModels: true }),
+              accept: utility,
+              timeoutMs: utilityTimeoutMs,
+            },
       ),
     stop: () => client.stop(),
     forceStop: () => client.forceStop(),
