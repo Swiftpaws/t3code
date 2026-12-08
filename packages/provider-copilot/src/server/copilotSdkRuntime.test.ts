@@ -5,7 +5,7 @@ import type {
   PermissionRequest,
   SessionEvent,
 } from "@microsoft/copilot-sdk";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -855,6 +855,45 @@ it("answers background text on a utility model and falls back to the chosen mode
   replies.free = "unusable";
   assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
   assert.deepEqual(asked, ["free", "free", "m", "free", "m", "m", "m", "free", "m"]);
+});
+
+it("asks the chosen model when the utility model catalog never answers", async () => {
+  vi.useFakeTimers();
+  try {
+    const asked: Array<string | undefined> = [];
+    const client = {
+      start: async () => undefined,
+      createSession: async (config: Parameters<CopilotClient["createSession"]>[0]) => {
+        asked.push(config.model);
+        return {
+          sessionId: "text",
+          sendAndWait: async () => ({ data: { content: `from ${config.model}` } }),
+          disconnect: async () => undefined,
+        } as unknown as CopilotSession;
+      },
+      deleteSession: async () => undefined,
+      stop: async () => [],
+    };
+    let reply: string | undefined;
+    void generateCopilotText(
+      client,
+      { cwd: "/repo", model: "m", prompt: "p", timeoutMs: 180_000 },
+      {
+        list: () => new Promise<CopilotSdkModelCatalog>(() => undefined),
+        accept: async () => true,
+      },
+    ).then((text) => {
+      reply = text;
+    });
+
+    // The utility stage, catalog lookup included, gets no more than its 30 s.
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    assert.deepEqual(asked, ["m"]);
+    assert.strictEqual(reply, "from m");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("stops the client when a text generation session cannot start", async () => {

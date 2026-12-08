@@ -8,11 +8,17 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import type { CopilotClient } from "@microsoft/copilot-sdk";
 
 import { GitHubCopilotSettings } from "../settings.ts";
-import type { CopilotSdkClient } from "./copilotSdkClient.ts";
+import {
+  generateCopilotText,
+  type CopilotSdkClient,
+  type CopilotSdkModelCatalog,
+} from "./copilotSdkClient.ts";
 import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 
 const settings = Schema.decodeSync(GitHubCopilotSettings)({ binaryPath: process.execPath });
@@ -169,6 +175,89 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
       const failure = yield* Fiber.join(title);
       assert.include(failure.detail, "did not respond");
       assert.isTrue(forced);
+    }),
+  );
+
+  it.effect("keeps the chosen model's full reply time when a title's utility model times out", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<() => void>();
+      const utilityAsked = yield* Deferred.make<(cause: Error) => void>();
+      const chosenAsked = yield* Deferred.make<(reply: string) => void>();
+      const asked: Array<{ readonly model: string | undefined; readonly timeoutMs: number }> = [];
+      const client = {
+        start: () =>
+          new Promise<void>((resolve) => Deferred.doneUnsafe(started, Exit.succeed(resolve))),
+        createSession: async (config: Parameters<CopilotClient["createSession"]>[0]) => ({
+          sessionId: "title",
+          sendAndWait: (_prompt: string, timeoutMs: number) => {
+            asked.push({ model: config.model, timeoutMs });
+            return new Promise((resolve, reject) =>
+              config.model === "free"
+                ? Deferred.doneUnsafe(utilityAsked, Exit.succeed(reject))
+                : Deferred.doneUnsafe(
+                    chosenAsked,
+                    Exit.succeed((reply: string) => resolve({ data: { content: reply } })),
+                  ),
+            );
+          },
+          disconnect: async () => undefined,
+        }),
+        deleteSession: async () => undefined,
+        stop: async () => [],
+      } as unknown as Parameters<typeof generateCopilotText>[0];
+      const generation = makeGitHubCopilotTextGeneration({
+        settings,
+        environment: {},
+        fileSystem: yield* FileSystem.FileSystem,
+        path: yield* Path.Path,
+        makeClient: () =>
+          ({
+            generateText: ({ utility, ...input }) =>
+              generateCopilotText(
+                client,
+                input,
+                utility === undefined
+                  ? undefined
+                  : {
+                      list: async () =>
+                        ({ models: [{ id: "free", utility: true }] }) as CopilotSdkModelCatalog,
+                      accept: utility,
+                    },
+              ),
+            forceStop: async () => undefined,
+          }) as Pick<CopilotSdkClient, "generateText" | "forceStop"> as CopilotSdkClient,
+      });
+
+      const title = yield* generation
+        .generateThreadTitle({
+          cwd: "/repo",
+          message: "the login is broken",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("githubCopilot"),
+            model: "claude-haiku-4.5",
+          },
+        })
+        .pipe(Effect.result, Effect.forkChild);
+      // The CLI takes 10 s to start, inside the 30 s startup allowance.
+      const finishStart = yield* Deferred.await(started);
+      yield* TestClock.adjust("10 seconds");
+      finishStart();
+      // The free model hangs until the SDK's 30 s reply timeout.
+      const failUtility = yield* Deferred.await(utilityAsked);
+      yield* TestClock.adjust("30 seconds");
+      failUtility(new Error("Timeout after 30000ms waiting for session.idle"));
+      // The chosen model answers after 171 s, inside its own 180 s reply timeout.
+      const answer = yield* Deferred.await(chosenAsked);
+      yield* TestClock.adjust("171 seconds");
+      answer('{"title":"Fix the login flow"}');
+
+      const result = yield* Fiber.join(title);
+      assert.deepEqual(asked, [
+        { model: "free", timeoutMs: 30_000 },
+        { model: "claude-haiku-4.5", timeoutMs: 180_000 },
+      ]);
+      if (Result.isFailure(result)) assert.fail(result.failure.detail);
+      assert.strictEqual(result.success.title, "Fix the login flow");
     }),
   );
 
