@@ -4,6 +4,7 @@ import {
   type ServerProvider,
   type ServerProviderAuth,
   type ServerProviderModel,
+  type ServerProviderSkill,
   type ServerProviderSlashCommand,
   type ServerProviderUsageLimits,
   type ServerProviderUsageWindow,
@@ -59,6 +60,7 @@ import {
   type CopilotSdkCommand,
   type CopilotSdkModelCatalog,
   type CopilotSdkQuotaResult,
+  type CopilotSdkSkill,
 } from "./copilotSdkClient.ts";
 import {
   copilotContextTiers,
@@ -185,6 +187,7 @@ export function gitHubCopilotModels(
               options: contextTiers.map((tier) => ({
                 value: tier.id,
                 label: tier.label,
+                description: tier.description,
                 isDefault: tier.id === "default",
               })),
             }),
@@ -210,13 +213,50 @@ export function gitHubCopilotSlashCommands(
   return [
     COMPACT_SLASH_COMMAND,
     ...commands
-      .filter((command) => command.name !== COMPACT_SLASH_COMMAND.name)
+      // T3 Code's own /model is in the same menu and picks the thread's model.
+      .filter((command) => command.name !== COMPACT_SLASH_COMMAND.name && command.name !== "model")
       .map((command) => ({
         name: command.name,
         description: command.description,
         ...(command.input === undefined ? {} : { input: { hint: command.input.hint } }),
       })),
   ];
+}
+
+const SKILL_SCOPES: Record<string, string> = {
+  inherited: "project",
+  "personal-copilot": "personal",
+  "personal-agents": "personal",
+  builtin: "system",
+};
+
+/** Skills a user can pick. Copilot runs its own command when a skill shares its name, so those go. */
+export function gitHubCopilotSkills(
+  skills: ReadonlyArray<CopilotSdkSkill>,
+  commands: ReadonlyArray<CopilotSdkCommand>,
+): ReadonlyArray<ServerProviderSkill> {
+  const reserved = new Set(
+    commands
+      .flatMap((command) => [command.name, ...(command.aliases ?? [])])
+      .map((name) => name.toLowerCase()),
+  );
+  return skills.flatMap((skill) => {
+    // A thread runs a skill by its command name, which carries the plugin prefix.
+    const name = (skill.commandName ?? skill.name).trim();
+    const path = skill.path?.trim() ?? "";
+    const description = skill.description.trim();
+    if (name === "" || path === "" || reserved.has(name.toLowerCase())) return [];
+    return [
+      {
+        name,
+        ...(description === "" ? {} : { description }),
+        path,
+        scope: SKILL_SCOPES[skill.source] ?? skill.source,
+        enabled: skill.enabled,
+        userInvocable: skill.userInvocable,
+      },
+    ];
+  });
 }
 
 const snapshot = (
@@ -479,6 +519,32 @@ export const checkGitHubCopilotUsageLimits = Effect.fn("checkGitHubCopilotUsageL
     return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
   }
   return gitHubCopilotUsageLimits(quota, checkedAt);
+});
+
+/** The skills for a project's composer. A failed read fails, so the list found before stays. */
+export const checkGitHubCopilotSkills = Effect.fn("checkGitHubCopilotSkills")(function* (
+  settings: GitHubCopilotSettings,
+  environment: NodeJS.ProcessEnv,
+  cwd: string,
+  makeClient: typeof makeCopilotSdkClient = makeCopilotSdkClient,
+): Effect.fn.Return<
+  ReadonlyArray<ServerProviderSkill>,
+  GitHubCopilotProbeError,
+  FileSystem.FileSystem | Path.Path
+> {
+  const launch = yield* resolveCopilotLaunch(settings, environment);
+  const found = yield* withCopilotSdkProbe(
+    makeClient({ command: launch, args: [], env: environment }),
+    async (sdk) => {
+      await sdk.start();
+      // Every command, including the ones a client only sees inside a session.
+      return Promise.all([sdk.discoverSkills(cwd), sdk.serverCommands(true)]);
+    },
+  );
+  if (Option.isNone(found)) {
+    return yield* new GitHubCopilotProbeError({ cause: "Copilot skill discovery timed out." });
+  }
+  return gitHubCopilotSkills(...found.value);
 });
 
 /** Adds the newest published version and how to update to it, as other CLI providers do. */

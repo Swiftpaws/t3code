@@ -54,6 +54,11 @@ the provider adds over upstream, diff that commit. Almost all of it is `packages
   user's own MCP servers and only T3's `t3-code` server is pinned. sensslen's provider preloads
   everything, which put about 310k tokens into every request for the owner (about 108k in the
   Copilot app) and overflowed the default window. The matching error now says how to fix it.
+- **The user's Copilot config loads in threads**: personal skills, Copilot-home hooks and custom
+  agents. sensslen's provider leaves the SDK's config discovery off. Copilot extensions stay off.
+- **Skills in the composer's `$` menu**, and a picked skill runs as Copilot's own command.
+- **A cost note on the Long context option** when Copilot charges more past the default window.
+- **Background requests** (titles, commit messages) start no hooks, skills or MCP servers.
 - Tests for the above, and additions to `docs/user/providers-copilot.md`.
 
 sensslen's own branch now covers what we used to carry besides: read-only shell commands skipping
@@ -102,58 +107,18 @@ conflict and prints the next command.
 
 ## Verifying an update
 
-Run this after every rebuild, sensslen pickup or SDK bump, before pushing. It is meant to be cheap:
-do not run repo-wide checks, review whole commits, or re-test upstream's own changes.
-
-1. `node scripts/fork-check.ts status` says which of the branch's release channel, sensslen and the
-   SDK is newer. If none is, stop.
-2. Make the update (sections above).
-3. `node scripts/fork-check.ts verify --old origin/<working branch>`. Each step
-   prints one line. It checks:
-   - conflict markers in our commits;
-   - that the SDK pin matches the licence override and the release-age exclusion;
-   - a frozen install;
-   - files that list other providers but not Copilot;
-   - `vp run check:changed` against the release tag. This runs format, lint, knip, i18n, typecheck
-     of every affected package and its dependents, and the tests beside our changed files, which
-     include all of `packages/provider-copilot`.
-4. `node scripts/fork-check.ts dry`. It needs no Copilot sign-in and no installed CLI, so it runs
-   in a cloud session. It fetches the runtime the SDK pin is built for, for the machine it runs
-   on, and starts it through the provider's client, which negotiates the protocol.
-5. Act only on what these report:
-   - **Provider list** (new file listing other providers but not Copilot): add Copilot to it, or
-     list it in `scripts/fork-copilot-gaps.txt` with a reason. Delete stale lines it reports.
-   - **Test failure in a file our commits do not touch**: run that one test on the bare release
-     tag. If it fails there too, it is not ours. Node 22, running as root, and a missing Playwright
-     Chromium all cause such failures in cloud containers.
-   - **DIFF lines**: these commits changed against the previous branch. Read
-     `git range-diff <old base>..<old head> <new base>..HEAD` for those commits only. A few changed
-     context lines are normal. A fresh reviewer is worth it only when a commit's own hunks had to
-     change; give it just that range-diff.
-6. On a machine with a Copilot sign-in, from the checkout: `node scripts/fork-check.ts live`. It
-   takes about a minute and nine short Copilot turns, in a temporary git repository. It checks
-   - the installed CLI (`--binary <path>` to name one) starts on the pin, signed in;
-   - full access and auto: a read and a write run without asking, and the file exists;
-   - approval required: a write asks, and declining it leaves no file;
-   - on-demand MCP loading shrinks the first request and the tool is still found;
-   - a thread title is generated.
-
-   It runs in the signed-in user's own Copilot home, so each run adds about six short sessions
-   to their Copilot history. SKIP and INFO lines are not failures: the Long context check needs a
-   sign-in that lists such a model, and whether `git status` asks under approval required is
-   Copilot's decision.
-
-7. On the Windows machine, after a rebuild or SDK bump only: build with
-   `vp run dist:desktop:win:x64`, install it, and look at what `live` cannot reach: Settings >
-   Providers shows the installed CLI's version and the on-demand switch, and one Copilot thread
-   streams a reply.
+Verify after every rebuild, sensslen pickup or SDK bump, and before pushing a change to the
+provider. The checklist is [VERIFY.md](.agents/skills/fork-update/VERIFY.md): one row per check
+with what it proves, what it costs, when it may be skipped and where it last passed. Read it when
+you verify, and record each pass there.
 
 ## Our fixes and sensslen
 
 Pull request 2 offered our commits back; sensslen closed it unmerged on 2026-12-07 and merged their
 own pull request 3, which covers the same ground their way. They merged pull requests 4 (free
 thread titles) and 5 (context window choice) on 2026-12-08, so both now arrive with their branch.
-Nothing is open there. On-demand MCP loading has not been offered to them.
+Nothing is open there. On-demand MCP loading and the changes listed after it above have not been
+offered to them.
 
 To offer a change, push a branch that is sensslen's code plus our commits for that one change and
 hand the owner the link. A change sensslen asks for goes on that branch first and is then
@@ -177,8 +142,6 @@ cherry-picked here. When their branch gains a fix we also carry, drop ours at th
 
 - Review-guide read-only rules are disabled on Windows and have only unit-test coverage. They need
   a macOS or Linux machine with Copilot signed in.
-- Title sessions still load the user's personal Copilot MCP servers; with many servers, small
-  models can exceed their context budget.
 - sensslen's provider changes some behaviour shared by all providers without tests (when a
   follow-up steers versus queues, and the status of ACP proposed plans) and turns on Copilot's MCP
   Apps feature with an environment variable.

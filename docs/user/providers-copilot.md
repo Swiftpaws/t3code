@@ -36,7 +36,9 @@ Models that support reasoning show a **Reasoning** level in the model picker. Se
 (or **Copilot Fusion**) exposes any routing tiers advertised by the Copilot CLI for your account.
 
 Models that Copilot offers with two context windows show a **Context** choice. **Long** accepts
-larger inputs and is billed at Copilot's long-context rate.
+larger inputs. When Copilot charges more for it, the choice says so: "2x above 272K" means requests
+larger than 272K tokens cost twice the default rate. The window and reasoning level a model starts
+with are marked **Default**.
 
 ## MCP tools and the context window
 
@@ -58,6 +60,19 @@ T3 Code reads your Copilot account quota and reset dates directly from the Copil
 
 T3 Code session instructions are appended via the Copilot SDK `systemMessage` hook rather than
 prepended to the first user message.
+
+Your own Copilot skills, custom agents and the hooks in your Copilot home (`~/.copilot/skills`,
+`~/.copilot/agents`, `~/.copilot/hooks`) load in T3 Code threads, as do a project's. So do GitHub's
+built-in MCP server and a project's `.mcp.json` when Copilot trusts the folder. Copilot extensions
+do not run in T3 Code.
+
+Type `$` in the composer to pick a skill. Starting a message with a skill runs it; mentioned later
+in a message, the skill is left to the model to pick up. A skill named like one of Copilot's own
+commands, such as `review`, is not listed, because Copilot runs its command instead.
+
+T3 Code does not ask whether you trust a project: its hooks, skills and agents run as soon as you
+start a thread there, even where the Copilot CLI would hold them back. A hook can approve tool
+calls on its own, including in Supervised mode, so open only projects you trust.
 
 ## Rewind, forks, compaction, and commands
 

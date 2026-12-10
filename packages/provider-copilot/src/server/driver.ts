@@ -34,6 +34,7 @@ import { GitHubCopilotAdapterV2Driver, type GitHubCopilotAdapterV2DriverEnv } fr
 import {
   buildInitialGitHubCopilotProviderSnapshot,
   checkGitHubCopilotProviderStatus,
+  checkGitHubCopilotSkills,
   checkGitHubCopilotUsageLimits,
   enrichGitHubCopilotSnapshot,
 } from "./status.ts";
@@ -193,6 +194,25 @@ export const GitHubCopilotDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot,
+      snapshotForCwd: (cwd) =>
+        !effectiveConfig.enabled
+          ? snapshot.getSnapshot
+          : Effect.all([
+              snapshot.getSnapshot,
+              checkGitHubCopilotSkills(effectiveConfig, processEnv, cwd).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderDriverError({
+                      driver: DRIVER_KIND,
+                      instanceId,
+                      detail: `Failed to discover GitHub Copilot skills for '${cwd}'`,
+                      cause,
+                    }),
+                ),
+              ),
+            ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills }))),
       orchestrationAdapter,
       textGeneration: makeGitHubCopilotTextGeneration({
         settings: effectiveConfig,

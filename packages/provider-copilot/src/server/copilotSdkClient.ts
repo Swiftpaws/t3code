@@ -72,9 +72,15 @@ export const ACP_MODES = [
 
 export interface CopilotSdkCommand {
   readonly name: string;
+  readonly kind?: "builtin" | "skill" | "client";
+  readonly aliases?: ReadonlyArray<string>;
   readonly description: string;
   readonly input?: { readonly hint: string };
 }
+
+export type CopilotSdkSkill = Awaited<
+  ReturnType<CopilotClient["rpc"]["skills"]["discover"]>
+>["skills"][number];
 
 export type CopilotSdkCommandResult = Awaited<
   ReturnType<CopilotSession["rpc"]["commands"]["invoke"]>
@@ -91,6 +97,8 @@ export type CopilotSdkSessionConfig = Pick<
   SessionOptionsBase,
   | "clientName"
   | "workingDirectory"
+  | "enableConfigDiscovery"
+  | "extensionSources"
   | "systemMessage"
   | "events"
   | "mcp"
@@ -165,7 +173,10 @@ export interface CopilotSdkClient {
     readonly login?: string;
   }>;
   readonly getQuota: () => Promise<CopilotSdkQuotaResult>;
-  readonly serverCommands: () => Promise<ReadonlyArray<CopilotSdkCommand>>;
+  /** By default Copilot leaves out the commands that need a session; `all` lists those too. */
+  readonly serverCommands: (all?: boolean) => Promise<ReadonlyArray<CopilotSdkCommand>>;
+  /** The skills a thread in `cwd` would load, read without opening a session. */
+  readonly discoverSkills: (cwd: string) => Promise<ReadonlyArray<CopilotSdkSkill>>;
   readonly listModels: () => Promise<CopilotSdkModelCatalog>;
   readonly createSession: (config: CopilotSdkSessionConfig) => Promise<CopilotSdkSession>;
   readonly resumeSession: (
@@ -183,6 +194,7 @@ export interface CopilotSdkClient {
     readonly timeoutMs: number;
     /** Lets the model read the checkout, limited by `copilotInvestigationToolDecision`. */
     readonly investigate?: boolean;
+    readonly skipInstructions?: boolean;
     /** Background work such as a title: a free utility model answers first when its reply passes this. */
     readonly utility?: (reply: string) => Promise<boolean>;
     /** The longest the utility model, catalog lookup included, may delay `model`. */
@@ -293,8 +305,9 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
 }
 
 export const DEFAULT_UTILITY_TIMEOUT_MS = 30_000;
+const MCP_DISCOVER_TIMEOUT_MS = 5_000;
 
-function withinUtilityStage<A>(work: Promise<A>, timeoutMs: number): Promise<A | undefined> {
+function resolvedWithin<A>(work: Promise<A>, timeoutMs: number): Promise<A | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     work,
@@ -326,6 +339,10 @@ export async function generateCopilotText(
     readonly prompt: string;
     readonly timeoutMs: number;
     readonly investigate?: boolean;
+    /** A title needs nothing from the project's instruction files. */
+    readonly skipInstructions?: boolean;
+    /** Names of the MCP servers a session here would start. */
+    readonly mcpServers?: () => Promise<ReadonlyArray<string>>;
   },
   /** When given, a utility model from `list` answers first and `input.model` is the fallback. */
   utility?: {
@@ -335,10 +352,18 @@ export async function generateCopilotText(
     readonly timeoutMs?: number | undefined;
   },
 ) {
+  let disabledServers: ReadonlyArray<string> = [];
   const ask = async (model: string, timeoutMs: number) => {
     const session = await client.createSession({
       model,
       workingDirectory: input.cwd,
+      // These requests can call no skill or MCP tool, so loading them only costs time and tokens.
+      skills: { enabled: false },
+      mcp: { disabledServers },
+      state: { memory: { enabled: false } },
+      ...(input.skipInstructions === true
+        ? { instructions: { skipCustomInstructions: true } }
+        : {}),
       tools: { availableTools: input.investigate === true ? INVESTIGATION_TOOLS : [] },
       permissions: {
         onRequest: (request) =>
@@ -346,15 +371,18 @@ export async function generateCopilotText(
             ? copilotInvestigationDecision(request, input.cwd)
             : { kind: "reject" },
       },
-      ...(input.investigate === true
-        ? {
-            hooks: {
+      hooks: {
+        // Background requests such as a title would otherwise run the hooks a second time.
+        enableRepositoryHooks: false,
+        enableHostHooks: false,
+        ...(input.investigate === true
+          ? {
               handlers: {
                 onPreToolUse: (tool) => copilotInvestigationToolDecision(tool, input.cwd),
               },
-            },
-          }
-        : {}),
+            }
+          : {}),
+      },
     });
     try {
       return (await session.sendAndWait(input.prompt, timeoutMs))?.data.content ?? "";
@@ -365,6 +393,9 @@ export async function generateCopilotText(
   };
   try {
     await client.start();
+    // A lookup that fails or stalls disables nothing; the request then starts the servers as before.
+    const discovered = Promise.resolve(input.mcpServers?.()).catch(() => undefined);
+    disabledServers = (await resolvedWithin(discovered, MCP_DISCOVER_TIMEOUT_MS)) ?? [];
     if (utility !== undefined) {
       const stageTimeoutMs = utility.timeoutMs ?? DEFAULT_UTILITY_TIMEOUT_MS;
       // Utility models are free but rate limited and weaker, so any failure, unusable reply or
@@ -377,7 +408,7 @@ export async function generateCopilotText(
           ? reply
           : undefined;
       };
-      const reply = await withinUtilityStage(utilityReply(), stageTimeoutMs);
+      const reply = await resolvedWithin(utilityReply(), stageTimeoutMs);
       if (reply !== undefined) return reply;
     }
     return await ask(input.model, input.timeoutMs);
@@ -482,7 +513,11 @@ export function makeCopilotSdkClient(input: {
       );
       return { ...quota, quotaSnapshots };
     },
-    serverCommands: async () => (await client.rpc.commands.list()).commands,
+    serverCommands: async (all) =>
+      (await client.rpc.commands.list(all === true ? { includeUnavailable: true } : undefined))
+        .commands,
+    discoverSkills: async (cwd) =>
+      (await client.rpc.skills.discover({ projectPaths: [cwd] })).skills,
     listModels: () => client.rpc.models.list({}),
     createSession: async (config) => wrapSession(await client.createSession(config)),
     resumeSession: async (sessionId, config) =>
@@ -514,7 +549,13 @@ export function makeCopilotSdkClient(input: {
     generateText: ({ utility, utilityTimeoutMs, ...generateInput }) =>
       generateCopilotText(
         client,
-        generateInput,
+        {
+          ...generateInput,
+          mcpServers: async () =>
+            (await client.rpc.mcp.discover({ workingDirectory: generateInput.cwd })).servers.map(
+              (server) => server.name,
+            ),
+        },
         utility === undefined
           ? undefined
           : {

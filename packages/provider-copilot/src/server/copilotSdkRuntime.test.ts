@@ -150,6 +150,7 @@ function makeFakes() {
     authStatus: async () => ({ isAuthenticated: true }),
     getQuota: async () => ({ quotaSnapshots: {} }),
     serverCommands: async () => [],
+    discoverSkills: async () => [],
     listModels: async () => {
       listModelsCalls += 1;
       return { models: [...models], ...(auto === undefined ? {} : { auto }) };
@@ -526,7 +527,12 @@ it.effect("offers the long context window only where a model has one, keeping it
           name: "A",
           supportedReasoningEfforts: ["medium", "high"],
           billing: {
-            tokenPrices: { maxPromptTokens: 168_000, longContext: { maxPromptTokens: 936_000 } },
+            tokenPrices: {
+              inputPrice: 2,
+              outputPrice: 10,
+              maxPromptTokens: 168_000,
+              longContext: { inputPrice: 4, outputPrice: 20, maxPromptTokens: 936_000 },
+            },
           },
         } as Model,
         { id: "model-b", name: "B" } as Model,
@@ -539,7 +545,7 @@ it.effect("offers the long context window only where a model has one, keeping it
     assert.strictEqual(option?.currentValue, "default");
     assert.deepEqual(option?.type === "select" ? option.options : [], [
       { value: "default", name: "Default (168K)" },
-      { value: "long_context", name: "Long (936K)" },
+      { value: "long_context", name: "Long (936K)", description: "2x above 168K" },
     ]);
 
     yield* runtime.setConfigOption("context_tier", "default");
@@ -600,6 +606,13 @@ it.effect("appends T3 system instructions and exposes Fusion tier on auto/fusion
     assert.deepEqual(fakes.sessionConfig().systemMessage, {
       mode: "append",
       content: "Follow T3 instructions.",
+    });
+    assert.isTrue(fakes.sessionConfig().enableConfigDiscovery);
+    assert.deepEqual(fakes.sessionConfig().extensionSources, {
+      user: false,
+      project: false,
+      plugins: false,
+      session: false,
     });
     const options = yield* runtime.getConfigOptions;
     const tierOption = options.find((option) => option.id === "auto_tier");
@@ -879,7 +892,7 @@ it.effect("refuses to fork from a turn its session does not have", () =>
   }).pipe(Effect.scoped),
 );
 
-it("limits only an investigation to read-only tools behind the hook", async () => {
+it("keeps background text sessions bare, with read-only tools only for an investigation", async () => {
   const configs: Array<Parameters<CopilotClient["createSession"]>[0]> = [];
   const client = {
     start: async () => undefined,
@@ -896,11 +909,24 @@ it("limits only an investigation to read-only tools behind the hook", async () =
   };
   const input = { cwd: "/repo", model: "m", prompt: "p", timeoutMs: 1 };
 
-  await generateCopilotText(client, input);
-  await generateCopilotText(client, { ...input, investigate: true });
+  await generateCopilotText(client, {
+    ...input,
+    skipInstructions: true,
+    mcpServers: async () => ["mine"],
+  });
+  await generateCopilotText(client, {
+    ...input,
+    investigate: true,
+    mcpServers: async () => Promise.reject(new Error("no list")),
+  });
 
   assert.deepEqual(configs[0]?.tools?.availableTools, []);
-  assert.isUndefined(configs[0]?.hooks);
+  assert.deepEqual(configs[0]?.skills, { enabled: false });
+  assert.deepEqual(configs[0]?.mcp, { disabledServers: ["mine"] });
+  assert.deepEqual(configs[0]?.instructions, { skipCustomInstructions: true });
+  assert.deepEqual(configs[1]?.mcp, { disabledServers: [] });
+  assert.isUndefined(configs[1]?.instructions);
+  assert.deepEqual(configs[0]?.hooks, { enableRepositoryHooks: false, enableHostHooks: false });
   assert.deepEqual(configs[1]?.tools?.availableTools, ["view", "grep", "glob", "bash"]);
   assert.isDefined(configs[1]?.hooks?.handlers?.onPreToolUse);
 });

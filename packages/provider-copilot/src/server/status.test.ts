@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest";
-import type { Model } from "@microsoft/copilot-sdk";
+import type { Model, ModelBillingTokenPrices } from "@microsoft/copilot-sdk";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderDriverKind } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -13,12 +13,17 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { resolveQuotaResetDate, type CopilotSdkClient } from "./copilotSdkClient.ts";
+import {
+  resolveQuotaResetDate,
+  type CopilotSdkClient,
+  type CopilotSdkSkill,
+} from "./copilotSdkClient.ts";
 import { GitHubCopilotSettings } from "../settings.ts";
 import {
   checkGitHubCopilotProviderStatus,
   gitHubCopilotAuth,
   gitHubCopilotModels,
+  gitHubCopilotSkills,
   gitHubCopilotSlashCommands,
   gitHubCopilotUsageLimits,
   readGitHubCopilotAccount,
@@ -55,6 +60,104 @@ it("offers a context choice only for models with a long context window", () => {
     ],
   );
   assert.deepEqual(plain?.capabilities?.optionDescriptors ?? [], []);
+});
+
+it("says what the long context window costs only when it costs more than Default", () => {
+  const longOption = (tokenPrices: ModelBillingTokenPrices) => {
+    const [descriptor] =
+      gitHubCopilotModels({ models: [model({ id: "tiered", billing: { tokenPrices } })] })[0]
+        ?.capabilities?.optionDescriptors ?? [];
+    return descriptor?.type === "select"
+      ? descriptor.options.find((option) => option.id === "long_context")?.description
+      : undefined;
+  };
+  assert.strictEqual(
+    longOption({
+      inputPrice: 2,
+      outputPrice: 10,
+      maxPromptTokens: 272_000,
+      longContext: { inputPrice: 4, outputPrice: 20 },
+    }),
+    "2x above 272K",
+  );
+  assert.strictEqual(
+    longOption({
+      inputPrice: 2,
+      outputPrice: 10,
+      longContext: { inputPrice: 4, outputPrice: 12.5 },
+    }),
+    "2x in, 1.25x out past Default",
+  );
+  assert.isUndefined(
+    longOption({
+      inputPrice: 2,
+      outputPrice: 10,
+      longContext: { inputPrice: 2, outputPrice: 10 },
+    }),
+  );
+  assert.strictEqual(
+    longOption({
+      inputPrice: 2,
+      outputPrice: 10,
+      maxPromptTokens: 272_000,
+      longContext: { inputPrice: 4, outputPrice: 10 },
+    }),
+    "2x in, 1x out above 272K",
+  );
+  assert.isUndefined(longOption({ inputPrice: 2, longContext: { inputPrice: 4 } }));
+  assert.isUndefined(longOption({ longContext: { maxPromptTokens: 1_000_000 } }));
+});
+
+it("lists skills under the name a thread runs them by, without those a Copilot command shadows", () => {
+  const skill = (overrides: Partial<CopilotSdkSkill>) =>
+    ({
+      name: "s",
+      description: "Does a thing.",
+      source: "project",
+      userInvocable: true,
+      enabled: true,
+      ...overrides,
+    }) as CopilotSdkSkill;
+  assert.deepEqual(
+    gitHubCopilotSkills(
+      [
+        skill({ name: "grilling", source: "personal-copilot", path: "/home/me/grilling/SKILL.md" }),
+        skill({
+          name: "csharp-expert",
+          commandName: "dotnet:csharp-expert",
+          source: "plugin",
+          path: "/plugins/dotnet/csharp-expert/SKILL.md",
+        }),
+        skill({ name: "Review", path: "/repo/.github/skills/review/SKILL.md" }),
+        skill({ name: "quit", path: "/repo/.github/skills/quit/SKILL.md" }),
+        skill({ name: "session", path: "/repo/.github/skills/session/SKILL.md" }),
+        skill({ name: "nowhere" }),
+      ],
+      [
+        { name: "review", description: "" },
+        { name: "exit", description: "", aliases: ["quit"] },
+        { name: "session", description: "" },
+      ],
+    ),
+    [
+      {
+        name: "grilling",
+        description: "Does a thing.",
+        path: "/home/me/grilling/SKILL.md",
+        scope: "personal",
+        enabled: true,
+        userInvocable: true,
+      },
+      {
+        name: "dotnet:csharp-expert",
+        description: "Does a thing.",
+        path: "/plugins/dotnet/csharp-expert/SKILL.md",
+        scope: "plugin",
+        enabled: true,
+        userInvocable: true,
+      },
+    ],
+  );
 });
 
 it("lists only usable models, each with its own reasoning levels and advertised Auto tiers", () => {
@@ -190,9 +293,10 @@ it("recovers account quota reset date when getQuota leaks snapshot timestamp_utc
   );
 });
 
-it("keeps one /compact, since T3 runs compaction itself", () => {
+it("keeps one /compact and one /model, since T3 has its own", () => {
   const commands = gitHubCopilotSlashCommands([
     { name: "compact", description: "Copilot's" },
+    { name: "model", description: "Copilot's" },
     { name: "usage", description: "Show usage" },
   ]);
 

@@ -1,6 +1,7 @@
 import type {
   MCPServerConfig,
   Model,
+  ModelBillingTokenPrices,
   PermissionRequest,
   PermissionRequestResult,
   SessionEvent,
@@ -91,10 +92,30 @@ const formatTokens = (tokens: number) =>
     ? `${Number((tokens / 1_000_000).toFixed(1))}M`
     : `${Math.round(tokens / 1_000)}K`;
 
+const priceRatio = (long: number | undefined, base: number | undefined) =>
+  long === undefined || base === undefined || base <= 0
+    ? undefined
+    : Number((long / base).toFixed(2));
+
+const longContextCost = (prices: ModelBillingTokenPrices | undefined): string | undefined => {
+  const input = priceRatio(prices?.longContext?.inputPrice, prices?.inputPrice);
+  const output = priceRatio(prices?.longContext?.outputPrice, prices?.outputPrice);
+  if (input === undefined || output === undefined) return undefined;
+  if (input <= 1 && output <= 1) return undefined;
+  const rate = input === output ? `${input}x` : `${input}x in, ${output}x out`;
+  // GitHub's pricing table applies the long rate only to requests larger than the default window.
+  const window = prices?.maxPromptTokens;
+  return window === undefined ? `${rate} past Default` : `${rate} above ${formatTokens(window)}`;
+};
+
 /** The context windows a model can be pinned to; empty when Copilot offers only one. */
 export const copilotContextTiers = (
   model: Pick<Model, "billing" | "supportedContextTiers"> | undefined,
-): ReadonlyArray<{ readonly id: "default" | "long_context"; readonly label: string }> => {
+): ReadonlyArray<{
+  readonly id: "default" | "long_context";
+  readonly label: string;
+  readonly description?: string;
+}> => {
   const prices = model?.billing?.tokenPrices;
   if (
     prices?.longContext === undefined &&
@@ -104,9 +125,14 @@ export const copilotContextTiers = (
   }
   const label = (name: string, tokens: number | undefined) =>
     tokens === undefined ? name : `${name} (${formatTokens(tokens)})`;
+  const cost = longContextCost(prices);
   return [
     { id: "default", label: label("Default", prices?.maxPromptTokens) },
-    { id: "long_context", label: label("Long", prices?.longContext?.maxPromptTokens) },
+    {
+      id: "long_context",
+      label: label("Long", prices?.longContext?.maxPromptTokens),
+      ...(cost === undefined ? {} : { description: cost }),
+    },
   ];
 };
 
@@ -570,7 +596,11 @@ export function copilotSdkConfigOptions(input: {
             description:
               "The context window to use. Long context accepts larger inputs and is billed at its own rate.",
             currentValue: input.contextTier ?? "default",
-            options: contextTiers.map((tier) => ({ value: tier.id, name: tier.label })),
+            options: contextTiers.map((tier) => ({
+              value: tier.id,
+              name: tier.label,
+              ...(tier.description === undefined ? {} : { description: tier.description }),
+            })),
           },
         ]),
     {
@@ -681,8 +711,41 @@ export function copilotSdkPrompt(prompt: ReadonlyArray<AcpSchema.ContentBlock>) 
 /** T3 prepends its instructions to a session's first prompt; a command is what follows them. */
 export function copilotSlashCommand(prompt: string) {
   const text = withoutT3Instructions(prompt);
-  const match = /^\/([\w-]+)(?:\s+([\s\S]*\S))?\s*$/.exec(text);
+  // Plugin skills are named `plugin:skill`.
+  const match = /^\/([\w:-]+)(?:\s+([\s\S]*\S))?\s*$/.exec(text);
   return match === null ? undefined : { name: match[1]!, input: match[2] };
+}
+
+/**
+ * The names a session runs as skills. Copilot matches a command by name or alias in any case, so
+ * a skill that shares one with another command would run that command and is left out.
+ */
+export const copilotSkillCommandNames = (
+  commands: ReadonlyArray<{
+    readonly name: string;
+    readonly kind?: string;
+    readonly aliases?: ReadonlyArray<string>;
+  }>,
+): ReadonlySet<string> => {
+  const taken = new Set(
+    commands
+      .filter((command) => command.kind !== "skill")
+      .flatMap((command) => [command.name, ...(command.aliases ?? [])])
+      .map((name) => name.toLowerCase()),
+  );
+  return new Set(
+    commands
+      .filter((command) => command.kind === "skill" && !taken.has(command.name.toLowerCase()))
+      .map((command) => command.name),
+  );
+};
+
+/** The composer writes a picked skill as `$name`; Copilot runs one as `/name`. */
+export function copilotSkillCommandText(text: string, isSkill: (name: string) => boolean) {
+  const match = /^(\s*)\p{Sc}([\w:-]+)(?=\s|$)/u.exec(text);
+  return match !== null && isSkill(match[2]!)
+    ? `${match[1]}/${match[2]}${text.slice(match[0].length)}`
+    : text;
 }
 
 export function copilotCommandResultText(result: CopilotSdkCommandResult): string | undefined {
