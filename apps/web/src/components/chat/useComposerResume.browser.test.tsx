@@ -5,11 +5,13 @@ import { expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
   startedTurn: null as ReturnType<typeof deferred<unknown>> | null,
+  commandCalls: 0,
 }));
 
 vi.mock(import("../../state/use-orchestration-command"), async (importOriginal) => ({
   ...(await importOriginal()),
   useOrchestrationCommand: (() => async (value: { readonly input: unknown }) => {
+    state.commandCalls += 1;
     state.startedTurn?.resolve(value.input);
     return AsyncResult.success(undefined);
   }) as never,
@@ -30,6 +32,7 @@ function deferred<T>() {
 function setup() {
   const startedTurn = deferred<unknown>();
   state.startedTurn = startedTurn;
+  state.commandCalls = 0;
   return { startedTurn };
 }
 
@@ -43,21 +46,24 @@ function composerShowing(selectedModelSelection: typeof threadAModel) {
 
 function ResumeButton(props: {
   readonly composerRef: ComposerHandleRef;
-  readonly persistSettings: () => Promise<AtomCommandResult<void, unknown>>;
+  readonly persistSettings: (input: {
+    readonly runtimeMode: string;
+  }) => Promise<AtomCommandResult<void, unknown>>;
+  readonly heldQueueOnly?: boolean;
 }) {
   const { onResume } = useComposerResume({
     environmentId: EnvironmentId.make("environment:test"),
     routeThreadKey: "environment:test:thread:a",
     currentRouteThreadKeyRef: { current: "environment:test:thread:a" },
-    activeThread: { id: threadA } as never,
-    resumableRunId: RunId.make("run:interrupted"),
-    hasHeldQueuedRuns: false,
+    activeThread: { id: threadA, runtimeMode: "full-access" } as never,
+    resumableRunId: props.heldQueueOnly ? null : RunId.make("run:interrupted"),
+    hasHeldQueuedRuns: props.heldQueueOnly === true,
     canResume: true,
     isSendBusy: false,
     isRevertingCheckpoint: false,
     threadDetailLoading: false,
     activeEnvironmentUnavailable: false,
-    runtimeMode: "full-access",
+    runtimeMode: props.heldQueueOnly ? "approval-required" : "full-access",
     localCheckoutBranchMismatch: null,
     composerRef: props.composerRef,
     persistThreadSettingsForNextTurn: props.persistSettings,
@@ -90,4 +96,24 @@ it("continues on the resumed thread's model after the composer moves to another 
     manualContinuationOfRunId: "run:interrupted",
     modelSelection: threadAModel,
   });
+});
+
+it("saves stricter permissions before it releases the held queue", async () => {
+  const { startedTurn } = setup();
+  const settingsPersisted = deferred<AtomCommandResult<void, unknown>>();
+  const persistSettings = vi.fn(
+    (_input: { readonly runtimeMode: string }) => settingsPersisted.promise,
+  );
+  const composerRef: ComposerHandleRef = { current: composerShowing(threadAModel) };
+  await using screen = await render(
+    <ResumeButton composerRef={composerRef} persistSettings={persistSettings} heldQueueOnly />,
+  );
+
+  await screen.getByRole("button", { name: "Resume" }).click();
+  expect(persistSettings).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ runtimeMode: "approval-required" }),
+  );
+  expect(state.commandCalls).toBe(0);
+  settingsPersisted.resolve(AsyncResult.success(undefined));
+  expect(await startedTurn.promise).toEqual({ threadId: threadA });
 });

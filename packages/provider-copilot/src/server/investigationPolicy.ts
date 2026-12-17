@@ -24,7 +24,8 @@ const hasUnsafeRevPath = (segment: string) =>
   /^(?:[/\\]|[A-Za-z]:)/.test(segment) || hasParentTraversal(segment);
 
 const staysInCheckout = (word: string) => {
-  if (hasUnsafePath(word)) return false;
+  // Bash expands `~` to the home folder in a word shaped like `name=~/path`.
+  if (hasUnsafePath(word) || /=.*~/.test(word)) return false;
   // Leading `:/` is git's commit-message search or repo-root pathspec, not an OS root path.
   const start = word.startsWith(":/") ? 1 : 0;
   for (let index = word.indexOf(":", start); index !== -1; index = word.indexOf(":", index + 1)) {

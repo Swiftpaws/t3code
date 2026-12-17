@@ -103,6 +103,7 @@ it("refuses tool calls Copilot would run without asking", async () => {
     ["bash", { command: "git diff HEAD:a.ts -- out" }, "deny"],
     ["bash", { command: "git diff abc123 :/out" }, "deny"],
     ["bash", { command: "git diff HEAD:a.ts -- ::out" }, "deny"],
+    ["bash", { command: "git diff HEAD:a.ts -- X=~/key" }, "deny"],
     ["bash", { command: "git diff HEAD:a.ts -- :/:out" }, "deny"],
     ["bash", { command: "git diff HEAD:a.ts -- src/a.ts" }, "allow"],
     ["bash", { command: "ls" }, "deny"],
