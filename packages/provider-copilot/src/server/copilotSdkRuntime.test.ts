@@ -1870,6 +1870,37 @@ it.effect("sends the prompt a slash command expands to", () =>
   }).pipe(Effect.scoped),
 );
 
+it.effect("preserves T3 prompt envelopes around an expanded slash command", () =>
+  Effect.gen(function* () {
+    const fakes = makeFakes();
+    fakes.setCommandResult({ kind: "agent-prompt", prompt: "expanded", displayPrompt: "/usage" });
+    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
+    yield* runtime.start();
+    const dispatched = yield* Deferred.make<void>();
+    const prompt = yield* runtime
+      .prompt(
+        {
+          prompt: [
+            {
+              type: "text",
+              text: "<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\n/usage now\n</user_request>\n\n<runtime_info>info</runtime_info>",
+            },
+          ],
+        },
+        { dispatched },
+      )
+      .pipe(Effect.forkChild);
+    yield* Deferred.await(dispatched);
+    fakes.emit(event("session.idle"));
+    yield* Fiber.join(prompt);
+
+    assert.deepEqual(fakes.calls, [
+      "invoke:usage:now",
+      "send:<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\nexpanded\n</user_request>\n\n<runtime_info>info</runtime_info>",
+    ]);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("sends an unknown slash command to the model as text", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();

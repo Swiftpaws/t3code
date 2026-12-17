@@ -197,9 +197,12 @@ export const GitHubCopilotDriver: ProviderDriver<
       snapshotForCwd: (cwd) =>
         !effectiveConfig.enabled
           ? snapshot.getSnapshot
-          : Effect.all([
-              snapshot.getSnapshot,
-              checkGitHubCopilotSkills(effectiveConfig, processEnv, cwd).pipe(
+          : Effect.gen(function* () {
+              const machineSnapshot = yield* snapshot.getSnapshot;
+              if (!machineSnapshot.installed || machineSnapshot.auth.status !== "authenticated") {
+                return machineSnapshot;
+              }
+              const skills = yield* checkGitHubCopilotSkills(effectiveConfig, processEnv, cwd).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
                 Effect.provideService(Path.Path, path),
                 Effect.mapError(
@@ -211,8 +214,9 @@ export const GitHubCopilotDriver: ProviderDriver<
                       cause,
                     }),
                 ),
-              ),
-            ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills }))),
+              );
+              return { ...machineSnapshot, skills };
+            }),
       orchestrationAdapter,
       textGeneration: makeGitHubCopilotTextGeneration({
         settings: effectiveConfig,
