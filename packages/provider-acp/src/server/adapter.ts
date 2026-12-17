@@ -720,6 +720,15 @@ export interface AcpAdapterV2Flavor {
   readonly mcpApps?: (
     runtime: () => AcpSessionRuntime.AcpSessionRuntime["Service"],
   ) => ProviderAdapter.ProviderAdapterV2McpApps;
+  /** Signs the session's MCP servers in, and names the server a notice asks to sign in to. */
+  readonly mcpSignIn?: {
+    readonly make: (
+      runtime: () => AcpSessionRuntime.AcpSessionRuntime["Service"],
+    ) => ProviderAdapter.ProviderAdapterV2McpSignIn;
+    readonly noticeServer: (
+      notification: EffectAcpSchema.SessionNotification,
+    ) => string | undefined;
+  };
   /** Lets a rejection carry the user's reason, delivered in the response's `_meta.feedback`. */
   readonly approvalFeedback?: boolean;
   /** Cancel on an approval stops the agent's turn, so the turn ends as one the user stopped. */
@@ -2741,6 +2750,8 @@ type AcpCarryoverSubagents = {
 
 type PendingApprovalResolution = {
   readonly decision: ProviderApprovalDecision;
+  /** The agent settled the request itself; nobody pressed Cancel. */
+  readonly withdrawn?: boolean;
   readonly feedback?: string;
 };
 
@@ -4357,6 +4368,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // The node carries no text, so it changes only when the segment
           // opens and when it completes.
           const emitsNode = completed || !segment.emitted;
+          // Text the agent took back: clients leave out an empty cancelled reply.
+          const closed = kind === "assistant" && segment.text === "" ? "cancelled" : "completed";
           segment.emitted = true;
           segment.dirty = false;
           // Read the text in the same step that clears `dirty`. Chunks keep
@@ -4383,7 +4396,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 parentNodeId: context.input.rootNodeId,
                 rootNodeId: context.input.rootNodeId,
                 kind: kind === "assistant" ? "assistant_message" : "reasoning",
-                status: completed ? "completed" : "running",
+                status: completed ? closed : "running",
                 countsForRun: false,
                 providerThreadId: context.input.providerThread.id,
                 providerTurnId: context.providerTurnId,
@@ -4455,7 +4468,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       nativeItemRef,
                       parentItemId: null,
                       ordinal,
-                      status: completed ? "completed" : "running",
+                      status: completed ? closed : "running",
                       title: null,
                       startedAt: segment.startedAt,
                       completedAt: completed ? now : null,
@@ -4534,7 +4547,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               (closed) => closed.nativeItemId === segment.nativeItemId,
             );
             if (reopened !== -1) closing.splice(reopened, 1);
-            closing.push(segment);
+            if (segment.text !== "") closing.push(segment);
           }
           stream.current = null;
         });
@@ -7120,6 +7133,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             readonly title: string;
             readonly description?: string;
           },
+          mcpSignInServer?: string,
         ) {
           const nativeItemId = `${context.nativeTurnId}:notice:${context.itemOrdinals.size}`;
           const now = yield* DateTime.now;
@@ -7148,6 +7162,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 notice.description === undefined
                   ? notice.title
                   : `${notice.title}\n\n${notice.description}`,
+              ...(mcpSignInServer === undefined ? {} : { mcpSignIn: { server: mcpSignInServer } }),
               startedAt: now,
               completedAt: now,
               updatedAt: now,
@@ -8603,7 +8618,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 } else if (event._tag === "PlanUpdated") {
                   yield* emitPlan(context, event.payload, update.sessionUpdate !== "plan");
                 } else if (event._tag === "NoticeReceived") {
-                  yield* emitNotice(context, event);
+                  yield* emitNotice(context, event, flavor.mcpSignIn?.noticeServer(notification));
                 } else if (event._tag === "UnknownUpdate") {
                   yield* emitTool(context, {
                     toolCallId: `${context.nativeTurnId}:unsupported:${event.updateType}`,
@@ -8888,6 +8903,69 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           } as const;
         });
 
+        const closePendingRuntimeRequest = Effect.fnUntraced(function* (
+          request: PendingRuntimeRequest,
+          now: DateTime.Utc,
+          withdrawn = false,
+        ) {
+          const closed = yield* request.type === "approval"
+            ? Deferred.succeed(request.decision, { decision: "cancel", withdrawn })
+            : Deferred.succeed(request.answers, null);
+          if (!closed) return;
+
+          yield* emitProviderEvent({
+            type: "runtime_request.updated",
+            driver,
+            threadId: request.node.threadId,
+            runtimeRequest: { ...request.runtimeRequest, status: "cancelled", resolvedAt: now },
+          });
+          yield* emitProviderEvent({
+            type: "node.updated",
+            driver,
+            node: { ...request.node, status: "cancelled", completedAt: now },
+          });
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              ...request.turnItem,
+              status: "cancelled",
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        });
+
+        /** The user's answer, or a cancelled one once the agent withdraws the request. */
+        const awaitAnswer = <A>(
+          generation: number,
+          requestId: RuntimeRequestId,
+          answer: Deferred.Deferred<A>,
+          withdrawn: Effect.Effect<void> | undefined,
+        ) =>
+          withdrawn === undefined
+            ? Deferred.await(answer)
+            : Effect.raceFirst(
+                Effect.as(Deferred.await(answer), false),
+                Effect.as(withdrawn, true),
+              ).pipe(
+                Effect.flatMap((wasWithdrawn) =>
+                  wasWithdrawn
+                    ? runRuntimeCallbackAtGeneration(
+                        generation,
+                        Effect.gen(function* () {
+                          const pending = (yield* Ref.get(pendingRuntimeRequests)).get(
+                            String(requestId),
+                          );
+                          if (pending === undefined) return;
+                          yield* closePendingRuntimeRequest(pending, yield* DateTime.now, true);
+                        }),
+                      )
+                    : Effect.void,
+                ),
+                Effect.andThen(Deferred.await(answer)),
+              );
+
         const requestUserInputWithAdmission = Effect.fn(
           "AcpAdapterV2.requestUserInputWithAdmission",
         )(
@@ -8895,6 +8973,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             generation: number,
             makeRequest: (context: ActiveAcpTurn) => Effect.Effect<AcpAdapterV2UserInputRequest>,
             transportRequestId: string,
+            withdrawn?: Effect.Effect<void>,
           ) {
             if (!(yield* awaitRequestTurn(generation))) {
               return { answers: null, acknowledgeNativeResponse: Effect.void };
@@ -8906,7 +8985,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               Effect.flatMap((pending) => {
                 if (Option.isNone(pending)) return Effect.never;
                 const { answers, requestId, transportRequestId } = pending.value;
-                return Deferred.await(answers).pipe(
+                return awaitAnswer(generation, requestId, answers, withdrawn).pipe(
                   Effect.flatMap((result) =>
                     runRuntimeCallbackAtGeneration(generation, Effect.succeed(result)).pipe(
                       Effect.flatMap((checked) =>
@@ -8959,50 +9038,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             [...current.values()],
             new Map<string, PendingRuntimeRequest>(),
           ]);
-          if (requests.length === 0) return;
-
           const now = yield* DateTime.now;
-          yield* Effect.forEach(
-            requests,
-            (request) =>
-              Effect.gen(function* () {
-                const cancelled = yield* request.type === "approval"
-                  ? Deferred.succeed(request.decision, { decision: "cancel" })
-                  : Deferred.succeed(request.answers, null);
-                if (!cancelled) return;
-
-                yield* emitProviderEvent({
-                  type: "runtime_request.updated",
-                  driver,
-                  threadId: request.node.threadId,
-                  runtimeRequest: {
-                    ...request.runtimeRequest,
-                    status: "cancelled",
-                    resolvedAt: now,
-                  },
-                });
-                yield* emitProviderEvent({
-                  type: "node.updated",
-                  driver,
-                  node: {
-                    ...request.node,
-                    status: "cancelled",
-                    completedAt: now,
-                  },
-                });
-                yield* emitProviderEvent({
-                  type: "turn_item.updated",
-                  driver,
-                  turnItem: {
-                    ...request.turnItem,
-                    status: "cancelled",
-                    completedAt: now,
-                    updatedAt: now,
-                  },
-                });
-              }),
-            { concurrency: 1, discard: true },
-          );
+          yield* Effect.forEach(requests, (request) => closePendingRuntimeRequest(request, now), {
+            discard: true,
+          });
         });
 
         const mutateCarryoverSubagentStatus = Effect.fnUntraced(function* (
@@ -9817,7 +9856,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 transportRequestId: pendingTransportRequestId,
               } = admitted.value.pending;
               const parsedPermission = parsePermissionRequest(params);
-              const { decision: answered, feedback } = yield* Deferred.await(pendingDecision).pipe(
+              const {
+                decision: answered,
+                feedback,
+                withdrawn,
+              } = yield* awaitAnswer(
+                handlerGeneration,
+                requestId,
+                pendingDecision,
+                requestContext.withdrawn,
+              ).pipe(
                 Effect.ensuring(
                   runRuntimeCallbackAtGeneration(
                     handlerGeneration,
@@ -9848,13 +9896,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
               const stopsTurn =
                 decision === "cancel" &&
+                withdrawn !== true &&
                 flavor.cancelledApprovalStopsTurn === true &&
                 !context.interrupted &&
                 !context.approvalCancelled;
               if (stopsTurn) context.approvalCancelled = true;
               const response = (() => {
                 if (decision === "cancel") {
-                  return { outcome: { outcome: "cancelled" } } as const;
+                  return {
+                    outcome: { outcome: "cancelled" },
+                    ...(withdrawn === true ? { _meta: { withdrawn } } : {}),
+                  } as const;
                 }
                 const optionId = selectPermissionOptionId(answerableParams, decision);
                 return optionId === undefined
@@ -10001,6 +10053,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     };
                   }),
                 transportRequestId,
+                requestContext.withdrawn,
               );
               const response =
                 userInput.answers === null
@@ -13402,6 +13455,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
             : {}),
           ...(flavor.mcpApps === undefined ? {} : { mcpApps: flavor.mcpApps(() => runtime) }),
+          ...(flavor.mcpSignIn === undefined
+            ? {}
+            : { mcpSignIn: flavor.mcpSignIn.make(() => runtime) }),
           ...(flavor.stopBackgroundTask === undefined
             ? {}
             : {

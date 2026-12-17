@@ -113,6 +113,7 @@ function makeFakeSdkClient() {
   let listener: (next: SessionEvent) => void = () => undefined;
   let sessionConfig: Parameters<CopilotSdkClient["createSession"]>[0] | undefined;
   let connected = true;
+  let todos: Awaited<ReturnType<CopilotSdkSession["todos"]>> = [];
   let compaction = async () => ({ success: true });
   let abortCompaction = () => undefined;
   let commandsGate: { entered: () => void; released: Promise<void> } | undefined;
@@ -145,7 +146,7 @@ function makeFakeSdkClient() {
     setMode: async () => undefined,
     permissionMode: async () => sessionConfig?.permissions?.mode ?? "manual",
     setPermissionMode: async (mode) => ({ mode, success: true }),
-    history: async () => [],
+    history: async () => [{ ...event("session.start"), id: "start" }],
     disconnect: async () => undefined,
     truncate: async (eventId) => {
       calls.push(`truncate:${eventId}`);
@@ -176,6 +177,9 @@ function makeFakeSdkClient() {
       calls.push(`invoke:${name}:${input ?? ""}`);
       return { kind: "agent-prompt", prompt: "skill prompt", displayPrompt: `/${name}` };
     },
+    mcpServerStatus: async () => undefined,
+    signInToMcpServer: async () => undefined,
+    todos: async () => todos,
     mcpAppTools: async (server) => [{ name: `${server}:weather`, inputSchema: { type: "object" } }],
     callMcpAppTool: async ({ server, tool, arguments: toolArguments }) => ({
       content: [{ type: "text", text: `${server}:${tool}:${JSON.stringify(toolArguments)}` }],
@@ -224,6 +228,9 @@ function makeFakeSdkClient() {
     steerInterrupted,
     disconnect: () => {
       connected = false;
+    },
+    setTodos: (next: typeof todos) => {
+      todos = next;
     },
     holdCommands: () => {
       const entered = Promise.withResolvers<void>();
@@ -593,8 +600,12 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
               ),
             );
             let compacted = false;
+            let rewindsTo: string | undefined;
             while (true) {
               const next = yield* Queue.take(received);
+              if (next.type === "provider_turn.updated") {
+                rewindsTo = next.providerTurn.nativeTurnRef?.strength;
+              }
               if (next.type === "turn_item.updated" && next.turnItem.type === "compaction") {
                 compacted = true;
               }
@@ -609,7 +620,11 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
                   providerTurnId: next.providerTurn.id,
                 });
               }
-              if (next.type === "turn.terminal") return { status: next.status, compacted };
+              if (next.type === "turn.terminal") {
+                // Without this, rewinding to the turn would replace the session.
+                assert.strictEqual(rewindsTo, "strong");
+                return { status: next.status, compacted };
+              }
             }
           });
           assert.deepEqual(yield* compact(2), { status: "completed", compacted: true });
@@ -621,8 +636,94 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
           });
           assert.include(fake.calls, "compact");
 
+          // Copilot can settle a card itself, and can start a reply over.
+          yield* session.startTurn(
+            makeTurnInput(threadId, providerThread, RunId.make("run-5"), 5, "both"),
+          );
+          while (true) {
+            const next = yield* Queue.take(received);
+            if (next.type === "provider_turn.updated" && next.providerTurn.status === "running") {
+              break;
+            }
+          }
+          const ask = (toolCallId: string) =>
+            Promise.resolve(
+              permission(
+                { kind: "shell", toolCallId, fullCommandText: toolCallId } as PermissionRequest,
+                { sessionId: "copilot-session-1", requestId: `request-${toolCallId}` },
+              ),
+            );
+          const aborts = () => fake.calls.filter((call) => call === "abort").length;
+          const abortsBefore = aborts();
+          const kept = ask("kept");
+          const settled = ask("settled");
+          const open = new Map<string, RuntimeRequestId>();
+          while (open.size < 2) {
+            const next = yield* Queue.take(received);
+            if (next.type === "turn_item.updated" && next.turnItem.type === "approval_request") {
+              open.set(next.turnItem.prompt ?? "", next.turnItem.requestId);
+            }
+          }
+          fake.emit(event("permission.completed", { requestId: "request-settled" }));
+          assert.deepEqual(yield* Effect.promise(() => settled), { kind: "no-result" });
+          while (true) {
+            const next = yield* Queue.take(received);
+            if (next.type !== "runtime_request.updated") continue;
+            assert.strictEqual(next.runtimeRequest.id, open.get("settled"));
+            assert.strictEqual(next.runtimeRequest.status, "cancelled");
+            break;
+          }
+          yield* session
+            .respondToRuntimeRequest({ requestId: open.get("settled")!, decision: "decline" })
+            .pipe(Effect.flip);
+          yield* session.respondToRuntimeRequest({
+            requestId: open.get("kept")!,
+            decision: "accept",
+          });
+          assert.deepEqual(yield* Effect.promise(() => kept), { kind: "approve-once" });
+          assert.strictEqual(aborts(), abortsBefore);
+
+          fake.emit(event("assistant.message_delta", { messageId: "a", deltaContent: "Wrong" }));
+          fake.emit(event("assistant.turn_retry", { reason: "streaming_error" }));
+          fake.setTodos([{ id: "t", title: "Read files", status: "in_progress" }]);
+          fake.emit(event("session.todos_changed"));
+          fake.emit(event("assistant.message_delta", { messageId: "b", deltaContent: "Right." }));
+          fake.emit(event("assistant.message", { messageId: "b", content: "Right." }));
+          fake.emit(
+            event("session.mcp_servers_loaded", {
+              servers: [{ name: "tracker", status: "needs-auth" }],
+            }),
+          );
+          const sent = fake.calls.findLast((call) => call.startsWith("send:"))!;
+          fake.emit(event("user.message", { messageId: sent.replace("send:", "msg:") }));
+          fake.emit(event("session.idle"));
+          const replies = new Map<string, ReadonlyArray<string>>();
+          const tasks: Array<unknown> = [];
+          const signIns: Array<unknown> = [];
+          while (true) {
+            const next = yield* Queue.take(received);
+            if (next.type === "turn.terminal") break;
+            if (next.type === "plan.updated" && next.plan.kind === "todo_list") {
+              tasks.push(next.plan.steps.map(({ text, status }) => [text, status]));
+            }
+            if (next.type !== "turn_item.updated") continue;
+            if (next.turnItem.type === "assistant_message") {
+              replies.set(next.turnItem.id, [next.turnItem.text, next.turnItem.status]);
+            }
+            if (next.turnItem.type === "system_notice") signIns.push(next.turnItem.mcpSignIn);
+          }
+          assert.deepEqual(
+            [...replies.values()],
+            [
+              ["", "cancelled"],
+              ["Right.", "completed"],
+            ],
+          );
+          assert.deepEqual(tasks, [[["Read files", "running"]]]);
+          assert.deepEqual(signIns, [{ server: "tracker" }]);
+
           // Cancel on one approval ends the turn at once, with its other cards and later messages.
-          const cancelled = makeTurnInput(threadId, providerThread, RunId.make("run-5"), 5, "go");
+          const cancelled = makeTurnInput(threadId, providerThread, RunId.make("run-6"), 6, "go");
           yield* session.startTurn(cancelled);
           const answers: Array<Promise<unknown>> = [];
           const cards = new Map<RuntimeRequestId, string>();
@@ -683,7 +784,7 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
           // Copilot exiting between turns costs the next message nothing: a new process takes it.
           fake.disconnect();
           yield* session.startTurn(
-            makeTurnInput(threadId, providerThread, RunId.make("run-6"), 6, AFTER_RESTART),
+            makeTurnInput(threadId, providerThread, RunId.make("run-7"), 7, AFTER_RESTART),
           );
           assert.strictEqual(runtimes, 2);
           yield* Deferred.await(fake.sendAfterRestart);
