@@ -99,6 +99,10 @@ it("refuses tool calls Copilot would run without asking", async () => {
     ["bash", { command: "git diff --output=leak.txt" }, "deny"],
     ["bash", { command: "git diff ../secret a.ts" }, "deny"],
     ["bash", { command: "git diff\nrm -rf ." }, "deny"],
+    // Git reads a path compared with a blob through a linked folder.
+    ["bash", { command: "git diff HEAD:a.ts -- out" }, "deny"],
+    ["bash", { command: "git diff abc123 :/out" }, "deny"],
+    ["bash", { command: "git diff HEAD:a.ts -- src/a.ts" }, "allow"],
     ["bash", { command: "ls" }, "deny"],
     ["bash", {}, "deny"],
     ["grep", { pattern: "x", path: "/etc" }, "deny"],

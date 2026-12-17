@@ -670,6 +670,8 @@ describe("planComposerTurn", () => {
     phase: "ready" as const,
     dispatchMode: "auto" as const,
     freshContext: false,
+    threadRuntimeMode: "auto" as const,
+    selectedRuntimeMode: "auto" as const,
   };
 
   it("prepares a worktree from the selected branch on a new thread", () => {
@@ -731,6 +733,15 @@ describe("planComposerTurn", () => {
       shouldQueueBehindActiveRun: false,
       baseBranchForWorktree: null,
     });
+    // A steer may run with less than the composer shows, never with more.
+    for (const [selectedRuntimeMode, turnDispatchMode, persistNextTurnSettings] of [
+      ["full-access", "steer", false],
+      ["approval-required", "restart", true],
+    ] as const) {
+      expect(
+        planComposerTurn({ ...running, dispatchMode: "steer", selectedRuntimeMode }),
+      ).toMatchObject({ turnDispatchMode, persistNextTurnSettings });
+    }
     expect(
       planComposerTurn({ ...running, sendQueuesBehindSetup: true, dispatchMode: "steer" }),
     ).toMatchObject({
