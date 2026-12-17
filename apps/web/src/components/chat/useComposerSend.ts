@@ -108,7 +108,7 @@ import {
 } from "../../lib/composerContextRecords";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { threadEnvironment } from "../../state/threads";
+import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { vcsEnvironment } from "../../state/vcs";
 import { runMobileComposerTransition } from "./draftHeroTransition";
 import { useClientSettingsHydrated } from "../../hooks/useSettings";
@@ -172,6 +172,7 @@ import type { ComposerHandleRef } from "../../composerHandleContext";
 import type { useLogicalProjectEnvironments } from "../../hooks/useLogicalProjectEnvironments";
 import type { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
 import type { useLocalDispatchState } from "./useLocalDispatchState";
+import { warnSteerExceedsPermissions } from "./steerPermissions";
 import type { usePendingThreadRequests } from "./usePendingThreadRequests";
 import type { useQueuedRunEdit } from "./useQueuedRunEdit";
 import type { useTimelineFollow } from "./useTimelineFollow";
@@ -883,7 +884,7 @@ export function useComposerSend(input: ComposerSendInput) {
           replyTo,
         },
         setThreadError,
-        { dispatchMode, submissionIntent },
+        { dispatchMode, submissionIntent, runtimeMode },
       );
       return;
     }
@@ -1094,14 +1095,23 @@ export function useComposerSend(input: ComposerSendInput) {
       phase,
       dispatchMode,
       freshContext: freshArm !== undefined,
-      threadRuntimeMode: activeThread.runtimeMode,
-      selectedRuntimeMode: runtimeMode,
     });
     if (missingWorktreeBaseBranch) {
       setThreadError(
         threadIdForSend,
         m(msg("Select a base branch before sending in New worktree mode.")),
       );
+      return;
+    }
+    if (
+      (turnDispatchMode === "steer" || turnDispatchMode === "auto") &&
+      warnSteerExceedsPermissions(
+        appAtomRegistry.get(
+          environmentThreadDetails.quietThreadAtom({ environmentId, threadId: threadIdForSend }),
+        )?.projection,
+        runtimeMode,
+      )
+    ) {
       return;
     }
     // A project may set its worktrees up with its own commands, which run only once a person

@@ -97,7 +97,7 @@ async function leavesCheckoutThroughLink(
   word: string,
   resolvePath: (path: string) => Promise<string>,
 ) {
-  const path = word.replace(/^:[/^]*/, "");
+  const path = word.replace(/^:[/^]*:?/, "");
   try {
     const [root, target] = await Promise.all([
       resolvePath(directory),

@@ -22,6 +22,7 @@ import {
   type OrchestrationMessageContext,
   type PreviewAnnotationPayload,
   type RunId,
+  type RuntimeMode,
   type ScopedThreadRef,
   type ThreadContextRecord,
   type ThreadId,
@@ -71,6 +72,7 @@ import {
 import { useAtomCommand } from "../../state/use-atom-command";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import type { ChatComposerHandle } from "./ChatComposer";
+import { warnSteerExceedsPermissions } from "./steerPermissions";
 import {
   environmentFileAttachmentBytes,
   fileAttachmentCapabilityBlockReason,
@@ -502,7 +504,7 @@ export function useQueuedRunEdit(input: {
   });
 
   // The same move as the queued row's "Send now" while a turn runs.
-  const steerSavedRun = async (edited: EditingQueuedRun) => {
+  const steerSavedRun = async (edited: EditingQueuedRun, runtimeMode: RuntimeMode) => {
     const projection = appAtomRegistry.get(
       environmentThreadDetails.quietThreadAtom({ environmentId, threadId: edited.threadId }),
     )?.projection;
@@ -518,6 +520,7 @@ export function useQueuedRunEdit(input: {
     ) {
       return;
     }
+    if (warnSteerExceedsPermissions(projection, runtimeMode)) return;
     await promoteQueuedRun({
       environmentId,
       input: {
@@ -534,6 +537,7 @@ export function useQueuedRunEdit(input: {
     submission?: {
       readonly dispatchMode: ComposerDispatchMode;
       readonly submissionIntent: ComposerSubmissionIntent;
+      readonly runtimeMode: RuntimeMode;
     },
   ) => {
     if (editing === null || isSaving) return;
@@ -628,7 +632,7 @@ export function useQueuedRunEdit(input: {
     // A plain submit means "Update queued message"; only the opposite-action shortcut or
     // modifier-click asks to steer, as it does for a new follow-up.
     if (submission?.submissionIntent === "alternate" && submission.dispatchMode === "steer") {
-      await steerSavedRun(editing);
+      await steerSavedRun(editing, submission.runtimeMode);
     }
   };
 

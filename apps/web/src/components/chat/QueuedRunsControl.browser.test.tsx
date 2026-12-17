@@ -92,6 +92,7 @@ const baseProps = {
   environmentId: "environment:test" as never,
   optimisticMessages: [],
   threadId: "thread:test" as never,
+  runtimeMode: "full-access",
   editingRunId: null,
   editBlockedReason: null,
   onEditQueuedRun: () => undefined,

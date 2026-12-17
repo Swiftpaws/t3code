@@ -85,8 +85,9 @@ vi.mock("../../state/threads", async () => {
           // A Claude-like session whose running turn takes steering.
           return {
             projection: {
-              thread: { id: ref.threadId, activeProviderThreadId: null },
+              thread: { id: ref.threadId, activeProviderThreadId: null, runtimeMode: "auto" },
               runs,
+              attempts: [],
               messages: [],
               turnItems: [],
               providerThreads: [],
@@ -384,13 +385,20 @@ describe("useQueuedRunEdit", () => {
 
   it.each([
     // Cmd+Enter or Cmd-click with Queue as the default: save, then steer.
-    { dispatchMode: "steer", submissionIntent: "alternate", steers: true },
+    { dispatchMode: "steer", submissionIntent: "alternate", runtimeMode: "auto", steers: true },
+    // The running turn has looser permissions than chosen, so the message stays queued.
+    {
+      dispatchMode: "steer",
+      submissionIntent: "alternate",
+      runtimeMode: "approval-required",
+      steers: false,
+    },
     // Enter or the Update button with Steer as the default: save in place only.
-    { dispatchMode: "steer", submissionIntent: "foreground", steers: false },
+    { dispatchMode: "steer", submissionIntent: "foreground", runtimeMode: "auto", steers: false },
     // Cmd+Enter with Steer as the default queues, so the message stays queued.
-    { dispatchMode: "queue", submissionIntent: "alternate", steers: false },
+    { dispatchMode: "queue", submissionIntent: "alternate", runtimeMode: "auto", steers: false },
   ] as const)(
-    "a saved edit sent as $submissionIntent/$dispatchMode steers: $steers",
+    "a saved edit sent as $submissionIntent/$dispatchMode with $runtimeMode steers: $steers",
     async (submission) => {
       const { hook } = setup();
       mocks.editQueuedRun.mockResolvedValue({ _tag: "Success" });
