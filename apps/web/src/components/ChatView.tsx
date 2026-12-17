@@ -796,7 +796,7 @@ export default function ChatView(props: ChatViewProps) {
   const citationHistory = useCitedHistory(citationRequest);
   const { resolvedTheme } = useTheme();
   const composerRuntimeMode = useComposerDraftStore(
-    (store) => store.getComposerDraft(composerDraftTarget)?.runtimeMode ?? null,
+    (store) => store.getComposerDraft(baseComposerDraftTarget)?.runtimeMode ?? null,
   );
   const composerActiveProvider = useComposerDraftStore(
     (store) => store.getComposerDraft(composerDraftTarget)?.activeProvider ?? null,
@@ -3445,6 +3445,7 @@ export default function ChatView(props: ChatViewProps) {
   } = useComposerSelection({
     environmentId,
     composerDraftTarget,
+    threadDraftTarget: baseComposerDraftTarget,
     draftThread,
     activeThread,
     activeRuntime,

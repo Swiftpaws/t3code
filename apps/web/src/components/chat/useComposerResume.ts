@@ -2,6 +2,7 @@ import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
+  isRuntimeModeAbove,
   type EnvironmentId,
   type ProviderInteractionMode,
   type RunId,
@@ -108,6 +109,16 @@ export function useComposerResume(input: ComposerResumeInput) {
     // Commands settle into a result, so this always runs.
     const resume = async () => {
       if (resumableRunId === null) {
+        // The queued messages start their own turns under the thread's saved permissions.
+        if (isRuntimeModeAbove(activeThread.runtimeMode, runtimeMode)) {
+          const saved = await persistThreadSettingsForNextTurn({
+            threadId,
+            createdAt: new Date().toISOString(),
+            runtimeMode,
+            interactionMode: activeThread.interactionMode,
+          });
+          if (saved._tag === "Failure") return saved;
+        }
         return resumeThreadQueue({ environmentId, input: { threadId } });
       }
       // Read before the first await: the composer follows the route, so after the user switches
