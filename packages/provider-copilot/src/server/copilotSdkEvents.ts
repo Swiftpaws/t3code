@@ -18,6 +18,7 @@ import {
   type CopilotSdkAutoTier,
   type CopilotSdkCommandResult,
   type CopilotSdkModelCatalog,
+  type CopilotSdkTodo,
 } from "./copilotSdkClient.ts";
 
 export const COPILOT_META_KEY = "github.com/copilot";
@@ -307,29 +308,74 @@ function copilotEditContent(
   });
 }
 
+const isMainAgent = (event: SessionEvent) =>
+  event.agentId === undefined &&
+  stringField(unknownRecord(event.data), "parentToolCallId") === undefined;
+
+const textBlock = (text: string) => ({ type: "text", text }) as const;
+
 /** Remembers each tool's input so a completed edit can report the same diff ACP does. */
-export function makeCopilotSdkEventTranslator() {
+export function makeCopilotSdkEventTranslator(options: { readonly replay?: boolean } = {}) {
   const toolInputs = new Map<string, Record<string, unknown>>();
   /** The main agent's running tools, each with the end of its live output. */
   const openMainTools = new Map<string, string>();
   const toolIdentities = new Map<string, ToolIdentity>();
+  /** Where the message the main agent is streaming shows its text; a thought splits it. */
+  let shownReplies: Array<string> = [];
+  let replyOpen = false;
+  let replies = 0;
+  /** A retried message starts over: what it showed so far goes once its new output arrives. */
+  let retried = false;
+  let restarting = false;
+  const endMessage = () => {
+    shownReplies = [];
+    replyOpen = false;
+    retried = false;
+    restarting = false;
+  };
+  const withdrawRetried = (): ReadonlyArray<AcpSchema.SessionUpdate> => {
+    if (!restarting) return [];
+    const withdrawn = shownReplies;
+    shownReplies = [];
+    replyOpen = false;
+    restarting = false;
+    return withdrawn.map((messageId) => ({
+      sessionUpdate: "agent_message",
+      messageId,
+      content: [],
+    }));
+  };
+  const replyText = (text: string): AcpSchema.SessionUpdate => {
+    if (!replyOpen) shownReplies.push(`copilot-reply-${replies++}`);
+    replyOpen = true;
+    return {
+      sessionUpdate: "agent_message_chunk",
+      messageId: shownReplies.at(-1)!,
+      content: textBlock(text),
+    };
+  };
 
   return (event: SessionEvent): ReadonlyArray<AcpSchema.SessionUpdate> => {
     switch (event.type) {
-      case "assistant.message_delta":
+      case "assistant.message_delta": {
+        const content = textBlock(event.data.deltaContent);
+        if (!isMainAgent(event)) return [{ sessionUpdate: "agent_message_chunk", content }];
+        if (content.text === "") return [];
+        return [...withdrawRetried(), replyText(content.text)];
+      }
+      case "assistant.reasoning_delta": {
+        const main = isMainAgent(event);
+        const withdrawn = main ? withdrawRetried() : [];
+        // Text after this thought is shown below it, not added to the text above.
+        if (main) replyOpen = false;
         return [
-          {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: event.data.deltaContent },
-          },
-        ];
-      case "assistant.reasoning_delta":
-        return [
+          ...withdrawn,
           {
             sessionUpdate: "agent_thought_chunk",
             content: { type: "text", text: event.data.deltaContent },
           },
         ];
+      }
       case "tool.execution_start": {
         const input = unknownRecord(event.data.arguments) ?? {};
         toolInputs.set(event.data.toolCallId, input);
@@ -455,6 +501,7 @@ export function makeCopilotSdkEventTranslator() {
       case "abort": {
         // One subagent stopping leaves the main agent's tools running.
         if (event.agentId !== undefined) return [];
+        endMessage();
         if (event.type === "assistant.idle" && event.data.aborted !== true) return [];
         // Copilot kills the main agent's running tools here and never reports them again.
         const interrupted = [...openMainTools.keys()];
@@ -484,17 +531,28 @@ export function makeCopilotSdkEventTranslator() {
           : [];
       case "session.title_changed":
         return [{ sessionUpdate: "session_info_update", title: event.data.title }];
-      case "assistant.message":
-        return event.agentId === undefined &&
-          stringField(unknownRecord(event.data), "parentToolCallId") === undefined
-          ? [
-              {
-                sessionUpdate: "session_info_update",
-                _meta: { [COPILOT_META_KEY]: { assistantMessageComplete: true } },
-              },
-            ]
-          : [];
+      case "assistant.message": {
+        if (!isMainAgent(event)) return [];
+        const { content } = event.data;
+        const withdrawn = withdrawRetried();
+        // A retry can answer without streaming its text.
+        const unstreamed = retried && shownReplies.length === 0 && content.trim() !== "";
+        const reply = unstreamed ? [replyText(content)] : [];
+        endMessage();
+        return [
+          ...withdrawn,
+          ...reply,
+          {
+            sessionUpdate: "session_info_update",
+            _meta: { [COPILOT_META_KEY]: { assistantMessageComplete: true } },
+          },
+        ];
+      }
+      case "assistant.turn_start":
+        if (event.agentId === undefined) endMessage();
+        return [];
       case "user.message":
+        if (event.agentId === undefined) endMessage();
         return event.data.messageId === undefined
           ? []
           : [
@@ -508,6 +566,19 @@ export function makeCopilotSdkEventTranslator() {
       default: {
         // Persisted sessions from older Copilot CLIs may still replay `tool.execution_partial_result`.
         const raw = unknownRecord(event);
+        // The SDK's types leave this event out. Copilot streams the reply again from its start.
+        if (raw?.type === "assistant.turn_retry") {
+          // Replayed messages are shown whole as they are.
+          if (
+            options.replay !== true &&
+            isMainAgent(event) &&
+            stringField(unknownRecord(raw.data), "reason") === "streaming_error"
+          ) {
+            retried = true;
+            restarting = true;
+          }
+          return [];
+        }
         if (raw?.type === "tool.execution_partial_result") {
           const data = unknownRecord(raw.data);
           const toolCallId = stringField(data, "toolCallId");
@@ -526,6 +597,58 @@ export function makeCopilotSdkEventTranslator() {
         return [];
       }
     }
+  };
+}
+
+/** Calls that come with an answer without being more work. */
+const BOOKKEEPING_TOOLS = new Set(["task_complete", "report_intent"]);
+
+/** Autopilot reports what it did in a summary, which is shown only when no reply says so. */
+export function makeCopilotAutopilotSummary() {
+  let answered = false;
+  let summary: string | undefined;
+  return {
+    observe: (event: SessionEvent) => {
+      if (!isMainAgent(event)) return;
+      switch (event.type) {
+        case "assistant.message":
+          if (event.data.content.trim() !== "") {
+            answered = true;
+            summary = undefined;
+          }
+          // Text ahead of more work is progress, not the answer.
+          if (
+            event.data.toolRequests?.some(
+              (call) =>
+                !BOOKKEEPING_TOOLS.has(call.name) &&
+                todoWrite(call.name, call.arguments) === undefined,
+            )
+          ) {
+            answered = false;
+          }
+          return;
+        case "user.message":
+          summary = undefined;
+          // Autopilot's own nudge to finish leaves the answer standing.
+          if (event.data.source !== "autopilot") answered = false;
+          return;
+        case "session.task_complete":
+          summary =
+            event.data.success === true && !answered
+              ? event.data.summary?.trim() || undefined
+              : undefined;
+          return;
+        case "abort":
+          summary = undefined;
+      }
+    },
+    take: (): ReadonlyArray<AcpSchema.SessionUpdate> => {
+      const text = summary;
+      summary = undefined;
+      return text === undefined
+        ? []
+        : [{ sessionUpdate: "agent_message_chunk", content: textBlock(text) }];
+    },
   };
 }
 
@@ -631,17 +754,86 @@ export function copilotSdkProposedPlan(
   );
 }
 
-export const mcpSignInNotice = (server: string) => {
-  const signIn = /\s/.test(server)
-    ? "send `/mcp auth` and choose the server"
-    : `send \`/mcp auth ${server}\``;
-  return {
+export const mcpSignInNotice = (server: string) =>
+  ({
     sessionUpdate: "notice",
     severity: "warning",
     title: `MCP server "${server}" needs you to sign in`,
-    description: `Its tools are unavailable in this thread. To sign in, run \`copilot\` in a terminal in this project and ${signIn}. Then send \`/mcp reload\` here.`,
-  } as const;
+    description: "Its tools are unavailable in this thread until you do.",
+    _meta: { [COPILOT_META_KEY]: { mcpSignIn: server } },
+  }) as const;
+
+export const copilotSdkMcpSignInServer = ({ update }: AcpSchema.SessionNotification) =>
+  update.sessionUpdate === "notice"
+    ? stringField(unknownRecord(update._meta?.[COPILOT_META_KEY]), "mcpSignIn")
+    : undefined;
+
+/** The model's todo table as a task list. Its columns are only a convention, so any may be absent. */
+export function copilotSdkTodoPlan(todos: ReadonlyArray<CopilotSdkTodo>): AcpSchema.SessionUpdate {
+  return {
+    // Not `plan_update`, which would rewrite an earlier turn's list that a rewind goes back to.
+    sessionUpdate: "plan",
+    entries: todos.map(({ id, title, status }) => {
+      const name = title?.trim() || id || "Task";
+      return {
+        content: status === "blocked" ? `${name} (blocked)` : name,
+        priority: "medium",
+        status:
+          status === "done" || status === "completed"
+            ? "completed"
+            : status === "in_progress"
+              ? "in_progress"
+              : "pending",
+      };
+    }),
+  };
+}
+
+/**
+ * The query of a call that changes the todo table; other SQL is work like any other. Copilot tells
+ * them apart by the same words when it reports a change.
+ */
+const todoWrite = (toolName: string, input: unknown) => {
+  if (toolName !== "sql") return undefined;
+  const query = stringField(unknownRecord(input), "query") ?? "";
+  return /\b(todos|todo_deps)\b/i.test(query) &&
+    /\b(insert|update|delete|replace|create|alter|drop)\b/i.test(query)
+    ? query
+    : undefined;
 };
+
+/**
+ * Which todos belong to the conversation. A rewind or fork cuts Copilot's history but not its todo
+ * table, so a row from before `since` counts only when a call still in the history wrote it: one
+ * that names its id, or one that ran in the second the row was made.
+ */
+export function makeCopilotTodoScope(history: ReadonlyArray<SessionEvent> = [], since = 0) {
+  const writes = new Map<string, { readonly query: string; readonly from: number; to: number }>();
+  const observe = (event: SessionEvent) => {
+    // Compaction drops `tool.execution_start` from the open session's history, not these.
+    if (event.type === "assistant.message") {
+      const at = Date.parse(event.timestamp);
+      for (const call of event.data.toolRequests ?? []) {
+        const query = todoWrite(call.name, call.arguments);
+        if (query !== undefined) writes.set(call.toolCallId, { query, from: at, to: at });
+      }
+    } else if (event.type === "tool.execution_complete") {
+      const write = writes.get(event.data.toolCallId);
+      if (write !== undefined) write.to = Date.parse(event.timestamp);
+    }
+  };
+  history.forEach(observe);
+  const includes = ({ id, createdAt }: CopilotSdkTodo) => {
+    const second = Date.parse(`${createdAt?.replace(" ", "T")}Z`);
+    if (Number.isNaN(second) || second >= since) return true;
+    return [...writes.values()].some(
+      ({ query, from, to }) =>
+        (from < Math.min(second + 1000, since) && to >= second) ||
+        (id !== undefined && (query.includes(`'${id}'`) || query.includes(`"${id}"`))),
+    );
+  };
+  return { observe, includes };
+}
 
 /** The UI document a finished MCP tool returned, shaped for T3's app snapshot. */
 export function copilotSdkMcpAppDocument(meta: unknown, rawOutput: unknown) {

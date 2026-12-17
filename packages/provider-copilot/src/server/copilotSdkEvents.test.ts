@@ -18,11 +18,14 @@ import {
   copilotSdkMcpAppDocument,
   copilotSdkMcpServers,
   copilotSdkProposedPlan,
+  copilotSdkTodoPlan,
   copilotSessionApproval,
   copilotSkillCommandNames,
   copilotSkillCommandText,
   copilotSlashCommand,
+  makeCopilotAutopilotSummary,
   makeCopilotSdkEventTranslator,
+  makeCopilotTodoScope,
 } from "./copilotSdkEvents.ts";
 
 const event = (type: string, data: unknown = {}, agentId?: string) =>
@@ -413,6 +416,154 @@ it("forks a turn at the next user message, or at the head after the last turn", 
   assert.strictEqual(
     copilotSdkForkFromTurn.nativeTurnId({ sessionId: "s", update: update! }),
     "u1",
+  );
+});
+
+it("takes a retried message back once its new output arrives", () => {
+  const translate = makeCopilotSdkEventTranslator();
+  // Each step is a message's text as [id, added text], or [id] when the text is taken back.
+  const shown = (...events: ReadonlyArray<SessionEvent>) =>
+    events.flatMap(translate).flatMap((update): ReadonlyArray<ReadonlyArray<unknown>> => {
+      if (update.sessionUpdate === "agent_message") {
+        assert.deepEqual(update.content, []);
+        return [[update.messageId]];
+      }
+      if (update.sessionUpdate === "agent_thought_chunk") return [["thought"]];
+      return update.sessionUpdate === "agent_message_chunk" && update.content.type === "text"
+        ? [[update.messageId, update.content.text]]
+        : [];
+    });
+  const delta = (deltaContent: string, agentId?: string) =>
+    event("assistant.message_delta", { deltaContent }, agentId);
+  const thought = event("assistant.reasoning_delta", { deltaContent: "Hm" });
+  const retry = (reason = "streaming_error", agentId?: string) =>
+    event("assistant.turn_retry", { reason }, agentId);
+  const message = (content: string) => event("assistant.message", { content });
+
+  assert.deepEqual(
+    shown(delta("Wr"), thought, delta("ong"), retry("streaming_error", "child"), retry("other")),
+    [["copilot-reply-0", "Wr"], ["thought"], ["copilot-reply-1", "ong"]],
+  );
+  // A child's output is not the new output, and a thought can come first.
+  assert.deepEqual(
+    shown(retry(), delta("Child", "child"), thought, delta("Ri"), delta("ght"), message("Right")),
+    [
+      [undefined, "Child"],
+      ["copilot-reply-0"],
+      ["copilot-reply-1"],
+      ["thought"],
+      ["copilot-reply-2", "Ri"],
+      ["copilot-reply-2", "ght"],
+    ],
+  );
+  // A retry can answer without streaming, with a tool call only, or not at all.
+  assert.deepEqual(shown(delta("Cut"), retry(), thought, message("Full")), [
+    ["copilot-reply-3", "Cut"],
+    ["copilot-reply-3"],
+    ["thought"],
+    ["copilot-reply-4", "Full"],
+  ]);
+  assert.deepEqual(shown(delta("Cut"), retry(), message("")), [
+    ["copilot-reply-5", "Cut"],
+    ["copilot-reply-5"],
+  ]);
+  assert.deepEqual(shown(delta("Cut"), retry(), event("abort"), delta("Next")), [
+    ["copilot-reply-6", "Cut"],
+    ["copilot-reply-7", "Next"],
+  ]);
+});
+
+it("keeps Autopilot's summary only when no reply says what it did", () => {
+  const text = event("assistant.message", { content: "Text." });
+  const silent = event("assistant.message", { content: "" });
+  // Compaction keeps these requests and drops `tool.execution_start`.
+  const call = (name: string, query?: string, content = "") =>
+    event("assistant.message", { content, toolRequests: [{ name, arguments: { query } }] });
+  const work = call("bash");
+  const finish = call("task_complete");
+  const nudge = event("user.message", { source: "autopilot" });
+  const done = (success = true) => event("session.task_complete", { success, summary: "Did it." });
+  const summary = (...events: ReadonlyArray<SessionEvent>) => {
+    const autopilot = makeCopilotAutopilotSummary();
+    for (const next of [event("user.message"), ...events]) autopilot.observe(next);
+    return autopilot.take().length === 1;
+  };
+  assert.isTrue(summary(silent, finish, done()));
+  assert.isTrue(summary(text, work, silent, finish, done()));
+  assert.isTrue(summary(text, nudge, work, silent, finish, done()));
+  assert.isFalse(summary(text, finish, done()));
+  assert.isTrue(summary(call("bash", undefined, "Progress."), finish, done()));
+  const sql = (query: string) => call("sql", query);
+  assert.isFalse(summary(text, sql("UPDATE todos SET status = 'done'"), finish, done()));
+  assert.isTrue(summary(text, sql("-- open\nSELECT count(*) FROM todos"), finish, done()));
+  assert.isTrue(summary(text, sql("INSERT INTO results VALUES (1)"), finish, done()));
+  assert.isFalse(summary(text, nudge, silent, finish, done()));
+  assert.isFalse(summary(silent, finish, done(), text));
+  assert.isFalse(summary(silent, finish, done(false)));
+  assert.isFalse(summary(silent, finish, done(), event("abort")));
+  assert.isFalse(summary(silent, { ...done(), agentId: "child" } as SessionEvent));
+});
+
+it("keeps a todo from before a rewind or fork only when a call still in the history wrote it", () => {
+  const at = (time: string, type: string, data: object, agentId?: string) =>
+    ({ ...event(type, data, agentId), timestamp: `2026-01-01T10:00:${time}Z` }) as SessionEvent;
+  const call = (toolCallId: string, from: string, to: string, query: string, agentId?: string) => [
+    at(
+      from,
+      "assistant.message",
+      { content: "", toolRequests: [{ toolCallId, name: "sql", arguments: { query } }] },
+      agentId,
+    ),
+    at(to, "tool.execution_complete", { toolCallId }, agentId),
+  ];
+  const todo = (id: string, second: string) => ({ id, createdAt: `2026-01-01 10:00:${second}` });
+  const todos = [todo("kept", "02"), todo("old", "20"), todo("new", "50"), { id: "undated" }];
+  const shown = (...calls: ReadonlyArray<ReadonlyArray<SessionEvent>>) =>
+    todos
+      .filter(makeCopilotTodoScope(calls.flat(), Date.parse("2026-01-01T10:00:40.500Z")).includes)
+      .map(({ id }) => id);
+  const unnamed = "INSERT INTO todos (id) SELECT lower(hex(randomblob(4)))";
+  assert.deepEqual(shown(call("a", "01.900", "02.100", unnamed)), ["kept", "new", "undated"]);
+  // Other activity in the same second says nothing about the row.
+  assert.deepEqual(
+    shown(
+      call("a", "01.900", "02.100", unnamed, "child"),
+      [at("20.100", "tool.execution_start", { toolCallId: "x", toolName: "bash" })],
+      call("b", "20.100", "20.200", "-- look\nSELECT * FROM todos WHERE id = 'old'"),
+    ),
+    ["kept", "new", "undated"],
+  );
+  // A later turn took the discarded one up again.
+  assert.deepEqual(
+    shown(
+      call(
+        "c",
+        "39.000",
+        "39.100",
+        "SELECT * FROM todos; UPDATE todos SET status = 'done' WHERE id = 'old'",
+      ),
+    ),
+    ["old", "new", "undated"],
+  );
+});
+
+it("lists Copilot's todos as tasks", () => {
+  assert.deepEqual(
+    copilotSdkTodoPlan([
+      { id: "a", title: "Read", status: "done" },
+      { id: "b", title: "Test", status: "blocked" },
+      { id: "c", status: "in_progress" },
+      {},
+    ]),
+    {
+      sessionUpdate: "plan",
+      entries: [
+        { content: "Read", priority: "medium", status: "completed" },
+        { content: "Test (blocked)", priority: "medium", status: "pending" },
+        { content: "c", priority: "medium", status: "in_progress" },
+        { content: "Task", priority: "medium", status: "pending" },
+      ],
+    },
   );
 });
 

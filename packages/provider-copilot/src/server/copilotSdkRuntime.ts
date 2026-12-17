@@ -11,9 +11,12 @@ import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRunti
 import { unknownRecord } from "@t3tools/provider-acp/server/clientPolicy";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -55,13 +58,16 @@ import {
   copilotSdkInjectedSteerId,
   copilotSdkMcpServers,
   copilotSdkPrompt,
+  copilotSdkTodoPlan,
   copilotSessionApproval,
   copilotSlashCommand,
   withoutT3Instructions,
   mcpSignInNotice,
   copilotContextTiers,
   currentAutoTier,
+  makeCopilotAutopilotSummary,
   makeCopilotSdkEventTranslator,
+  makeCopilotTodoScope,
   makeInitializeResult,
   stringField,
   t3OwnedCopilotCommand,
@@ -71,6 +77,8 @@ import {
 const CONNECTION_WATCHDOG_INTERVAL = Duration.seconds(10);
 const CONNECTION_PING_TIMEOUT = Duration.seconds(30);
 const STOP_TIMEOUT = Duration.seconds(10);
+/** Output waits for the read, so a CLI that does not answer must not hold it for long. */
+const TODOS_TIMEOUT = Duration.seconds(5);
 
 const ignoreHandler = () => Effect.void;
 
@@ -142,6 +150,11 @@ export interface CopilotSdkControls {
       readonly uri: string;
     }) => Effect.Effect<{ readonly contents: ReadonlyArray<unknown> }, AcpErrors.AcpError>;
   };
+  readonly mcpServers: {
+    readonly sessionId: () => string | undefined;
+    readonly status: (server: string) => Effect.Effect<string | undefined, AcpErrors.AcpError>;
+    readonly signIn: (server: string) => Effect.Effect<string | undefined, AcpErrors.AcpError>;
+  };
 }
 
 export type CopilotSdkSessionRuntime = AcpSessionRuntime.AcpSessionRuntime["Service"] & {
@@ -212,6 +225,13 @@ export const copilotSdkMcpAppControls = (
 ): Effect.Effect<CopilotSdkControls["mcpApps"], AcpErrors.AcpError> =>
   requireControls(runtime, "copilot/mcp-app").pipe(Effect.map((controls) => controls.mcpApps));
 
+export const copilotSdkMcpServerControls = (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+): Effect.Effect<CopilotSdkControls["mcpServers"], AcpErrors.AcpError> =>
+  requireControls(runtime, "copilot/mcp-server").pipe(
+    Effect.map((controls) => controls.mcpServers),
+  );
+
 type ElicitationContent = NonNullable<ElicitationResult["content"]>;
 
 /** The shared question card shows forms only, so a link becomes a question with one answer. */
@@ -244,6 +264,19 @@ interface ActivePrompt {
   aborting?: Promise<void> | undefined;
 }
 
+/** An approval or question the user has not answered yet. */
+interface OpenRequest {
+  readonly copilotRequestId: string | undefined;
+  readonly prompt: ActivePrompt | undefined;
+  readonly isQuestion: boolean;
+  /** Done once Copilot no longer waits for the answer. */
+  readonly withdrawn: Deferred.Deferred<void>;
+  readonly closed: Deferred.Deferred<void>;
+}
+
+const wasWithdrawn = (response: AcpSchema.RequestPermissionResponse) =>
+  unknownRecord(response._meta)?.withdrawn === true;
+
 interface QueuedEvent {
   readonly source: CopilotSdkSession;
   readonly prompt: ActivePrompt | undefined;
@@ -268,6 +301,9 @@ export type CopilotSdkRuntimeOptions = Pick<
   readonly systemInstructions?: string;
   /** Copilot's tool search for the user's own MCP servers; T3's servers always stay loaded. */
   readonly deferMcpTools?: boolean;
+  /** Servers of the user's own Copilot configuration they turned off in T3 Code. */
+  readonly disabledMcpServers?: Effect.Effect<ReadonlyArray<string>>;
+  readonly mcpSignInDismissed?: (server: string) => Effect.Effect<boolean>;
   readonly onCommands?: (sessionId: string, commands: ReadonlyArray<CopilotSdkCommand>) => void;
   readonly onTermination?: (error: AcpErrors.AcpError) => Effect.Effect<void>;
 };
@@ -329,6 +365,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     | { inputTokens: number; outputTokens: number; cachedReadTokens: number }
     | undefined;
 
+  const openRequests = new Set<OpenRequest>();
+
   let sessionUpdateHandler:
     | ((notification: AcpSchema.SessionNotification) => Effect.Effect<void, AcpErrors.AcpError>)
     | undefined;
@@ -344,6 +382,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   >();
 
   let translate = makeCopilotSdkEventTranslator();
+  let autopilotSummary = makeCopilotAutopilotSummary();
   const requestSequence = { next: 0 };
   const nextRequestContext = (method: string) => ({
     requestId: `copilot-sdk:${requestSequence.next++}`,
@@ -412,13 +451,38 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     unannouncedSignIns = [];
     return Effect.forEach(
       names,
-      (name) => {
+      Effect.fnUntraced(function* (name) {
+        if (yield* options.mcpSignInDismissed?.(name) ?? Effect.succeed(false)) return;
         signInNotices.add(name);
-        return emit(active.sessionId, mcpSignInNotice(name));
-      },
+        yield* emit(active.sessionId, mcpSignInNotice(name));
+      }),
       { discard: true },
     );
   });
+
+  /** One read covers every change that came in before it. */
+  let todosChanged = false;
+  let todoScope = makeCopilotTodoScope();
+  /** Unknown after a resume or rewind: the thread can show an older list, so even none is news. */
+  let shownTodos: AcpSchema.SessionUpdate | undefined;
+  const publishTodos = Effect.fnUntraced(function* (source: CopilotSdkSession) {
+    todosChanged = false;
+    const todos = yield* sdk("plan/readSqlTodos", () => source.todos()).pipe(
+      Effect.timeout(TODOS_TIMEOUT),
+      Effect.option,
+    );
+    if (session !== source || todos._tag === "None") return;
+    const plan = copilotSdkTodoPlan(todos.value.filter(todoScope.includes));
+    if (Equal.equals(plan, shownTodos)) return;
+    shownTodos = plan;
+    yield* emit(source.sessionId, plan);
+  });
+  const scopeTodosTo = (history: ReadonlyArray<SessionEvent>) =>
+    Effect.map(Clock.currentTimeMillis, (now) => {
+      todoScope = makeCopilotTodoScope(history, now);
+      shownTodos = undefined;
+    });
+
   const settlePrompt = (result: Effect.Effect<AcpSchema.PromptResponse, AcpErrors.AcpError>) => {
     const prompt = activePrompt;
     if (prompt === undefined) return Effect.void;
@@ -461,6 +525,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       );
     }
     if (session !== source) return;
+    autopilotSummary.observe(event);
+    todoScope.observe(event);
     for (const update of translate(event)) {
       if (
         (event.type === "abort" || event.type === "assistant.idle") &&
@@ -490,6 +556,20 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         status === "needs-auth" && !signInNotices.has(name) ? [name] : [],
       );
       yield* announceSignIns;
+    }
+    if (event.type === "session.mcp_server_status_changed" && event.data.status === "connected") {
+      const { serverName } = event.data;
+      unannouncedSignIns = unannouncedSignIns.filter((name) => name !== serverName);
+      signInNotices.delete(serverName);
+    }
+    // Between turns the thread would drop the list, so the next message brings a late change.
+    if (
+      (event.type === "session.todos_changed" || event.type === "user.message") &&
+      todosChanged &&
+      prompt !== undefined &&
+      prompt === activePrompt
+    ) {
+      yield* publishTodos(source);
     }
     if (event.type === "session.model_change" || event.type === "session.auto_tier_switch_failed") {
       const current = yield* sdk("session/model", () => source.currentModel()).pipe(Effect.option);
@@ -592,6 +672,14 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         event.type === "session.autopilot_stopped" && event.data.reason === "cap_reached";
       const usage = promptUsage;
       promptUsage = undefined;
+      const summary = autopilotSummary.take();
+      if (
+        event.type === "session.autopilot_stopped" &&
+        event.data.reason === "task_complete" &&
+        !cancelled
+      ) {
+        for (const update of summary) yield* emit(sessionId, update);
+      }
       yield* settlePrompt(
         Effect.succeed({
           stopReason: cancelled ? "cancelled" : capped ? "max_turn_requests" : "end_turn",
@@ -640,8 +728,23 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         sessionOverride === null ? undefined : sessionOverride ? "enable" : "disable",
       );
     }
+    // Copilot settles some requests itself, as when "Always allow" on one covers another.
+    if (
+      event.type === "permission.completed" ||
+      event.type === "elicitation.completed" ||
+      event.type === "user_input.completed"
+    ) {
+      const { requestId } = event.data;
+      for (const request of openRequests) {
+        if (requestId !== undefined && request.copilotRequestId === requestId) {
+          Deferred.doneUnsafe(request.withdrawn, Exit.void);
+        }
+      }
+    }
     // Capture steered at arrival so a subsequent turn_start in the same tick cannot clobber it.
     const steered = activePrompt?.steered === true;
+    // Subagents share the main agent's todo table.
+    if (event.type === "session.todos_changed") todosChanged = true;
     // Subagent events carry agentId; only the root agent drives interrupt/steer state.
     if (event.agentId === undefined) {
       if (event.type === "assistant.turn_start") {
@@ -658,14 +761,45 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   // The adapter holds an answer as unconfirmed until its transport reports the response sent.
   const answered = <A, E>(
     method: string,
-    answer: (context: ReturnType<typeof nextRequestContext>) => Effect.Effect<A, E>,
+    copilotRequestId: string | undefined,
+    answer: (
+      context: ReturnType<typeof nextRequestContext> & { readonly withdrawn: Effect.Effect<void> },
+    ) => Effect.Effect<A, E>,
   ) => {
     const context = nextRequestContext(method);
+    const request: OpenRequest = {
+      copilotRequestId,
+      prompt: activePrompt,
+      isQuestion: method === "session/elicitation",
+      withdrawn: Deferred.makeUnsafe(),
+      closed: Deferred.makeUnsafe(),
+    };
+    openRequests.add(request);
     return (options.onIncomingRequest?.(context.requestId, method, undefined) ?? Effect.void).pipe(
-      Effect.andThen(answer(context)),
+      Effect.andThen(answer({ ...context, withdrawn: Deferred.await(request.withdrawn) })),
       Effect.tap(() => options.onOutgoingResponse?.(context.requestId) ?? Effect.void),
+      Effect.ensuring(
+        Effect.suspend(() => {
+          openRequests.delete(request);
+          return Deferred.succeed(request.closed, undefined);
+        }),
+      ),
     );
   };
+
+  // Copilot drops a question whose MCP tool timed out without saying so, and nobody can answer it
+  // once the turn is over.
+  const withdrawQuestions = (prompt: ActivePrompt) =>
+    Effect.suspend(() =>
+      Effect.forEach(
+        [...openRequests].filter((request) => request.isQuestion && request.prompt === prompt),
+        (request) =>
+          Deferred.succeed(request.withdrawn, undefined).pipe(
+            Effect.andThen(Deferred.await(request.closed)),
+          ),
+        { concurrency: "unbounded", discard: true },
+      ),
+    ).pipe(Effect.timeoutOption("1 second"), Effect.asVoid);
 
   const onPermissionRequest: NonNullable<
     NonNullable<SessionOptionsBase["permissions"]>["onRequest"]
@@ -705,7 +839,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const approvalLifetime = permissionMode === "assisted" ? "this turn" : "this session";
     const presentation = copilotApprovalPresentation(request, invocation.promptRequest);
     return runPromise(
-      answered("session/request_permission", (context) =>
+      answered("session/request_permission", invocation.requestId, (context) =>
         handler(
           {
             sessionId: invocation.sessionId,
@@ -723,15 +857,20 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         ),
       ).pipe(
         // Copilot carries on after some refusals, such as one to leave the sandbox.
-        Effect.tap(({ outcome }) =>
-          outcome.outcome === "cancelled" &&
+        Effect.tap((response) =>
+          response.outcome.outcome === "cancelled" &&
+          !wasWithdrawn(response) &&
           asking !== undefined &&
           asking === activePrompt &&
           !asking.userCancelled
             ? cancel.pipe(Effect.ignore)
             : Effect.void,
         ),
-        Effect.map((response) => copilotPermissionDecision(response, sessionApproval?.decision)),
+        Effect.map((response): PermissionRequestResult =>
+          wasWithdrawn(response)
+            ? { kind: "no-result" }
+            : copilotPermissionDecision(response, sessionApproval?.decision),
+        ),
         Effect.orElseSucceed((): PermissionRequestResult => ({ kind: "reject" })),
       ),
     );
@@ -749,7 +888,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     }
     const choices = request.choices ?? [];
     return runPromise(
-      answered("session/elicitation", (context) =>
+      answered("session/elicitation", request.requestId, (context) =>
         handler(
           {
             mode: "form",
@@ -819,7 +958,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       ]),
     );
     return runPromise(
-      answered("session/elicitation", (context) =>
+      answered("session/elicitation", request.requestId, (context) =>
         handler(
           {
             mode: "form",
@@ -860,6 +999,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   const sessionConfig = (
     activation: AcpSessionRuntime.AcpSessionActivationOptions | undefined,
     sandbox: CopilotSdkSavedSandbox,
+    disabledServers: ReadonlyArray<string>,
   ) => {
     const httpServers = activation?.httpMcpServers ?? options.httpMcpServers ?? [];
     const selectedServers =
@@ -881,6 +1021,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       mcp: {
         enableApps: true,
         servers: copilotSdkMcpServers(selectedServers),
+        ...(disabledServers.length === 0 ? {} : { disabledServers }),
       },
       // Preloading every tool of the user's own MCP servers can outgrow the default context
       // window. T3's servers above are never deferred: deferring those halved how often models
@@ -908,7 +1049,10 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     inheritFrom?: string,
   ) {
     const sandbox = yield* boundedRpc(method, () => client.savedSandbox());
-    const opened = yield* boundedRpc(method, () => open(sessionConfig(activation, sandbox)));
+    const disabledServers = yield* options.disabledMcpServers ?? Effect.succeed([]);
+    const opened = yield* boundedRpc(method, () =>
+      open(sessionConfig(activation, sandbox, disabledServers)),
+    );
     const { sessionChoice } = yield* boundedRpc(method, () => opened.sandboxState());
     // Opening with a disabled policy fails where an organization requires the sandbox. Applied
     // afterwards it yields to that policy, and its rules still serve `/sandbox enable session`.
@@ -965,8 +1109,12 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       mainAgentBusy = false;
       promptUsage = undefined;
       translate = makeCopilotSdkEventTranslator();
+      autopilotSummary = makeCopilotAutopilotSummary();
       signInNotices.clear();
       unannouncedSignIns = [];
+      shownTodos = undefined;
+      todosChanged = false;
+      todoScope = makeCopilotTodoScope();
     }
     const off = next.on((event) => observe(next, event));
     unsubscribe = () => {
@@ -1052,12 +1200,25 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     // through a resume, and those given under Auto must not go on approving in Supervised.
     if (permissionMode === "manual") yield* resetApprovals(next);
     const result = yield* adopt(next);
-    const replay = makeCopilotSdkEventTranslator();
-    for (const event of yield* boundedRpc("session/load", () => next.history())) {
+    const replay = makeCopilotSdkEventTranslator({ replay: true });
+    const replayedSummary = makeCopilotAutopilotSummary();
+    const history = yield* boundedRpc("session/load", () => next.history());
+    yield* scopeTodosTo(history);
+    for (const event of history) {
+      // History leaves out Autopilot's stop, so its turn ends where the next message begins.
+      if (
+        event.type === "user.message" &&
+        event.agentId === undefined &&
+        event.data.source !== "autopilot"
+      ) {
+        for (const update of replayedSummary.take()) yield* emit(sessionId, update);
+      }
+      replayedSummary.observe(event);
       const message = copilotSdkHistoryMessage(event);
       if (message !== undefined) yield* emit(sessionId, message);
       for (const update of replay(event)) yield* emit(sessionId, update);
     }
+    for (const update of replayedSummary.take()) yield* emit(sessionId, update);
     return result;
   });
 
@@ -1246,6 +1407,25 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     return yield* resume(forked, activation, sessionId);
   });
 
+  /**
+   * Copilot keeps no record of a command's turn, so rewinding to it means the prompt before it, or
+   * the session's start. A new session in its place would lose what the command set.
+   */
+  const recordRewindPoint = Effect.fnUntraced(function* (active: CopilotSdkSession) {
+    const history = yield* boundedRpc("session/prompt", () => active.history()).pipe(
+      Effect.orElseSucceed(() => []),
+    );
+    const previous =
+      history.findLast(({ type, agentId }) => type === "user.message" && agentId === undefined) ??
+      history[0];
+    if (previous !== undefined) {
+      yield* emit(active.sessionId, {
+        sessionUpdate: "session_info_update",
+        _meta: { [COPILOT_META_KEY]: { eventId: previous.id } },
+      }).pipe(Effect.ignore);
+    }
+  });
+
   const controls: CopilotSdkControls = {
     steer: Effect.fnUntraced(function* (input) {
       const active = yield* requireSession;
@@ -1299,6 +1479,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     disconnected: () => !client.connected(),
     compact: Effect.gen(function* () {
       const active = yield* requireSession;
+      yield* recordRewindPoint(active);
       const result = yield* sdk("copilot/compact", () => active.compact()).pipe(
         Effect.catchIf(isNothingToCompact, () => Effect.succeed("nothing-to-compact" as const)),
       );
@@ -1327,6 +1508,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       // No later user message means the session already ends at this turn.
       if (boundary !== undefined) {
         yield* sdk("copilot/rollback", () => active.truncate(boundary));
+        const cut = history.findIndex((event) => event.id === boundary);
+        yield* scopeTodosTo(history.slice(0, cut));
       }
     }),
     stopTask: Effect.fnUntraced(function* (taskId) {
@@ -1352,6 +1535,21 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         requireSession.pipe(
           Effect.flatMap((active) =>
             sdk("copilot/mcp-app", () => active.readMcpAppResource(server, uri)),
+          ),
+        ),
+    },
+    mcpServers: {
+      sessionId: () => session?.sessionId,
+      status: (server) =>
+        requireSession.pipe(
+          Effect.flatMap((active) =>
+            boundedRpc("copilot/mcp-server", () => active.mcpServerStatus(server)),
+          ),
+        ),
+      signIn: (server) =>
+        requireSession.pipe(
+          Effect.flatMap((active) =>
+            boundedRpc("copilot/mcp-server", () => active.signInToMcpServer(server)),
           ),
         ),
     },
@@ -1483,20 +1681,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           content: { type: "text", text },
         }).pipe(Effect.ignore);
       }
-      // Copilot keeps no record of this turn, so rewinding to it means the prompt before it, or the
-      // session's start. A new session in its place would lose what the command set.
-      const history = yield* boundedRpc("session/prompt", () => active.history()).pipe(
-        Effect.orElseSucceed(() => []),
-      );
-      const previous =
-        history.findLast(({ type, agentId }) => type === "user.message" && agentId === undefined) ??
-        history[0];
-      if (previous !== undefined) {
-        yield* emit(active.sessionId, {
-          sessionUpdate: "session_info_update",
-          _meta: { [COPILOT_META_KEY]: { eventId: previous.id } },
-        }).pipe(Effect.ignore);
-      }
+      yield* recordRewindPoint(active);
       if (promptOptions?.dispatched !== undefined) {
         yield* Deferred.succeed(promptOptions.dispatched, undefined);
       }
@@ -1592,6 +1777,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
               }
             }),
           ),
+          Effect.andThen(withdrawQuestions(current)),
         ),
       ),
     );
