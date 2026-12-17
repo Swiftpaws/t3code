@@ -1094,6 +1094,8 @@ export function useComposerSend(input: ComposerSendInput) {
       phase,
       dispatchMode,
       freshContext: freshArm !== undefined,
+      threadRuntimeMode: activeThread.runtimeMode,
+      selectedRuntimeMode: runtimeMode,
     });
     if (missingWorktreeBaseBranch) {
       setThreadError(
