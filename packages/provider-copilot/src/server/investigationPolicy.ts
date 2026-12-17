@@ -38,7 +38,8 @@ const gitArguments = (command: string) => command.trim().split(/\s+/).slice(2);
 
 const isReadOnlyGitCommand = (command: string) => {
   const trimmed = command.trim();
-  if (/[\r\n\t]/.test(trimmed) || !READ_ONLY_GIT_COMMAND.test(trimmed)) return false;
+  // Bash keeps other Unicode spaces inside a word, where splitting on `\s` would not.
+  if (/[^\S ]/.test(command) || !READ_ONLY_GIT_COMMAND.test(trimmed)) return false;
   return gitArguments(trimmed).every((word) =>
     word.startsWith("-") ? SAFE_GIT_OPTION.test(word) : staysInCheckout(word),
   );
