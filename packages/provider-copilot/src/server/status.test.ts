@@ -308,6 +308,7 @@ it("keeps one /compact and one /model, since T3 has its own", () => {
     { name: "compact", description: "Copilot's" },
     { name: "model", description: "Copilot's" },
     { name: "allow-all", description: "Copilot's" },
+    { name: "grilling", kind: "skill", description: "Skill" },
     { name: "usage", description: "Show usage" },
   ]);
 

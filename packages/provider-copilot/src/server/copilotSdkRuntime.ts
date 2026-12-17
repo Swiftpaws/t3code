@@ -61,7 +61,7 @@ import {
   copilotSdkTodoPlan,
   copilotSessionApproval,
   copilotSlashCommand,
-  withoutT3Instructions,
+  splitT3PromptEnvelope,
   mcpSignInNotice,
   copilotContextTiers,
   currentAutoTier,
@@ -500,7 +500,10 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     yield* emit(active.sessionId, {
       sessionUpdate: "available_commands_update",
       availableCommands: commands
-        .filter((command) => t3OwnedCopilotCommand(command.name) === undefined)
+        .filter(
+          (command) =>
+            command.kind !== "skill" && t3OwnedCopilotCommand(command.name) === undefined,
+        )
         .map((command) => ({
           name: command.name,
           description: command.description,
@@ -1739,8 +1742,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         );
       }
       // Copilot's own `displayPrompt` puts the arguments on the command's line.
-      const displayPrompt = withoutT3Instructions(message.prompt).trim();
-      outgoing = { ...message, prompt: result.prompt, displayPrompt };
+      const { before, userText, after } = splitT3PromptEnvelope(message.prompt);
+      const displayPrompt = userText.trim();
+      outgoing = { ...message, prompt: `${before}${result.prompt}${after}`, displayPrompt };
     }
     const done = yield* Deferred.make<AcpSchema.PromptResponse, AcpErrors.AcpError>();
     const messageId = yield* Deferred.make<string | undefined>();

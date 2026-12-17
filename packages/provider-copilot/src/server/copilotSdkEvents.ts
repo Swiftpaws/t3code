@@ -652,8 +652,31 @@ export function makeCopilotAutopilotSummary() {
   };
 }
 
-export const withoutT3Instructions = (prompt: string) =>
-  prompt.replace(/^<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*/, "");
+const T3_INSTRUCTIONS_PREFIX = /^<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*/;
+const USER_REQUEST_ENVELOPE =
+  /^((?:<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*)?<user_request>\r?\n)([\s\S]*?)(\r?\n<\/user_request>(?:\r?\n\r?\n<runtime_info>[\s\S]*)?)$/;
+const RUNTIME_INFO_SUFFIX = /\r?\n\r?\n<runtime_info>[\s\S]*$/;
+
+/** Splits T3's instruction envelope and trailing runtime info from the user's own prompt text. */
+export function splitT3PromptEnvelope(prompt: string): {
+  readonly before: string;
+  readonly userText: string;
+  readonly after: string;
+} {
+  const wrapped = USER_REQUEST_ENVELOPE.exec(prompt);
+  if (wrapped !== null) {
+    return { before: wrapped[1]!, userText: wrapped[2]!, after: wrapped[3]! };
+  }
+  const prefixMatch = T3_INSTRUCTIONS_PREFIX.exec(prompt);
+  const before = prefixMatch === null ? "" : prefixMatch[0];
+  const withoutPrefix = prompt.slice(before.length);
+  const suffixMatch = RUNTIME_INFO_SUFFIX.exec(withoutPrefix);
+  const after = suffixMatch === null ? "" : suffixMatch[0];
+  const userText = withoutPrefix.slice(0, withoutPrefix.length - after.length);
+  return { before, userText, after };
+}
+
+export const withoutT3Instructions = (prompt: string) => splitT3PromptEnvelope(prompt).userText;
 
 /** History leaves out streaming deltas, so a replay renders each complete message instead. */
 export function copilotSdkHistoryMessage(event: SessionEvent): AcpSchema.SessionUpdate | undefined {

@@ -358,6 +358,19 @@ it("reads a slash command from behind T3's instruction prefix", () => {
       input: undefined,
     },
   );
+  assert.deepEqual(
+    copilotSlashCommand(
+      "<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\n/review the auth code\n</user_request>\n\n<runtime_info>info</runtime_info>",
+    ),
+    {
+      name: "review",
+      input: "the auth code",
+    },
+  );
+  assert.deepEqual(copilotSlashCommand("/usage\n\n<runtime_info>info</runtime_info>"), {
+    name: "usage",
+    input: undefined,
+  });
   assert.deepEqual(copilotSlashCommand("/dotnet:csharp-expert tidy this file"), {
     name: "dotnet:csharp-expert",
     input: "tidy this file",
