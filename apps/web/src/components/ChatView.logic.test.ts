@@ -2,6 +2,7 @@ import { deriveRevertTurnCountByUserMessageId } from "../session-logic";
 import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { rewindFileRestore } from "@t3tools/client-runtime/state/thread-repositories";
 import { rewindToMessage } from "./chat/chatViewSend";
+import { runningTurnExceedsPermissions } from "./chat/steerPermissions";
 import * as session from "../state/session";
 import {
   environmentContextRecord,
@@ -654,6 +655,29 @@ describe("waitForRevertedMessage", () => {
   );
 });
 
+it("keeps a message out of a running turn with looser permissions than chosen", () => {
+  const base = makeThreadProjectionFixture();
+  const projection = (startedMode: string | undefined, status = "running") =>
+    ({
+      ...base,
+      thread: { ...base.thread, runtimeMode: "approval-required" },
+      runs: [{ id: "run:1", status, activeAttemptId: "attempt:1" }],
+      attempts: [
+        {
+          id: "attempt:1",
+          ...(startedMode ? { startedModes: { runtimeMode: startedMode } } : {}),
+        },
+      ],
+    }) as unknown as ReturnType<typeof makeThreadProjectionFixture>;
+  expect(runningTurnExceedsPermissions(projection("full-access"), "approval-required")).toBe(true);
+  expect(runningTurnExceedsPermissions(projection("full-access"), "full-access")).toBe(false);
+  expect(runningTurnExceedsPermissions(projection("auto"), "full-access")).toBe(false);
+  expect(runningTurnExceedsPermissions(projection(undefined), "approval-required")).toBe(false);
+  expect(
+    runningTurnExceedsPermissions(projection("full-access", "completed"), "approval-required"),
+  ).toBe(false);
+});
+
 describe("planComposerTurn", () => {
   const base = {
     messageText: "hello",
@@ -670,8 +694,6 @@ describe("planComposerTurn", () => {
     phase: "ready" as const,
     dispatchMode: "auto" as const,
     freshContext: false,
-    threadRuntimeMode: "auto" as const,
-    selectedRuntimeMode: "auto" as const,
   };
 
   it("prepares a worktree from the selected branch on a new thread", () => {
@@ -733,15 +755,6 @@ describe("planComposerTurn", () => {
       shouldQueueBehindActiveRun: false,
       baseBranchForWorktree: null,
     });
-    // A steer may run with less than the composer shows, never with more.
-    for (const [selectedRuntimeMode, turnDispatchMode, persistNextTurnSettings] of [
-      ["full-access", "steer", false],
-      ["approval-required", "restart", true],
-    ] as const) {
-      expect(
-        planComposerTurn({ ...running, dispatchMode: "steer", selectedRuntimeMode }),
-      ).toMatchObject({ turnDispatchMode, persistNextTurnSettings });
-    }
     expect(
       planComposerTurn({ ...running, sendQueuesBehindSetup: true, dispatchMode: "steer" }),
     ).toMatchObject({

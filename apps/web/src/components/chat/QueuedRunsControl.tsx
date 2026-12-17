@@ -18,12 +18,14 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
 import {
+  isRuntimeModeAbove,
   parseGoalCommand,
   type ChatAttachment as ContractChatAttachment,
   type EnvironmentId,
   type KeybindingShortcut,
   type MessageId,
   type RunId,
+  type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
@@ -61,6 +63,7 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { AssistantCitationChip } from "./AssistantCitationChip";
 import { GuestMessageName } from "./guestMessageStyle";
+import { warnSteerExceedsPermissions } from "./steerPermissions";
 import { TimelineRowTimestamp } from "./TimelineRowParts";
 import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessageRow";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
@@ -103,6 +106,7 @@ export function QueuedRunsControl({
   readonly editShortcutLabel?: string | null;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly runtimeMode: RuntimeMode;
   readonly optimisticMessages: ReadonlyArray<
     Pick<ChatMessage, "id" | "inputIntent" | "text" | "attachments">
   >;
@@ -126,6 +130,7 @@ export function QueuedRunsControl({
     scopeThreadRef(props.environmentId, props.threadId),
   )?.projection;
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
+  const setRuntimeMode = useAtomCommand(threadEnvironment.setRuntimeMode);
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
   const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
@@ -202,13 +207,30 @@ export function QueuedRunsControl({
       (entry) => entry.run.id === queuedRunId && entry.startsOwnTurn,
     );
     if (!canSendRun(startsOwnTurn) || steerInFlightRef.current) return;
+    if (!workflow?.canSendNow && warnSteerExceedsPermissions(projection, props.runtimeMode)) return;
     steerInFlightRef.current = true;
     setBusyRunId(queuedRunId);
+    // The message starts its own turn under the thread's saved permissions.
+    const saved =
+      workflow?.canSendNow &&
+      projection &&
+      isRuntimeModeAbove(projection.thread.runtimeMode, props.runtimeMode)
+        ? await setRuntimeMode({
+            environmentId: props.environmentId,
+            input: {
+              threadId: props.threadId,
+              runtimeMode: props.runtimeMode,
+              createdAt: new Date().toISOString(),
+            },
+          })
+        : null;
     const result = workflow?.canSendNow
-      ? await resume({
-          environmentId: props.environmentId,
-          input: { threadId: props.threadId, runId: queuedRunId },
-        })
+      ? saved?._tag === "Failure"
+        ? saved
+        : await resume({
+            environmentId: props.environmentId,
+            input: { threadId: props.threadId, runId: queuedRunId },
+          })
       : activeRun !== null
         ? await promote({
             environmentId: props.environmentId,

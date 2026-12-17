@@ -5,10 +5,8 @@ import { msg, plural, part } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
 import {
   findProviderHandoffAtRewindBoundary,
-  isRuntimeModeAbove,
   type OrchestrationV2ProviderTurn,
   type RunAttemptId,
-  type RuntimeMode,
 } from "@t3tools/contracts";
 import {
   deriveLatestThreadRun,
@@ -1532,8 +1530,6 @@ export function planComposerTurn(input: {
   readonly dispatchMode: ComposerDispatchMode;
   /** The turn starts a new provider session, so it neither compacts first nor steers. */
   readonly freshContext: boolean;
-  readonly threadRuntimeMode: RuntimeMode;
-  readonly selectedRuntimeMode: RuntimeMode;
 }) {
   const isFirstMessage =
     !input.sendQueuesBehindSetup && (!input.isServerThread || input.activeMessageCount === 0);
@@ -1550,13 +1546,7 @@ export function planComposerTurn(input: {
   const dispatchMode =
     input.freshContext && (input.dispatchMode === "steer" || input.dispatchMode === "restart")
       ? "queue"
-      : // The running turn may do more than the composer now allows, so the message cannot join it.
-        input.dispatchMode === "steer" &&
-          isRuntimeModeAbove(input.threadRuntimeMode, input.selectedRuntimeMode)
-        ? input.sendQueuesBehindSetup
-          ? "queue"
-          : "restart"
-        : input.dispatchMode;
+      : input.dispatchMode;
   const turnDispatchMode =
     compactBeforeSend || (input.sendQueuesBehindSetup && dispatchMode !== "steer")
       ? "queue"
