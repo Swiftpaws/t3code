@@ -274,6 +274,57 @@ const sandboxState = (state: {
   sessionChoice: state.sessionOverride !== null || state.disabledForSession,
 });
 
+const IMPORTED_INSTRUCTION =
+  /<imported_custom_instruction source="([^"]*)">([\s\S]*?)<\/imported_custom_instruction>/g;
+const slashPath = (path: string) => path.replaceAll("\\", "/").toLowerCase();
+
+/**
+ * Copilot loads a folder's AGENTS.md and also the CLAUDE.md beside it with its `@AGENTS.md`
+ * import expanded, so the same text went into every request twice. These are the sources whose
+ * whole text another source already carries as an import.
+ */
+export function importedInstructionSourceIds(
+  sources: ReadonlyArray<{
+    readonly id: string;
+    readonly sourcePath: string;
+    readonly content: string;
+  }>,
+) {
+  const imports = sources.flatMap((source) =>
+    Array.from(source.content.matchAll(IMPORTED_INSTRUCTION), ([, path = "", body = ""]) => ({
+      path: slashPath(path),
+      body: body.trim(),
+    })),
+  );
+  return sources
+    .filter(
+      (source) =>
+        !source.content.includes("<imported_custom_instruction ") &&
+        imports.some(
+          (imported) =>
+            (imported.path === slashPath(source.sourcePath) ||
+              imported.path.endsWith(`/${slashPath(source.sourcePath)}`)) &&
+            imported.body === source.content.trim(),
+        ),
+    )
+    .map((source) => source.id);
+}
+
+/** Best effort: a runtime without these calls keeps both copies. */
+async function withoutImportedInstructions(
+  session: Awaited<ReturnType<CopilotClient["createSession"]>>,
+) {
+  try {
+    const disabledSources = importedInstructionSourceIds(
+      (await session.rpc.instructions.getSources()).sources,
+    );
+    if (disabledSources.length > 0) {
+      await session.rpc.options.update({ instructions: { disabledSources } });
+    }
+  } catch {}
+  return session;
+}
+
 function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>>) {
   return {
     sessionId: session.sessionId,
@@ -625,9 +676,10 @@ export function makeCopilotSdkClient(input: {
       }
       return { ...policy, enabled };
     },
-    createSession: async (config) => wrapSession(await client.createSession(config)),
+    createSession: async (config) =>
+      wrapSession(await withoutImportedInstructions(await client.createSession(config))),
     resumeSession: async (sessionId, config) =>
-      wrapSession(await client.resumeSession(sessionId, config)),
+      wrapSession(await withoutImportedInstructions(await client.resumeSession(sessionId, config))),
     fork: async (sessionId, toEventId) =>
       (
         await client.rpc.sessions.fork({

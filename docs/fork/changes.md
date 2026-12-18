@@ -20,6 +20,12 @@ merge conflict in its files, and before porting something that touches it. Paths
   warns below it. sensslen's `f93836f4a5` uses explicit skill folders and inline expansion
   instead; keep ours, because explicit folders skip personal hooks and agents, and inline
   expansion changes how ordinary messages are sent.
+- **An instruction file is sent once** (`importedInstructionSourceIds` in `copilotSdkClient.ts`).
+  Copilot loads a folder's `AGENTS.md` and also the `CLAUDE.md` beside it with its `@AGENTS.md`
+  import expanded, so threads in such a repository paid for it twice. A source whose whole text
+  another source already imports is turned off for the session. No folder layout avoids this:
+  Copilot reads `.claude/CLAUDE.md` and `.github/instructions/` too, and resolves imports from
+  the importing file's folder.
 - **Skills in the composer's `$` menu, run as Copilot's own `/name`** (`checkGitHubCopilotSkills`
   in `status.ts`, `copilotSkillCommandText` in `copilotSdkEvents.ts`, `sessionSkills` in
   `adapter.ts`). Only a skill the thread's own Copilot session lists becomes a command, and never

@@ -1,6 +1,6 @@
 import { assert, it } from "@effect/vitest";
 
-import { normalizeMcpAppTool } from "./copilotSdkClient.ts";
+import { importedInstructionSourceIds, normalizeMcpAppTool } from "./copilotSdkClient.ts";
 
 const WEATHER_TOOL = {
   name: "forecast",
@@ -19,4 +19,19 @@ const MINIMAL_TOOL = {
 it("preserves MCP App tool metadata and defaults a missing input schema", () => {
   assert.deepEqual(normalizeMcpAppTool(WEATHER_TOOL), WEATHER_TOOL);
   assert.deepEqual(normalizeMcpAppTool(MINIMAL_TOOL), { ...MINIMAL_TOOL, inputSchema: {} });
+});
+
+it("drops an instruction source that another one already imports whole", () => {
+  const imported = (path: string, body: string) =>
+    `<imported_custom_instruction source="${path}">\n${body}\n</imported_custom_instruction>\n`;
+  const sources = [
+    { id: "model-agents-md", sourcePath: "AGENTS.md", content: "# Rules\n" },
+    { id: "nested-agents-md", sourcePath: "docs/AGENTS.md", content: "# Docs, edited\n" },
+    {
+      id: "model-claude-md",
+      sourcePath: "CLAUDE.md",
+      content: `@AGENTS.md\n\n${imported("C:\\repo\\AGENTS.md", "# Rules")}${imported("/repo/docs/AGENTS.md", "# Docs")}`,
+    },
+  ];
+  assert.deepEqual(importedInstructionSourceIds(sources), ["model-agents-md"]);
 });
