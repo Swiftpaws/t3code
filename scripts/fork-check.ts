@@ -1,10 +1,12 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console -- Standalone git/pnpm wrapper with no Effect runtime.
-// Fork-only tooling (see FORK.md). Never include in a pull request to another repository.
+// Fork-only tooling (see FORK.md and the fork-* skills). Never include in a pull request to another repository.
 //
 //   node scripts/fork-check.ts status               what is newer upstream, at sensslen, and on npm
+//   node scripts/fork-check.ts sdk-diff [<version>] what a newer SDK adds or removes against the pin
 //   node scripts/fork-check.ts verify               checks after merging a release or bumping the SDK
 //   node scripts/fork-check.ts dry                  the SDK's runtime starts; needs no Copilot sign-in
-//   node scripts/fork-check.ts live [--binary <path>] real turns; needs a Copilot sign-in
+//   node scripts/fork-check.ts live [--binary <path>] [--list-models]
+//                                                   real turns, or the sign-in's models; needs a sign-in
 //
 // Output is one line per step plus the tail of any failure, so an agent can run it cheaply.
 import * as NodeChildProcess from "node:child_process";
@@ -17,6 +19,7 @@ const SENSSLEN = "https://github.com/sensslen/t3code";
 const SDK = "@microsoft/copilot-sdk";
 const STABLE = /^v\d+\.\d+\.\d+$/;
 const GAPS_FILE = "scripts/fork-copilot-gaps.txt";
+const CHANGES_FILE = "docs/fork/changes.md";
 const OTHER_PROVIDERS = /\b(kiro|muse|antigravity|opencode|grok|cursor|codex)\b/g;
 
 const root = NodePath.join(import.meta.dirname, "..");
@@ -57,9 +60,9 @@ function releases() {
 }
 
 function sensslenReviewed() {
-  const fork = NodeFS.readFileSync(NodePath.join(root, "FORK.md"), "utf8");
-  const reviewed = /Reviewed through `([0-9a-f]{7,40})`/.exec(fork)?.[1];
-  if (reviewed === undefined) throw new Error("FORK.md names no reviewed sensslen commit.");
+  const changes = NodeFS.readFileSync(NodePath.join(root, CHANGES_FILE), "utf8");
+  const reviewed = /Reviewed through `([0-9a-f]{7,40})`/.exec(changes)?.[1];
+  if (reviewed === undefined) throw new Error(`${CHANGES_FILE} names no reviewed sensslen commit.`);
   return reviewed;
 }
 
@@ -86,10 +89,74 @@ function status() {
   );
 
   const pinned = sdkPin();
-  const stable = run(`npm view ${SDK} version`).out.trim().split("\n")[0];
+  const stable = latestSdk();
   console.log(
     `sdk       pinned ${pinned}, latest stable ${stable}${stable === pinned ? "" : "  <- newer"}`,
   );
+}
+
+function latestSdk() {
+  return run(`npm view ${SDK} version`).out.trim().split("\n")[0] ?? "";
+}
+
+/** One SDK release's own package, unpacked once outside the checkout, without its runtime. */
+function unpackSdk(version: string) {
+  const directory = NodePath.join(NodeOS.tmpdir(), "t3-fork-check", `sdk-${version}`);
+  const unpacked = NodePath.join(directory, "package");
+  if (NodeFS.existsSync(unpacked)) return unpacked;
+  NodeFS.mkdirSync(directory, { recursive: true });
+  const packed = run(`npm pack ${SDK}@${version}`, directory);
+  const tarball = NodeFS.readdirSync(directory).find((file) => file.endsWith(".tgz"));
+  if (!packed.ok || tarball === undefined) throw new Error(tail(packed.out, 8));
+  const extracted = run(`tar -xzf "${tarball}"`, directory);
+  if (!extracted.ok) throw new Error(tail(extracted.out, 8));
+  return unpacked;
+}
+
+function sdkSurface(unpacked: string) {
+  const read = (file: string) => NodeFS.readFileSync(NodePath.join(unpacked, file), "utf8");
+  const manifest = JSON.parse(read("package.json"));
+  const min = /MIN_PROTOCOL_VERSION = (\d+)/.exec(read("dist/client.js"))?.[1];
+  const max = /SDK_PROTOCOL_VERSION = (\d+)/.exec(read("dist/sdkProtocolVersion.js"))?.[1];
+  const names = (file: string, pattern: RegExp) =>
+    new Set([...read(file).matchAll(pattern)].flatMap((match) => match[1] ?? []));
+  return {
+    cli: manifest.copilotCliVersion as string,
+    protocol: `${min}-${max}`,
+    rpc: names("dist/generated/rpc.js", /sendRequest\("([\w.]+)"/g),
+    events: names("dist/generated/session-events.d.ts", /^\s+type: "([\w.]+)";/gm),
+  };
+}
+
+/**
+ * What a newer SDK adds or removes against the pin: the CLI it is built for, its protocol range,
+ * RPC methods and event types. A removed name lists the provider files that still use it.
+ */
+function sdkDiff(flags: ReadonlyArray<string>) {
+  const pinned = sdkPin();
+  const next = flags[0] ?? latestSdk();
+  const [old, now] = [unpackSdk(pinned), unpackSdk(next)];
+  const [before, after] = [sdkSurface(old), sdkSurface(now)];
+  console.log(`sdk       ${pinned} -> ${next}`);
+  console.log(`cli       ${before.cli} -> ${after.cli}`);
+  console.log(`protocol  ${before.protocol} -> ${after.protocol}`);
+  for (const kind of ["rpc", "events"] as const) {
+    const added = [...after[kind]].filter((name) => !before[kind].has(name)).sort();
+    const removed = [...before[kind]].filter((name) => !after[kind].has(name)).sort();
+    console.log(`${kind.padEnd(9)} +${added.length} -${removed.length}`);
+    for (const name of added) console.log(`      + ${name}`);
+    for (const name of removed) {
+      const needle = kind === "rpc" ? name.replace(/^session\./, "") : `"${name}"`;
+      const users = run(
+        `git grep -l -F "${needle.replaceAll('"', '\\"')}" -- packages/provider-copilot/src`,
+      )
+        .out.trim()
+        .split("\n")
+        .filter(Boolean);
+      console.log(`      - ${name}${users.length === 0 ? "" : `  (used in ${users.join(", ")})`}`);
+    }
+  }
+  console.log(`types     git diff --no-index --stat "${old}/dist" "${now}/dist"`);
 }
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; the runtime package is the host's.
@@ -270,8 +337,11 @@ function indent(text: string) {
 const [command, ...rest] = process.argv.slice(2);
 if (command === "status") status();
 else if (command === "verify") verify();
+else if (command === "sdk-diff") sdkDiff(rest);
 else if (command === "dry" || command === "live") runtimeChecks(command, rest);
 else {
-  console.log("usage: node scripts/fork-check.ts status | verify | dry | live [--binary <path>]");
+  console.log(
+    "usage: node scripts/fork-check.ts status | sdk-diff [<version>] | verify | dry | live [--binary <path>] [--list-models]",
+  );
   process.exitCode = 2;
 }

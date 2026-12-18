@@ -3,6 +3,7 @@
 //
 // Started by `node scripts/fork-check.ts dry|live`. `live` uses the installed Copilot CLI and `dry`
 // is handed the SDK's own runtime. Prints one PASS, FAIL, SKIP or INFO line per check.
+// `live --list-models` prints the sign-in's models, cheapest first, and runs nothing else.
 // It asserts on what happened (a prompt, a tool call, a file on disk), never on a reply's wording.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -57,14 +58,13 @@ import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 
 const TURN_TIMEOUT = "150 seconds";
 const INSTANCE_ID = ProviderInstanceId.make("copilot-fork-check");
-// `auto` is the one model every Copilot plan lists.
-const MODEL: ModelSelection = { instanceId: INSTANCE_ID, model: "auto" };
-
 const [command, ...flags] = process.argv.slice(2);
 const flag = (name: string) => {
   const index = flags.indexOf(name);
   return index === -1 ? undefined : flags[index + 1];
 };
+// `auto` is the one model every Copilot plan lists.
+const MODEL: ModelSelection = { instanceId: INSTANCE_ID, model: "auto" };
 const expectedRuntimeVersion = process.env.FORK_EXPECT_CLI;
 const mcpFixture = process.env.FORK_MCP_FIXTURE;
 // Empty means `copilot` on PATH, as in Settings. `dry` names the SDK's own runtime here.
@@ -488,7 +488,7 @@ const checkApprovalMode = Effect.fn("forkLive.checkApprovalMode")(function* (cwd
     "approval-required: a write asks, and a declined write does nothing",
     problems.join("; ") || undefined,
   );
-  // Copilot decides this, not our code; it has differed between sign-ins (HANDOVER.md).
+  // Copilot decides this, not our code; it has differed between sign-ins (Known gaps in docs/fork/changes.md).
   report(
     "INFO",
     read === undefined || (read.prompted === 0 && read.toolCalls === 0)
@@ -945,7 +945,43 @@ const dry = guarded(
   }),
 );
 
-const scratchRepository = command === "live" ? makeScratchRepository() : NodeOS.tmpdir();
+/** The sign-in's models, cheapest first, so a check can pick one; spends no request. */
+const listModels = Effect.gen(function* () {
+  const client = makeCopilotSdkClient({
+    command: yield* copilotLaunchCommand(
+      (yield* resolveCommandPath(BINARY || "copilot", { env: process.env })) ??
+        (BINARY || "copilot"),
+    ),
+    args: [],
+    env: process.env,
+  });
+  const catalog = yield* Effect.promise(async () => {
+    try {
+      await client.start();
+      return await client.listModels();
+    } finally {
+      await client.stop().catch(() => undefined);
+    }
+  });
+  const rows = catalog.models
+    .map((model) => ({
+      id: model.id,
+      multiplier: model.billing?.multiplier ?? Number.POSITIVE_INFINITY,
+      long: model.billing?.tokenPrices?.longContext === undefined ? "" : "long",
+      efforts: (model.supportedReasoningEfforts ?? []).join(","),
+    }))
+    .sort((a, b) => a.multiplier - b.multiplier);
+  if (rows.length === 0) report("INFO", "no named models: this sign-in offers only `auto`");
+  for (const row of rows) {
+    const price = Number.isFinite(row.multiplier) ? `x${row.multiplier}` : "x?";
+    report("INFO", `${row.id.padEnd(32)} ${price.padEnd(6)} ${row.long.padEnd(4)}  ${row.efforts}`);
+  }
+});
+
+const scratchRepository =
+  command === "live" && !flags.includes("--list-models")
+    ? makeScratchRepository()
+    : NodeOS.tmpdir();
 
 const live = Effect.gen(function* () {
   const cwd = scratchRepository;
@@ -973,7 +1009,14 @@ const live = Effect.gen(function* () {
   yield* guarded("thread title", checkTitle(cwd));
 }).pipe(Effect.provide(makeHostLayer(scratchRepository)));
 
-const program = command === "dry" ? dry : command === "live" ? live : undefined;
+const program =
+  command === "dry"
+    ? dry
+    : command === "live"
+      ? flags.includes("--list-models")
+        ? listModels
+        : live
+      : undefined;
 if (program === undefined) {
   console.log("usage: run through `node scripts/fork-check.ts dry|live`");
   process.exit(2);

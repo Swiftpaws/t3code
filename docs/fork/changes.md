@@ -1,0 +1,108 @@
+# What the fork carries, and why
+
+Each entry is behaviour chosen on purpose. Read its reason before changing it, before resolving a
+merge conflict in its files, and before porting something that touches it. Paths are in
+`packages/provider-copilot/src/server/` unless given in full. User-facing descriptions are in
+`docs/user/providers-copilot.md`.
+
+## Carried changes
+
+- **MCP tools load on demand** (a setting, on by default; `settings.ts`, `copilotSdkRuntime.ts`).
+  Preloading every tool definition from every MCP server can overflow the default context window;
+  Copilot's own tool search defers them. T3 Code's `t3-code` server stays pinned, because
+  deferring its tools made models find the right one far less often. When Copilot still refuses a
+  turn for its tool size, the error names the remedies.
+- **Threads load the user's Copilot config** (`enableConfigDiscovery` in `copilotSdkRuntime.ts`):
+  personal and project skills, Copilot-home hooks and custom agents. The SDK leaves discovery off
+  unless asked, so threads saw only built-in skills. The cost is a larger first request, growing
+  with what the user has installed. Copilot extensions stay off: T3 Code can neither show nor
+  approve them, and each one started delays the first token. Needs CLI 1.0.118 or later; Settings
+  warns below it. sensslen's `f93836f4a5` uses explicit skill folders and inline expansion
+  instead; keep ours, because explicit folders skip personal hooks and agents, and inline
+  expansion changes how ordinary messages are sent.
+- **Skills in the composer's `$` menu, run as Copilot's own `/name`** (`checkGitHubCopilotSkills`
+  in `status.ts`, `copilotSkillCommandText` in `copilotSdkEvents.ts`, `sessionSkills` in
+  `adapter.ts`). Only a skill the thread's own Copilot session lists becomes a command, and never
+  one sharing a name or alias with a Copilot command in any case, because Copilot would run the
+  command. A failed skill read fails the scan, so the previous list stays instead of an empty one
+  cached for five minutes.
+- **Background requests are bare** (`generateCopilotText` in `copilotSdkClient.ts`). Titles,
+  commit messages, branch names and pull request text start no hooks, skills, MCP servers or
+  memory, and a title skips instruction files. They call no tools; hooks ran twice per new thread,
+  and a slow MCP server held up the title.
+- **A cost note on the Long context option** (`longContextCost` in `copilotSdkEvents.ts`) when
+  Copilot's price past the default window is higher, so choosing Long is not a guess.
+- **Copilot's sandbox applies in threads** (`copilotSdkRuntime.ts`). Copilot leaves its saved
+  sandbox setting to the host, so threads ran unconfined. A thread's own `/sandbox … session`
+  choice is kept per thread as well as per session, because rewinds, forks, `/clear` and failed
+  loads start new sessions.
+- **Approvals** (`copilotSdkEvents.ts`, `copilotSdkRuntime.ts`). Cards show the exact command,
+  address or MCP call, not the model's description. Auto runs Copilot's Assisted review and
+  accepts only what it approved; it used to answer every request with yes, like Full access.
+  Decline lets the turn go on; Cancel stops the whole turn and closes every card. T3 Code answers
+  `/allow-all`, `/permissions`, `/plan`, `/fleet` and the schedule commands itself, because they
+  change permissions or start work T3 Code cannot follow.
+- **Copilot's events translated for the shared UI** (`copilotSdkEvents.ts`): live command output
+  (streamed to open rows and stored once at the end; storing on every line flooded the database),
+  file diffs including renames and diffs Copilot cuts near 20 KB, MCP questions and links,
+  compaction, rewind and fork cut-off points, usage and credit limits, todos per turn, Autopilot's
+  summary, and a reply Copilot streams again after a lost connection.
+- **MCP servers sign in from the thread** (`mcpSignIn.ts`,
+  `apps/web/src/components/chat/McpSignInAction.tsx`), and a server turned off in T3 Code does not
+  start. The sign-in refuses a second redirect address and never goes through a proxy.
+- **Review guides investigate read-only** (`investigationPolicy.ts`): only plain `git diff`, `log`
+  and `show`, and only files inside the checkout.
+- **A message never joins a turn with looser permissions than chosen**
+  (`apps/web/src/components/chat/steerPermissions.ts`). It waits in the composer or queue until the
+  turn stops. An automatic restart was tried and dropped: Copilot refused it, and other providers
+  could lose the running turn.
+- **Shared code we change.** These conflict with upstream releases most, and would suit upstream
+  for every ACP provider: `packages/effect-acp` (a request the agent withdraws),
+  `packages/provider-acp` (live output, Cancel, withdrawn requests and replies, MCP sign-in, lost
+  runtimes, empty compactions), `ProviderTurnStartService` and `Orchestrator` in `apps/server` (a
+  session the provider rewound itself keeps its history instead of starting empty), and in the web
+  app, emptied task lists and the **Turn on** button beside a turned-off MCP server.
+
+## The SDK pin
+
+T3 Code starts the Copilot CLI the user has installed (`copilot` on `PATH`, or Binary path).
+Shipping Copilot's runtime in the app was tried and dropped: it added about 90 MB and a second
+Copilot writing to the same Copilot home.
+
+Each SDK release is built for one Copilot CLI release (`copilotCliVersion` in the SDK package) and
+accepts a fixed protocol range. The installed CLI updates itself; T3 Code does not. When the CLI's
+protocol moves past the pinned SDK, the provider stops and says which side to update. The CLI
+compatibility ranges are in `apps/server/src/provider/model-manifest.json`.
+
+Every pin bump is audited with `fork-update-sdk`, so the pin is the newest audited version.
+
+## Declined
+
+Checked by `fork-update-sdk` and `fork-research` before proposing anything again.
+
+- A folder trust step before a project's hooks, skills and agents run.
+- VS Code's other behaviours: always deferring MCP tools, a built-in tool allow-list, defaulting
+  to the long context, running a repository's hooks only in a trusted folder. No problem seen that
+  they would fix.
+- Keeping one Copilot CLI running for skill reads: a read takes under a second.
+
+## Sources reviewed
+
+- **sensslen/t3code** `feat/github-copilot-provider`: Reviewed through `b046fab1ef`.
+  `fork-check.ts status` compares their head with this commit. `e821629d5d` is the last of their
+  commits the provider commit holds. `b046fab1ef` only merges upstream `main`, adapting the
+  provider to upstream's rename of the V2 ACP adapter and MCP types and to its new
+  `ProviderAdapterDriver` shape: the guide when a stable release brings those changes.
+- **VS Code Copilot Chat, the Copilot CLI, Orca:** not reviewed yet.
+
+## Known gaps
+
+- A turn shows as running until every background agent and attached shell has ended.
+- Read-only shell commands such as `git status` still ask for approval: they arrive without
+  `readOnly` marks. It may depend on the Copilot plan; `fork-verify-paid` rechecks it.
+- Review-guide read-only rules are off on Windows and have only unit-test coverage.
+- sensslen's provider changes some behaviour shared by all providers without tests (when a
+  follow-up steers versus queues, and the status of ACP proposed plans) and turns on Copilot's MCP
+  Apps feature with an environment variable.
+- `fork-check.ts dry` has not run on Linux. `live` with a stored `copilot login` instead of
+  `COPILOT_GITHUB_TOKEN` should skip its on-demand MCP measurement; untested.
