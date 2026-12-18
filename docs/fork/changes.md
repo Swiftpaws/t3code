@@ -80,8 +80,6 @@ accepts a fixed protocol range. The installed CLI updates itself; T3 Code does n
 protocol moves past the pinned SDK, the provider stops and says which side to update. The CLI
 compatibility ranges are in `apps/server/src/provider/model-manifest.json`.
 
-Every pin bump is audited with `fork-update-sdk`, so the pin is the newest audited version.
-
 ## Declined
 
 Checked by `fork-update-sdk` and `fork-research` before proposing anything again.

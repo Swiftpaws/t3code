@@ -4,7 +4,7 @@
 //   node scripts/fork-check.ts status               what is newer upstream, at sensslen, and on npm
 //   node scripts/fork-check.ts verify               checks after merging a release or bumping the SDK
 //   node scripts/fork-check.ts dry                  the SDK's runtime starts; needs no Copilot sign-in
-//   node scripts/fork-check.ts live [--binary <path>] [--list-models]
+//   node scripts/fork-check.ts live [--binary <path>] [--auto-only | --steer-only | --edges-only | --list-models]
 //                                                   real turns, or the sign-in's models; needs a sign-in
 //
 // Output is one line per step plus the tail of any failure, so an agent can run it cheaply.
@@ -286,7 +286,7 @@ else if (command === "verify") verify();
 else if (command === "dry" || command === "live") runtimeChecks(command, rest);
 else {
   console.log(
-    "usage: node scripts/fork-check.ts status | verify | dry | live [--binary <path>] [--list-models]",
+    "usage: node scripts/fork-check.ts status | verify | dry | live [--binary <path>] [--auto-only | --steer-only | --edges-only | --list-models]",
   );
   process.exitCode = 2;
 }

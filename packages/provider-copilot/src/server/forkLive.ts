@@ -186,14 +186,10 @@ const checkStatus = Effect.fn("forkLive.checkStatus")(function* (input: { readon
   if (!status.installed) {
     return report("FAIL", input.name, status.message ?? "the Copilot CLI was not found");
   }
-  const problems = [
-    status.status === "ready"
-      ? undefined
-      : `status ${status.status}: ${status.message ?? "no message"}`,
-  ].filter((problem) => problem !== undefined);
-  const summary = `Copilot ${status.version}, ${status.auth.status}`;
-  if (problems.length > 0) return report("FAIL", input.name, problems.join("; "));
-  report("PASS", `${input.name} (${summary})`);
+  if (status.status !== "ready") {
+    return report("FAIL", input.name, `status ${status.status}: ${status.message ?? "no message"}`);
+  }
+  report("PASS", `${input.name} (Copilot ${status.version}, ${status.auth.status})`);
   return status;
 });
 
@@ -557,10 +553,6 @@ const runMcpTurn = Effect.fn("forkLive.runMcpTurn")(function* (input: {
   };
 }, Effect.scoped);
 
-/**
- * A steer sent while the agent works: Copilot's history must carry the steer's mark, the fork
- * boundary must keep it in its turn, and the turn must end once, after the steer was answered.
- */
 const TRAIL_EVENTS = new Set([
   "user.message",
   "assistant.turn_start",
@@ -976,6 +968,8 @@ const live = Effect.gen(function* () {
   }
   yield* guarded("auto", checkAssisted(cwd));
   if (flags.includes("--auto-only")) return;
+  yield* guarded("stop", checkStopBeforeSend(cwd));
+  yield* guarded("allow-all", checkAllowAllRestore(cwd));
   yield* guarded("full-access", checkUnpromptedMode(cwd));
   yield* guarded("approval-required", checkApprovalMode(cwd));
   yield* guarded("MCP tools on demand", checkMcpOnDemand(cwd));
