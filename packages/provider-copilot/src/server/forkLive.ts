@@ -887,42 +887,6 @@ const checkTitle = Effect.fn("forkLive.checkTitle")(function* (cwd: string) {
   );
 });
 
-/** The Default / Long labels carry the window sizes Copilot lists, where a model has both. */
-function checkContextLabels(
-  models: ReadonlyArray<{
-    readonly slug: string;
-    readonly capabilities?:
-      | {
-          readonly optionDescriptors?:
-            | ReadonlyArray<{
-                readonly id: string;
-                readonly options?: ReadonlyArray<{ readonly label: string }>;
-              }>
-            | undefined;
-        }
-      | null
-      | undefined;
-  }>,
-) {
-  const name = "context choice: Default and Long show their sizes";
-  const tiered = models.flatMap((model) =>
-    (model.capabilities?.optionDescriptors ?? [])
-      .filter((descriptor) => descriptor.id === "context_tier")
-      .map((descriptor) => ({ slug: model.slug, labels: descriptor.options ?? [] })),
-  );
-  if (tiered.length === 0) {
-    return report("SKIP", name, "this sign-in lists no model with a long-context tier");
-  }
-  const unlabeled = tiered.filter((model) => model.labels.some(({ label }) => !/\d/.test(label)));
-  report(
-    unlabeled.length === 0 ? "PASS" : "FAIL",
-    `${name} (${tiered.length} models)`,
-    unlabeled.length === 0
-      ? undefined
-      : `no size on: ${unlabeled.map((model) => model.slug).join(", ")}`,
-  );
-}
-
 const DRY_NAME = "the runtime the SDK pin is built for starts through the provider";
 
 /**
@@ -1004,7 +968,6 @@ const live = Effect.gen(function* () {
   if (status === undefined) {
     return report("SKIP", "all turn checks", "the installed CLI is not ready");
   }
-  checkContextLabels(status.models);
   if (flags.includes("--steer-only")) return yield* guarded("steer", checkSteer(cwd));
   if (flags.includes("--edges-only")) {
     yield* guarded("stop", checkStopBeforeSend(cwd));

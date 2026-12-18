@@ -53,7 +53,5 @@ everything the fork adds; `git log --first-parent` is its history.
 
 ## Fork-only files
 
-Never include these in a pull request to another repository: `FORK.md`, `docs/fork/`, the fork
-lines in `AGENTS.md`, `CLAUDE.md` and `.gitignore`, `.agents/skills/fork-*`,
-`scripts/fork-check.ts`, `scripts/fork-mcp-fixture.mjs`, `scripts/fork-copilot-gaps.txt`,
-`packages/provider-copilot/src/server/forkLive.ts`, and their entries in `knip.jsonc`.
+Never in a pull request to another repository: anything named `fork*` in any case, `docs/fork/`,
+and the fork lines in `AGENTS.md`, `CLAUDE.md`, `.gitignore` and `knip.jsonc`.

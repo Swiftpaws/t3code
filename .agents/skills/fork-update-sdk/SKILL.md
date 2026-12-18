@@ -14,11 +14,9 @@ For each stable version after the pin, up to the newest
 (`npm view @microsoft/copilot-sdk versions --json`; skip versions with a `-`):
 
 - Release notes: `gh release view v<version> -R github/copilot-sdk`.
-- Surface: `node scripts/fork-check.ts sdk-diff <version>` prints the CLI version, the protocol
-  range, and the RPC methods and event types added or removed against the pin. A removed name
-  lists the provider files that still use it.
-- Typings: the same command prints the two unpacked `dist` folders. Diff them for what the
-  provider uses (`git grep` the names in `packages/provider-copilot/src`).
+- Typings and CLI version:
+  `npm diff --diff=@microsoft/copilot-sdk@<previous> --diff=@microsoft/copilot-sdk@<version> -- package.json dist/types.d.ts dist/generated/rpc.d.ts dist/generated/session-events.d.ts`.
+  `git grep` changed or removed names in `packages/provider-copilot/src`.
 
 ## 2. Plan, then ask
 

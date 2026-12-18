@@ -2,7 +2,6 @@
 // Fork-only tooling (see FORK.md and the fork-* skills). Never include in a pull request to another repository.
 //
 //   node scripts/fork-check.ts status               what is newer upstream, at sensslen, and on npm
-//   node scripts/fork-check.ts sdk-diff [<version>] what a newer SDK adds or removes against the pin
 //   node scripts/fork-check.ts verify               checks after merging a release or bumping the SDK
 //   node scripts/fork-check.ts dry                  the SDK's runtime starts; needs no Copilot sign-in
 //   node scripts/fork-check.ts live [--binary <path>] [--list-models]
@@ -104,100 +103,6 @@ function latestSdk() {
     throw new Error(`npm did not name the latest ${SDK}:\n${tail(looked.out, 8)}`);
   }
   return version;
-}
-
-/** One SDK release's own package, unpacked once outside the checkout, without its runtime. */
-function unpackSdk(version: string) {
-  if (!STABLE_VERSION.test(version)) throw new Error(`not a stable version: ${version}`);
-  const directory = NodePath.join(NodeOS.tmpdir(), "t3-fork-check", `sdk-${version}`);
-  const unpacked = NodePath.join(directory, "package");
-  const manifest = NodePath.join(unpacked, "package.json");
-  if (
-    NodeFS.existsSync(manifest) &&
-    JSON.parse(NodeFS.readFileSync(manifest, "utf8")).version === version &&
-    NodeFS.existsSync(NodePath.join(unpacked, "dist/generated/session-events.d.ts"))
-  ) {
-    return unpacked;
-  }
-  NodeFS.rmSync(directory, { recursive: true, force: true });
-  NodeFS.mkdirSync(directory, { recursive: true });
-  const packed = run(`npm pack ${SDK}@${version}`, directory);
-  const tarball = NodeFS.readdirSync(directory).find((file) => file.endsWith(".tgz"));
-  if (!packed.ok || tarball === undefined) throw new Error(tail(packed.out, 8));
-  const extracted = run(`tar -xzf "${tarball}"`, directory);
-  if (!extracted.ok) throw new Error(tail(extracted.out, 8));
-  return unpacked;
-}
-
-function sdkSurface(unpacked: string) {
-  const read = (file: string) => NodeFS.readFileSync(NodePath.join(unpacked, file), "utf8");
-  const manifest = JSON.parse(read("package.json"));
-  const min = /MIN_PROTOCOL_VERSION = (\d+)/.exec(read("dist/client.js"))?.[1];
-  const max = /SDK_PROTOCOL_VERSION = (\d+)/.exec(read("dist/sdkProtocolVersion.js"))?.[1];
-  const rpc = ["dist/generated/rpc.js", "dist/client.js", "dist/session.js"].flatMap((file) =>
-    [...read(file).matchAll(/sendRequest\("([\w.]+)"/g)].flatMap((match) => match[1] ?? []),
-  );
-  // Only the members of the SessionEvent union; attachments and other shapes also have a `type`.
-  const events = read("dist/generated/session-events.d.ts");
-  const members = new Set(
-    /export type SessionEvent = ([^;]+);/
-      .exec(events)?.[1]
-      ?.split("|")
-      .map((name) => name.trim()),
-  );
-  const eventTypes = [
-    ...events.matchAll(
-      /export interface (\w+) \{(?:(?!\nexport )[\s\S])*?\n {4}type: "([\w.]+)";/g,
-    ),
-  ].flatMap(([, name, type]) => (name !== undefined && members.has(name) && type ? [type] : []));
-  return {
-    cli: manifest.copilotCliVersion as string,
-    protocol: `${min}-${max}`,
-    rpc: new Set(rpc),
-    events: new Set(eventTypes),
-    eventMembers: members.size,
-  };
-}
-
-/**
- * What a newer SDK adds or removes against the pin: the CLI it is built for, its protocol range,
- * RPC methods and event types. A removed name lists the provider files that still use it.
- */
-function sdkDiff(flags: ReadonlyArray<string>) {
-  const pinned = sdkPin();
-  const next = flags[0] ?? latestSdk();
-  const [old, now] = [unpackSdk(pinned), unpackSdk(next)];
-  const [before, after] = [sdkSurface(old), sdkSurface(now)];
-  console.log(`sdk       ${pinned} -> ${next}`);
-  console.log(`cli       ${before.cli} -> ${after.cli}`);
-  console.log(`protocol  ${before.protocol} -> ${after.protocol}`);
-  for (const [version, surface] of [
-    [pinned, before],
-    [next, after],
-  ] as const) {
-    if (surface.events.size !== surface.eventMembers) {
-      console.log(
-        `WARN      ${version}: read ${surface.events.size} event types for ${surface.eventMembers} union members; fix sdkSurface`,
-      );
-    }
-  }
-  for (const kind of ["rpc", "events"] as const) {
-    const added = [...after[kind]].filter((name) => !before[kind].has(name)).sort();
-    const removed = [...before[kind]].filter((name) => !after[kind].has(name)).sort();
-    console.log(`${kind.padEnd(9)} +${added.length} -${removed.length}`);
-    for (const name of added) console.log(`      + ${name}`);
-    for (const name of removed) {
-      const needle = kind === "rpc" ? name.replace(/^session\./, "") : `"${name}"`;
-      const users = run(
-        `git grep -l -F "${needle.replaceAll('"', '\\"')}" -- packages/provider-copilot/src`,
-      )
-        .out.trim()
-        .split("\n")
-        .filter(Boolean);
-      console.log(`      - ${name}${users.length === 0 ? "" : `  (used in ${users.join(", ")})`}`);
-    }
-  }
-  console.log(`types     git diff --no-index --stat "${old}/dist" "${now}/dist"`);
 }
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; the runtime package is the host's.
@@ -378,11 +283,10 @@ function indent(text: string) {
 const [command, ...rest] = process.argv.slice(2);
 if (command === "status") status();
 else if (command === "verify") verify();
-else if (command === "sdk-diff") sdkDiff(rest);
 else if (command === "dry" || command === "live") runtimeChecks(command, rest);
 else {
   console.log(
-    "usage: node scripts/fork-check.ts status | sdk-diff [<version>] | verify | dry | live [--binary <path>] [--list-models]",
+    "usage: node scripts/fork-check.ts status | verify | dry | live [--binary <path>] [--list-models]",
   );
   process.exitCode = 2;
 }
