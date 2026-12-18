@@ -2,8 +2,7 @@
 // Fork-only tooling (see FORK.md). Never include in a pull request to another repository.
 //
 //   node scripts/fork-check.ts status               what is newer upstream, at sensslen, and on npm
-//   node scripts/fork-check.ts rebuild [--tag <tag>]  the branch again on a release, in a new worktree
-//   node scripts/fork-check.ts verify [--old <ref>] checks for a rebuilt or bumped working branch
+//   node scripts/fork-check.ts verify               checks after merging a release or bumping the SDK
 //   node scripts/fork-check.ts dry                  the SDK's runtime starts; needs no Copilot sign-in
 //   node scripts/fork-check.ts live [--binary <path>] real turns; needs a Copilot sign-in
 //
@@ -16,7 +15,7 @@ import * as NodePath from "node:path";
 const UPSTREAM = "https://github.com/pingdotgg/t3code";
 const SENSSLEN = "https://github.com/sensslen/t3code";
 const SDK = "@microsoft/copilot-sdk";
-const PROVIDER_SUBJECT = "feat(provider-copilot): add GitHub Copilot provider";
+const STABLE = /^v\d+\.\d+\.\d+$/;
 const GAPS_FILE = "scripts/fork-copilot-gaps.txt";
 const OTHER_PROVIDERS = /\b(kiro|muse|antigravity|opencode|grok|cursor|codex)\b/g;
 
@@ -37,17 +36,6 @@ function tail(text: string, lines = 40) {
   return text.trimEnd().split("\n").slice(-lines).join("\n");
 }
 
-// `~1` and not `^`: cmd.exe, which runs these commands on Windows, eats a caret.
-function providerCommit(ref = "HEAD") {
-  const sha = run(
-    `git log -1 --format=%H --fixed-strings --grep="${PROVIDER_SUBJECT}" ${ref}`,
-  ).out.trim();
-  if (!sha) throw new Error(`No commit with subject "${PROVIDER_SUBJECT}" on ${ref}.`);
-  return sha;
-}
-
-const CHANNELS = { nightly: /^v[\d.]+-nightly\.[\d.]+$/, stable: /^v\d+\.\d+\.\d+$/ };
-
 function upstreamTags() {
   const tags = new Map<string, string>();
   for (const line of run(`git ls-remote --tags ${UPSTREAM} "v*"`).out.split("\n")) {
@@ -58,11 +46,21 @@ function upstreamTags() {
   return tags;
 }
 
-function latestTag(tags: Map<string, string>, channel: RegExp) {
-  return [...tags.keys()]
-    .filter((name) => channel.test(name))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))
-    .at(-1);
+/** Releases are merged into the working branch, so its base is the newest one HEAD contains. */
+function releases() {
+  const stable = [...upstreamTags()]
+    .filter(([name]) => STABLE.test(name))
+    .sort(([a], [b]) => b.localeCompare(a, undefined, { numeric: true, sensitivity: "base" }));
+  const base = stable.find(([, sha]) => run(`git merge-base --is-ancestor ${sha} HEAD`).ok);
+  if (base === undefined) throw new Error("HEAD contains no upstream stable release.");
+  return { base: { name: base[0], sha: base[1] }, latest: stable[0]?.[0] };
+}
+
+function sensslenReviewed() {
+  const fork = NodeFS.readFileSync(NodePath.join(root, "FORK.md"), "utf8");
+  const reviewed = /Reviewed through `([0-9a-f]{7,40})`/.exec(fork)?.[1];
+  if (reviewed === undefined) throw new Error("FORK.md names no reviewed sensslen commit.");
+  return reviewed;
 }
 
 function sdkPin() {
@@ -73,28 +71,22 @@ function sdkPin() {
 }
 
 function status() {
-  const provider = providerCommit();
-  const base = run(`git rev-parse ${provider}~1`).out.trim();
-  const tags = upstreamTags();
-  const baseTag = [...tags].find(([, sha]) => sha === base)?.[0] ?? `unknown tag (${base})`;
-  const channel = CHANNELS.stable.test(baseTag) ? "stable" : "nightly";
-  const latest = latestTag(tags, CHANNELS[channel]);
+  const { base, latest } = releases();
   console.log(
-    `${channel.padEnd(9)} base ${baseTag}, latest ${latest}${latest === baseTag ? "" : "  <- newer"}`,
+    `stable    base ${base.name}, latest ${latest}${latest === base.name ? "" : "  <- newer"}`,
   );
 
-  const message = run(`git log -1 --format=%B ${provider}`).out;
-  const squashed = /\(at ([0-9a-f]{7,40})\)/.exec(message)?.[1] ?? "unknown";
+  const reviewed = sensslenReviewed();
   const head = run(`git ls-remote ${SENSSLEN} refs/heads/feat/github-copilot-provider`)
     .out.split("\t")[0]
     ?.trim();
-  const sameSensslen = head?.startsWith(squashed) === true;
+  const sameSensslen = head?.startsWith(reviewed) === true;
   console.log(
-    `sensslen  squashed ${squashed}, head ${head?.slice(0, 10)}${sameSensslen ? "" : "  <- newer"}`,
+    `sensslen  reviewed ${reviewed}, head ${head?.slice(0, 10)}${sameSensslen ? "" : "  <- newer"}`,
   );
 
   const pinned = sdkPin();
-  const stable = run(`npm view ${SDK} version`).out.trim();
+  const stable = run(`npm view ${SDK} version`).out.trim().split("\n")[0];
   console.log(
     `sdk       pinned ${pinned}, latest stable ${stable}${stable === pinned ? "" : "  <- newer"}`,
   );
@@ -162,136 +154,10 @@ function runtimeChecks(mode: "dry" | "live", flags: ReadonlyArray<string>) {
   process.exitCode = worker.status === 0 ? 0 : 1;
 }
 
-/**
- * Builds the working branch again in a new worktree: a release tag, sensslen's provider as one
- * commit, then our commits. It stops at the first conflict and prints how to go on, so a person
- * or an agent only does what git cannot.
- */
-function rebuild(flags: ReadonlyArray<string>) {
-  const tagIndex = flags.indexOf("--tag");
-  const tag = tagIndex === -1 ? latestTag(upstreamTags(), CHANNELS.stable) : flags[tagIndex + 1];
-  if (tag === undefined) throw new Error("No stable release tag found upstream.");
-  const worktree = NodePath.join(root, "..", `${NodePath.basename(root)}-rebuild`);
-  const branch = `rebuild/${tag}`;
-  if (
-    NodeFS.existsSync(worktree) ||
-    run(`git rev-parse --verify --quiet refs/heads/${branch}`).ok
-  ) {
-    console.log(`STOP  ${worktree} or the branch ${branch} already exists.`);
-    console.log(
-      indent(
-        `A rebuild is in progress or was left behind. Finish it there, or remove both:\ngit worktree remove --force "${worktree}"\ngit branch -D ${branch}`,
-      ),
-    );
-    process.exitCode = 1;
-    return;
-  }
-
-  const oldHead = run("git rev-parse HEAD").out.trim();
-  const oldProvider = providerCommit();
-  const oldMessage = run(`git log -1 --format=%B ${oldProvider}`).out;
-  const squashed = /\(at ([0-9a-f]{7,40})\)/.exec(oldMessage)?.[1];
-  for (const fetch of [
-    `git fetch --no-tags ${UPSTREAM} +refs/tags/${tag}:refs/tags/${tag}`,
-    `git fetch --no-tags ${UPSTREAM} +refs/heads/main:refs/fork-check/upstream-main`,
-    `git fetch --no-tags ${SENSSLEN} +refs/heads/feat/github-copilot-provider:refs/fork-check/sensslen`,
-  ]) {
-    const result = run(fetch);
-    if (!result.ok) throw new Error(`${fetch}\n${tail(result.out, 8)}`);
-  }
-  const sensslen = run("git rev-parse refs/fork-check/sensslen").out.trim();
-  const added = run(`git worktree add -b ${branch} "${worktree}" ${tag}`);
-  if (!added.ok) throw new Error(tail(added.out, 8));
-  console.log(`DONE  worktree ${worktree} on ${branch}, at ${tag}`);
-
-  const ours = `git cherry-pick --empty=drop ${oldProvider}..${oldHead}`;
-  const after = [
-    "Then, in the worktree:",
-    `  ${ours}`,
-    "  (on a conflict: resolve, then git cherry-pick --continue; a commit sensslen now covers: git cherry-pick --skip)",
-    `Then finish as FORK.md "Verifying an update" says, with --old ${oldHead.slice(0, 10)}.`,
-  ].join("\n");
-
-  if (squashed !== undefined && sensslen.startsWith(squashed)) {
-    // sensslen has nothing new: the old provider commit already holds the fixes a release needed.
-    const picked = run(`git cherry-pick ${oldProvider}`, worktree);
-    if (!picked.ok) {
-      console.log(
-        "STOP  sensslen's provider (unchanged since the last rebuild) conflicts with the release",
-      );
-      console.log(indent(`Resolve in the worktree, then git cherry-pick --continue.\n${after}`));
-      process.exitCode = 1;
-      return;
-    }
-    console.log("DONE  sensslen's provider, unchanged since the last rebuild");
-  } else {
-    // Their changes are their branch against the last upstream commit they merged.
-    const base = run(
-      "git merge-base refs/fork-check/sensslen refs/fork-check/upstream-main",
-    ).out.trim();
-    const scratch = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-fork-rebuild-"));
-    const patch = NodePath.join(scratch, "provider.patch");
-    const message = NodePath.join(scratch, "provider-message.txt");
-    run(`git diff --binary ${base} ${sensslen} --output="${patch}"`);
-    NodeFS.writeFileSync(
-      message,
-      [
-        `${PROVIDER_SUBJECT} on ${SDK} v2`,
-        "",
-        `Applies the GitHub Copilot provider work from sensslen/t3code`,
-        `feat/github-copilot-provider (at ${sensslen.slice(0, 10)}) as a single commit on top of ${tag}.`,
-        "",
-        `The changes are the fork's diff against the upstream commit it had merged`,
-        `(${base.slice(0, 10)}).`,
-        "",
-        ...oldMessage.split("\n").filter((line) => /^co-authored-by:/i.test(line)),
-        "",
-      ].join("\n"),
-    );
-    const applied = run(`git apply --3way --index "${patch}"`, worktree);
-    const commit = `git commit -F "${message}"`;
-    if (!applied.ok) {
-      const conflicts = run("git diff --name-only --diff-filter=U", worktree).out.trim();
-      console.log(
-        `STOP  sensslen's provider at ${sensslen.slice(0, 10)} conflicts with ${tag} in ${conflicts.split("\n").filter(Boolean).length} file(s)`,
-      );
-      console.log(
-        indent(
-          `${conflicts || tail(applied.out, 12)}\nResolve in the worktree, add what the release needs on top (the old commit ${oldProvider.slice(0, 10)} shows what the last one needed), git add, then:\n  ${commit}\n${after}`,
-        ),
-      );
-      process.exitCode = 1;
-      return;
-    }
-    const committed = run(commit, worktree);
-    if (!committed.ok) throw new Error(tail(committed.out, 8));
-    console.log(`DONE  sensslen's provider at ${sensslen.slice(0, 10)}, squashed`);
-  }
-
-  const picked = run(ours, worktree);
-  if (!picked.ok) {
-    const at = run("git log -1 --format=%h_%s CHERRY_PICK_HEAD", worktree).out.trim();
-    console.log(`STOP  our commit ${at.replace("_", " ")} conflicts`);
-    console.log(
-      indent(
-        `Resolve in the worktree, then git cherry-pick --continue (or --skip when sensslen now covers it).\nThen finish as FORK.md "Verifying an update" says, with --old ${oldHead.slice(0, 10)}.`,
-      ),
-    );
-    process.exitCode = 1;
-    return;
-  }
-  console.log(
-    `DONE  our commits, ${run(`git rev-list --count ${providerCommit(branch)}..${branch}`).out.trim()} of ${run(`git rev-list --count ${oldProvider}..${oldHead}`).out.trim()} kept`,
-  );
-  console.log(
-    `NEXT  finish as FORK.md "Verifying an update" says, with --old ${oldHead.slice(0, 10)}`,
-  );
-}
-
 type Step = { name: string; check: () => { ok: boolean; detail?: string } };
 
-function verify(old: string | undefined) {
-  const base = run(`git rev-parse ${providerCommit()}~1`).out.trim();
+function verify() {
+  const base = releases().base.sha;
   const steps: Step[] = [
     {
       name: "conflict markers",
@@ -391,27 +257,6 @@ function verify(old: string | undefined) {
     if (!ok) failed++;
   }
 
-  if (old !== undefined) {
-    const oldBase = run(`git rev-parse ${providerCommit(old)}~1`).out.trim();
-    const pairs = run(`git range-diff --no-color ${oldBase}..${old} ${base}..HEAD`).out.split("\n");
-    const changed: string[] = [];
-    for (const [index, line] of pairs.entries()) {
-      if (!/^\s*\S+:\s+\S+\s+[!<>]/.test(line)) continue;
-      const next = pairs
-        .slice(index + 1)
-        .findIndex((other) => /^\s*\S+:\s+\S+\s+[=!<>]/.test(other));
-      const body = pairs.slice(index + 1, next === -1 ? undefined : index + 1 + next);
-      changed.push(
-        `${line.trim()}  (${body.filter((other) => /^ {4}[-+]/.test(other)).length} changed lines)`,
-      );
-    }
-    console.log(
-      changed.length === 0
-        ? "SAME  every commit matches the old branch"
-        : `DIFF  commits that differ from ${old}; read their range-diff, not the whole commit:\n${indent(changed.join("\n"))}`,
-    );
-  }
-
   process.exitCode = failed === 0 ? 0 : 1;
 }
 
@@ -424,14 +269,9 @@ function indent(text: string) {
 
 const [command, ...rest] = process.argv.slice(2);
 if (command === "status") status();
-else if (command === "verify") {
-  const oldIndex = rest.indexOf("--old");
-  verify(oldIndex === -1 ? undefined : rest[oldIndex + 1]);
-} else if (command === "rebuild") rebuild(rest);
+else if (command === "verify") verify();
 else if (command === "dry" || command === "live") runtimeChecks(command, rest);
 else {
-  console.log(
-    "usage: node scripts/fork-check.ts status | rebuild [--tag <tag>] | verify [--old <ref>] | dry | live [--binary <path>]",
-  );
+  console.log("usage: node scripts/fork-check.ts status | verify | dry | live [--binary <path>]");
   process.exitCode = 2;
 }
