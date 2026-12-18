@@ -98,7 +98,14 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   `ProviderAdapterDriver` shape: the guide when a stable release brings those changes.
   sensslen plans to retire their branch in favour of this fork (pull request 7, 2026-12-17) and
   sent their last fixes there; they are ported as `28cd5e6e29`.
-- **VS Code Copilot Chat, the Copilot CLI, Orca:** not reviewed yet.
+- **Other integrations, reviewed 2026-12-18:**
+  - VS Code's agent host (`microsoft/vscode` at `53e22f8a`) and the archived `vscode-copilot-chat`;
+  - the Copilot SDK through 2.0.16, and Copilot CLI release notes through 1.0.129;
+  - Orca (`stablyai/orca` at `0fbbfbe`), plus Vibe Kanban, KiroCrew, OpenClaw and Emdash;
+  - other T3 Code Copilot forks, and the automated review of upstream pull request 58691.
+
+  For the 2.0.16 update, look at the new assisted-approval helpers (`requiresHumanApproval`,
+  `acceptAssistedApproval()`). CLI 1.0.129 stops trusting some PowerShell commands as read-only.
 
 ## Known gaps
 
