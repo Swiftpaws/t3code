@@ -30,8 +30,6 @@ isolated dev state:
 - **Titles:** with Free thread titles on, a new thread gets a title from a utility model; an
   `auto`-only sign-in lists none.
 - **Custom model names** from Settings can be picked in a running thread.
-- **Read-only commands:** in Supervised, `git status` runs without a prompt. A known gap; record the
-  result either way.
 
 ## 3. Acceptance, build and install
 

@@ -103,8 +103,6 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
 ## Known gaps
 
 - A turn shows as running until every background agent and attached shell has ended.
-- Read-only shell commands such as `git status` still ask for approval: they arrive without
-  `readOnly` marks. It may depend on the Copilot plan; `fork-verify-paid` rechecks it.
 - Review-guide read-only rules are off on Windows and have only unit-test coverage.
 - sensslen's provider changes some behaviour shared by all providers without tests (when a
   follow-up steers versus queues, and the status of ACP proposed plans) and turns on Copilot's MCP
