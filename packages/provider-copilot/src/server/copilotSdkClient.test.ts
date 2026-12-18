@@ -27,10 +27,17 @@ it("drops an instruction source that another one already imports whole", () => {
   const sources = [
     { id: "model-agents-md", sourcePath: "AGENTS.md", content: "# Rules\n" },
     { id: "nested-agents-md", sourcePath: "docs/AGENTS.md", content: "# Docs, edited\n" },
+    { id: "style-md", sourcePath: "STYLE.md", content: "# Style\n" },
     {
       id: "model-claude-md",
       sourcePath: "CLAUDE.md",
       content: `@AGENTS.md\n\n${imported("C:\\repo\\AGENTS.md", "# Rules")}${imported("/repo/docs/AGENTS.md", "# Docs")}`,
+    },
+    {
+      id: "ts-instructions",
+      sourcePath: ".github/instructions/ts.instructions.md",
+      content: imported("/repo/STYLE.md", "# Style"),
+      applyTo: ["**/*.ts"],
     },
   ];
   assert.deepEqual(importedInstructionSourceIds(sources), ["model-agents-md"]);

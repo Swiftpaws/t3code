@@ -281,16 +281,21 @@ const slashPath = (path: string) => path.replaceAll("\\", "/").toLowerCase();
 /**
  * Copilot loads a folder's AGENTS.md and also the CLAUDE.md beside it with its `@AGENTS.md`
  * import expanded, so the same text went into every request twice. These are the sources whose
- * whole text another source already carries as an import.
+ * whole text another source carries as an import; only an importer that always applies counts.
  */
 export function importedInstructionSourceIds(
   sources: ReadonlyArray<{
     readonly id: string;
     readonly sourcePath: string;
     readonly content: string;
+    readonly applyTo?: ReadonlyArray<string>;
+    readonly defaultDisabled?: boolean;
   }>,
 ) {
-  const imports = sources.flatMap((source) =>
+  const importers = sources.filter(
+    (source) => (source.applyTo ?? []).length === 0 && source.defaultDisabled !== true,
+  );
+  const imports = importers.flatMap((source) =>
     Array.from(source.content.matchAll(IMPORTED_INSTRUCTION), ([, path = "", body = ""]) => ({
       path: slashPath(path),
       body: body.trim(),
