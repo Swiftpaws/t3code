@@ -23421,5 +23421,6 @@
   "020d18c320e5dd3f": "Bajar",
   "f706aecb14cff5d5": ["Entrada: ", ["tokens"], ", ", ["cached"], " en caché"],
   "4dfea773d58f15a8": ["Entrada: ", ["tokens"]],
-  "a9de1f058a7e1f55": ["Salida: ", ["tokens"]]
+  "a9de1f058a7e1f55": ["Salida: ", ["tokens"]],
+  "5a436b9e4a97036b": "El turno actual tiene permisos más amplios que los que elegiste. Detenlo y vuelve a enviar."
 }

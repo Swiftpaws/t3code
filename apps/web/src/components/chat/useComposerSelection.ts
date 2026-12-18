@@ -38,6 +38,8 @@ import {
 interface ComposerSelectionInput {
   readonly environmentId: EnvironmentId;
   readonly composerDraftTarget: ComposerThreadTarget;
+  /** The thread's own draft, also while the composer edits a queued message: permissions belong to the thread. */
+  readonly threadDraftTarget: ComposerThreadTarget;
   readonly draftThread: DraftSessionState | null;
   readonly activeThread: EnvironmentThreadShell | undefined;
   readonly activeRuntime: ReturnType<typeof deriveThreadStructureRuntime>;
@@ -69,6 +71,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   const {
     environmentId,
     composerDraftTarget,
+    threadDraftTarget,
     draftThread,
     activeThread,
     activeRuntime,
@@ -98,7 +101,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   const handleRuntimeModeChange = (mode: RuntimeMode) => {
     if (mode === runtimeMode) return;
     cancelHeldComposerSend(composerTargetKey(composerDraftTarget));
-    setComposerDraftRuntimeMode(composerDraftTarget, mode);
+    setComposerDraftRuntimeMode(threadDraftTarget, mode);
     if (isLocalDraftThread) {
       setDraftThreadContext(composerDraftTarget, { runtimeMode: mode });
     }

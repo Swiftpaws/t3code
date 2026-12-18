@@ -20,8 +20,9 @@ running and answers right away, while background agents keep working. A skill yo
 queue until the turn ends, because Copilot runs skills only between turns.
 
 A steer uses the running turn's permissions, even when it has to wait for that turn to end. If you
-change **Permissions** while Copilot works, the change applies from your next message that is not a
-steer. To apply it sooner, stop the turn first.
+choose looser **Permissions** while Copilot works, they apply from your next message after that turn.
+If you choose stricter ones, T3 Code does not steer and keeps your message: stop the turn, then send
+it again.
 
 ## Questions
 

@@ -24,7 +24,8 @@ const hasUnsafeRevPath = (segment: string) =>
   /^(?:[/\\]|[A-Za-z]:)/.test(segment) || hasParentTraversal(segment);
 
 const staysInCheckout = (word: string) => {
-  if (hasUnsafePath(word)) return false;
+  // Bash expands `~` to the home folder in a word shaped like `name=~/path`.
+  if (hasUnsafePath(word) || /=.*~/.test(word)) return false;
   // Leading `:/` is git's commit-message search or repo-root pathspec, not an OS root path.
   const start = word.startsWith(":/") ? 1 : 0;
   for (let index = word.indexOf(":", start); index !== -1; index = word.indexOf(":", index + 1)) {
@@ -33,13 +34,15 @@ const staysInCheckout = (word: string) => {
   return true;
 };
 
+const gitArguments = (command: string) => command.trim().split(/\s+/).slice(2);
+
 const isReadOnlyGitCommand = (command: string) => {
   const trimmed = command.trim();
-  if (/[\r\n\t]/.test(trimmed) || !READ_ONLY_GIT_COMMAND.test(trimmed)) return false;
-  return trimmed
-    .split(/\s+/)
-    .slice(2)
-    .every((word) => (word.startsWith("-") ? SAFE_GIT_OPTION.test(word) : staysInCheckout(word)));
+  // Bash keeps other Unicode spaces inside a word, where splitting on `\s` would not.
+  if (/[^\S ]/.test(command) || !READ_ONLY_GIT_COMMAND.test(trimmed)) return false;
+  return gitArguments(trimmed).every((word) =>
+    word.startsWith("-") ? SAFE_GIT_OPTION.test(word) : staysInCheckout(word),
+  );
 };
 
 // Any other text argument counts as a path, so an argument we have not seen fails closed.
@@ -88,6 +91,28 @@ async function resolvesInsideDirectory(
 }
 
 /**
+ * `git diff <blob> <path>` reads the path through a linked folder, and any hash can be a blob. A word
+ * that names nothing on disk is a revision or a file only git has.
+ */
+async function leavesCheckoutThroughLink(
+  directory: string,
+  word: string,
+  resolvePath: (path: string) => Promise<string>,
+) {
+  const path = word.replace(/^:[/^]*:?/, "");
+  try {
+    const [root, target] = await Promise.all([
+      resolvePath(directory),
+      resolvePath(NodePath.resolve(directory, path)),
+    ]);
+    return !isInsideDirectory(root, target);
+  } catch (error) {
+    const code = unknownRecord(error)?.code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
+/**
  * The enforcement point: Copilot runs commands it considers read-only, `git diff --output`
  * included, without a permission request, but this hook sees every tool call.
  */
@@ -111,7 +136,12 @@ export async function copilotInvestigationToolDecision(
   const command = typeof args.command === "string" ? args.command : "";
   const allowed =
     input.toolName === "bash"
-      ? isReadOnlyGitCommand(command)
+      ? isReadOnlyGitCommand(command) &&
+        !(
+          await Promise.all(
+            gitArguments(command).map((word) => leavesCheckoutThroughLink(cwd, word, resolvePath)),
+          )
+        ).some(Boolean)
       : INVESTIGATION_TOOLS.includes(input.toolName) &&
         (glob === undefined || isCheckoutPattern(glob)) &&
         (
