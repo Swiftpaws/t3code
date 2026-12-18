@@ -88,8 +88,7 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
 
 - A folder trust step before a project's hooks, skills and agents run.
 - VS Code's other behaviours: always deferring MCP tools, a built-in tool allow-list, defaulting
-  to the long context, running a repository's hooks only in a trusted folder. No problem seen that
-  they would fix.
+  to the long context. No problem seen that they would fix.
 - Keeping one Copilot CLI running for skill reads: a read takes under a second.
 
 ## Sources reviewed

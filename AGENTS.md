@@ -1,6 +1,6 @@
 # T3 Code
 
-> **Fork notice.** This is the Swiftpaws fork's GitHub Copilot branch, not upstream. Read [FORK.md](FORK.md) before any work, and `FORK.local.md` if it exists; FORK.md's decisions override this file. In short: the branch only moves forward (releases are merged in, never rebased or force-pushed), Copilot work covers web and desktop only, no pull request unless the owner asks, and the fork's workflows run only when asked.
+> **Fork notice.** This is the Swiftpaws fork's GitHub Copilot branch, not upstream. Read [FORK.md](FORK.md) before any work, and `FORK.local.md` if it exists; FORK.md's decisions override this file.
 >
 > **This fork is public.** Its files and commit messages are read by strangers, not just the next agent. Keep out the owner's setup, accounts, session links and local test logs; record project decisions and general findings. Notes that only matter on one machine go in `FORK.local.md`, which git ignores.
 

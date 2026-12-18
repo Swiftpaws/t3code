@@ -95,15 +95,31 @@ function status() {
   );
 }
 
+const STABLE_VERSION = /^\d+\.\d+\.\d+$/;
+
 function latestSdk() {
-  return run(`npm view ${SDK} version`).out.trim().split("\n")[0] ?? "";
+  const looked = run(`npm view ${SDK} version`);
+  const version = looked.out.trim().split("\n")[0] ?? "";
+  if (!looked.ok || !STABLE_VERSION.test(version)) {
+    throw new Error(`npm did not name the latest ${SDK}:\n${tail(looked.out, 8)}`);
+  }
+  return version;
 }
 
 /** One SDK release's own package, unpacked once outside the checkout, without its runtime. */
 function unpackSdk(version: string) {
+  if (!STABLE_VERSION.test(version)) throw new Error(`not a stable version: ${version}`);
   const directory = NodePath.join(NodeOS.tmpdir(), "t3-fork-check", `sdk-${version}`);
   const unpacked = NodePath.join(directory, "package");
-  if (NodeFS.existsSync(unpacked)) return unpacked;
+  const manifest = NodePath.join(unpacked, "package.json");
+  if (
+    NodeFS.existsSync(manifest) &&
+    JSON.parse(NodeFS.readFileSync(manifest, "utf8")).version === version &&
+    NodeFS.existsSync(NodePath.join(unpacked, "dist/generated/session-events.d.ts"))
+  ) {
+    return unpacked;
+  }
+  NodeFS.rmSync(directory, { recursive: true, force: true });
   NodeFS.mkdirSync(directory, { recursive: true });
   const packed = run(`npm pack ${SDK}@${version}`, directory);
   const tarball = NodeFS.readdirSync(directory).find((file) => file.endsWith(".tgz"));
@@ -118,13 +134,28 @@ function sdkSurface(unpacked: string) {
   const manifest = JSON.parse(read("package.json"));
   const min = /MIN_PROTOCOL_VERSION = (\d+)/.exec(read("dist/client.js"))?.[1];
   const max = /SDK_PROTOCOL_VERSION = (\d+)/.exec(read("dist/sdkProtocolVersion.js"))?.[1];
-  const names = (file: string, pattern: RegExp) =>
-    new Set([...read(file).matchAll(pattern)].flatMap((match) => match[1] ?? []));
+  const rpc = ["dist/generated/rpc.js", "dist/client.js", "dist/session.js"].flatMap((file) =>
+    [...read(file).matchAll(/sendRequest\("([\w.]+)"/g)].flatMap((match) => match[1] ?? []),
+  );
+  // Only the members of the SessionEvent union; attachments and other shapes also have a `type`.
+  const events = read("dist/generated/session-events.d.ts");
+  const members = new Set(
+    /export type SessionEvent = ([^;]+);/
+      .exec(events)?.[1]
+      ?.split("|")
+      .map((name) => name.trim()),
+  );
+  const eventTypes = [
+    ...events.matchAll(
+      /export interface (\w+) \{(?:(?!\nexport )[\s\S])*?\n {4}type: "([\w.]+)";/g,
+    ),
+  ].flatMap(([, name, type]) => (name !== undefined && members.has(name) && type ? [type] : []));
   return {
     cli: manifest.copilotCliVersion as string,
     protocol: `${min}-${max}`,
-    rpc: names("dist/generated/rpc.js", /sendRequest\("([\w.]+)"/g),
-    events: names("dist/generated/session-events.d.ts", /^\s+type: "([\w.]+)";/gm),
+    rpc: new Set(rpc),
+    events: new Set(eventTypes),
+    eventMembers: members.size,
   };
 }
 
@@ -140,6 +171,16 @@ function sdkDiff(flags: ReadonlyArray<string>) {
   console.log(`sdk       ${pinned} -> ${next}`);
   console.log(`cli       ${before.cli} -> ${after.cli}`);
   console.log(`protocol  ${before.protocol} -> ${after.protocol}`);
+  for (const [version, surface] of [
+    [pinned, before],
+    [next, after],
+  ] as const) {
+    if (surface.events.size !== surface.eventMembers) {
+      console.log(
+        `WARN      ${version}: read ${surface.events.size} event types for ${surface.eventMembers} union members; fix sdkSurface`,
+      );
+    }
+  }
   for (const kind of ["rpc", "events"] as const) {
     const added = [...after[kind]].filter((name) => !before[kind].has(name)).sort();
     const removed = [...before[kind]].filter((name) => !after[kind].has(name)).sort();

@@ -6,11 +6,12 @@ description: Check what is new in newer GitHub Copilot SDK releases, plan what t
 # Update to the newest SDK
 
 Read `FORK.md` and `docs/fork/changes.md` first; "The SDK pin" there says why the pin matters. If a
-T3 Code release is also pending, do that first.
+T3 Code release is also pending, say so and ask whether to merge it first.
 
 ## 1. Find what changed
 
-For each version after the pin, up to the newest (`node scripts/fork-check.ts status` names both):
+For each stable version after the pin, up to the newest
+(`npm view @microsoft/copilot-sdk versions --json`; skip versions with a `-`):
 
 - Release notes: `gh release view v<version> -R github/copilot-sdk`.
 - Surface: `node scripts/fork-check.ts sdk-diff <version>` prints the CLI version, the protocol

@@ -51,7 +51,12 @@ import { resolveCommandPath } from "@t3tools/shared/shell";
 import { GitHubCopilotSettings } from "../settings.ts";
 import { makeGitHubCopilotAdapterV2 } from "./adapter.ts";
 import { copilotLaunchCommand, makeCopilotSdkClient } from "./copilotSdkClient.ts";
-import { COPILOT_STEER_TURN_ID, copilotSdkForkBoundary } from "./copilotSdkEvents.ts";
+import {
+  COPILOT_STEER_TURN_ID,
+  copilotContextTiers,
+  copilotSdkForkBoundary,
+  isCopilotAutoModel,
+} from "./copilotSdkEvents.ts";
 import { makeCopilotSdkRuntime } from "./copilotSdkRuntime.ts";
 import { checkGitHubCopilotProviderStatus } from "./status.ts";
 import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
@@ -964,10 +969,15 @@ const listModels = Effect.gen(function* () {
     }
   });
   const rows = catalog.models
+    .filter(
+      (model) =>
+        !isCopilotAutoModel(model.id) &&
+        (model.policy === undefined || model.policy.state === "enabled"),
+    )
     .map((model) => ({
       id: model.id,
       multiplier: model.billing?.multiplier ?? Number.POSITIVE_INFINITY,
-      long: model.billing?.tokenPrices?.longContext === undefined ? "" : "long",
+      long: copilotContextTiers(model).some((tier) => tier.id === "long_context") ? "long" : "",
       efforts: (model.supportedReasoningEfforts ?? []).join(","),
     }))
     .sort((a, b) => a.multiplier - b.multiplier);
