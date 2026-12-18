@@ -96,6 +96,8 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   commits the provider commit holds. `b046fab1ef` only merges upstream `main`, adapting the
   provider to upstream's rename of the V2 ACP adapter and MCP types and to its new
   `ProviderAdapterDriver` shape: the guide when a stable release brings those changes.
+  sensslen plans to retire their branch in favour of this fork (pull request 7, 2026-12-17) and
+  sent their last fixes there; they are ported as `28cd5e6e29`.
 - **VS Code Copilot Chat, the Copilot CLI, Orca:** not reviewed yet.
 
 ## Known gaps
