@@ -70,7 +70,7 @@ const deliver = (callback: URL) =>
  */
 export function makeCopilotMcpSignIn(
   currentRuntime: () => AcpSessionRuntime.AcpSessionRuntime["Service"],
-): ProviderAdapter.ProviderAdapterV2McpSignIn {
+): ProviderAdapter.ProviderAdapterMcpSignIn {
   const pending = new Map<string, PendingSignIn>();
 
   const controlsFor = Effect.fnUntraced(function* (

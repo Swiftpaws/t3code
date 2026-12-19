@@ -30,7 +30,7 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
-import { GitHubCopilotAdapterV2Driver, type GitHubCopilotAdapterV2DriverEnv } from "./adapter.ts";
+import { GitHubCopilotAdapterDriver, type GitHubCopilotAdapterDriverEnv } from "./adapter.ts";
 import {
   buildInitialGitHubCopilotProviderSnapshot,
   checkGitHubCopilotProviderStatus,
@@ -52,7 +52,7 @@ const UPDATE = makePackageManagedProviderMaintenanceResolver({
 });
 
 export type GitHubCopilotDriverEnv =
-  | GitHubCopilotAdapterV2DriverEnv
+  | GitHubCopilotAdapterDriverEnv
   | ChildProcessSpawner.ChildProcessSpawner
   | SecureRandom.SecureRandom
   | HttpClient.HttpClient
@@ -167,7 +167,7 @@ export const GitHubCopilotDriver: ProviderDriver<
       ),
     );
 
-    const orchestrationAdapter = yield* GitHubCopilotAdapterV2Driver.create({
+    const orchestrationAdapter = yield* GitHubCopilotAdapterDriver.create({
       instanceId,
       displayName,
       accentColor,

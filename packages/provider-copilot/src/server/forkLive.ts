@@ -49,7 +49,7 @@ import * as Stream from "effect/Stream";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 
 import { GitHubCopilotSettings } from "../settings.ts";
-import { makeGitHubCopilotAdapterV2 } from "./adapter.ts";
+import { makeGitHubCopilotAdapter } from "./adapter.ts";
 import { copilotLaunchCommand, makeCopilotSdkClient } from "./copilotSdkClient.ts";
 import {
   COPILOT_STEER_TURN_ID,
@@ -209,10 +209,10 @@ function makeTurnInput(input: {
   readonly cwd: string;
   readonly runtimeMode: RuntimeMode;
   readonly threadId: ThreadId;
-  readonly providerThread: ProviderAdapter.ProviderAdapterV2TurnInput["providerThread"];
+  readonly providerThread: ProviderAdapter.ProviderAdapterTurnInput["providerThread"];
   readonly ordinal: number;
   readonly text: string;
-}): ProviderAdapter.ProviderAdapterV2TurnInput {
+}): ProviderAdapter.ProviderAdapterTurnInput {
   const now = DateTime.nowUnsafe();
   const key = `${input.threadId}-${input.ordinal}`;
   return {
@@ -272,7 +272,7 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
   readonly prompts: ReadonlyArray<string>;
   readonly observe?: (event: SessionEvent) => void;
 }) {
-  const runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = {
+  const runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy = {
     cwd: input.cwd,
     interactionMode: "default",
     runtimeMode: input.runtimeMode,
@@ -284,7 +284,7 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
           (yield* resolveCommandPath(BINARY || "copilot", { env: process.env })) ??
             (BINARY || "copilot"),
         );
-  const adapter = yield* makeGitHubCopilotAdapterV2({
+  const adapter = yield* makeGitHubCopilotAdapter({
     instanceId: INSTANCE_ID,
     settings: yield* decodeSettings({ enabled: true, binaryPath: BINARY }),
     environment: process.env,
@@ -323,7 +323,7 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
     modelSelection: MODEL,
     runtimePolicy,
   });
-  const received = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+  const received = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
   yield* Stream.runForEach(session.events, (event) =>
     Queue.offer(received, event).pipe(Effect.asVoid),
   ).pipe(Effect.forkScoped);

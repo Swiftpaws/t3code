@@ -3,7 +3,7 @@ import { resolveActiveThreadRun } from "@t3tools/client-runtime/state/thread-wor
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { isRuntimeModeAbove, type RuntimeMode } from "@t3tools/contracts";
 
-import { m } from "~/i18n/messages";
+import type { MessageResolver } from "~/i18n/messages";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 
 type SteerTarget = Pick<ThreadStructure, "runs" | "attempts"> & {
@@ -22,6 +22,7 @@ export function runningTurnExceedsPermissions(projection: SteerTarget, selected:
 export function warnSteerExceedsPermissions(
   projection: SteerTarget | null | undefined,
   selected: RuntimeMode,
+  m: MessageResolver,
 ) {
   if (!projection || !runningTurnExceedsPermissions(projection, selected)) return false;
   toastManager.add(

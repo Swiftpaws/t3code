@@ -185,12 +185,12 @@ export interface CopilotSdkSession {
   readonly todos: () => Promise<ReadonlyArray<CopilotSdkTodo>>;
   readonly mcpAppTools: (
     server: string,
-  ) => Promise<ReadonlyArray<ProviderAdapter.ProviderAdapterV2McpTool>>;
+  ) => Promise<ReadonlyArray<ProviderAdapter.ProviderAdapterMcpTool>>;
   readonly callMcpAppTool: (input: {
     readonly server: string;
     readonly tool: string;
     readonly arguments: Record<string, unknown>;
-  }) => Promise<ProviderAdapter.ProviderAdapterV2McpCallToolResult>;
+  }) => Promise<ProviderAdapter.ProviderAdapterMcpCallToolResult>;
   readonly readMcpAppResource: (
     server: string,
     uri: string,
@@ -242,7 +242,7 @@ export interface CopilotSdkClient {
 
 export function normalizeMcpAppTool(
   raw: unknown,
-): ProviderAdapter.ProviderAdapterV2McpTool | undefined {
+): ProviderAdapter.ProviderAdapterMcpTool | undefined {
   const entry = unknownRecord(raw);
   if (entry === undefined || typeof entry.name !== "string") return undefined;
   return {
@@ -254,7 +254,7 @@ export function normalizeMcpAppTool(
 
 function normalizeMcpAppCallToolResult(
   raw: unknown,
-): ProviderAdapter.ProviderAdapterV2McpCallToolResult {
+): ProviderAdapter.ProviderAdapterMcpCallToolResult {
   const entry = unknownRecord(raw);
   return {
     content: Array.isArray(entry?.content) ? entry.content : [],

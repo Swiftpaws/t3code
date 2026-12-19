@@ -139,12 +139,12 @@ export interface CopilotSdkControls {
   readonly mcpApps: {
     readonly listTools: (
       server: string,
-    ) => Effect.Effect<ReadonlyArray<ProviderAdapter.ProviderAdapterV2McpTool>, AcpErrors.AcpError>;
+    ) => Effect.Effect<ReadonlyArray<ProviderAdapter.ProviderAdapterMcpTool>, AcpErrors.AcpError>;
     readonly callTool: (input: {
       readonly server: string;
       readonly tool: string;
       readonly arguments: Record<string, unknown>;
-    }) => Effect.Effect<ProviderAdapter.ProviderAdapterV2McpCallToolResult, AcpErrors.AcpError>;
+    }) => Effect.Effect<ProviderAdapter.ProviderAdapterMcpCallToolResult, AcpErrors.AcpError>;
     readonly readResource: (input: {
       readonly server: string;
       readonly uri: string;
@@ -293,7 +293,7 @@ export type CopilotSdkRuntimeOptions = Pick<
   | "transformSessionUpdate"
 > & {
   readonly client: CopilotSdkClient;
-  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
   /** Folders the thread may use besides `cwd`. */
   readonly extraRoots?: ReadonlyArray<string>;
   /** Model IDs the user added in Settings, which Copilot may accept without listing them. */

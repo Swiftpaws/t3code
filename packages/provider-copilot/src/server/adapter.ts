@@ -8,10 +8,10 @@ import * as AcpErrors from "effect-acp/errors";
 
 import { ProviderDriverKind, type ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import {
-  AcpProviderCapabilitiesV2,
-  makeAcpAdapterV2,
-  type AcpAdapterV2Flavor,
-  type AcpAdapterV2RuntimeInput,
+  AcpProviderCapabilities,
+  makeAcpAdapter,
+  type AcpAdapterFlavor,
+  type AcpAdapterRuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import { acpPermissionDisposition, unknownRecord } from "@t3tools/provider-acp/server/clientPolicy";
@@ -72,22 +72,21 @@ import { makeCopilotMcpSignIn } from "./mcpSignIn.ts";
 
 export const GITHUB_COPILOT_PROVIDER = ProviderDriverKind.make("githubCopilot");
 
-const DEFAULT_SETTINGS = Schema.decodeSync(GitHubCopilotSettings)({});
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 
-const GitHubCopilotProviderCapabilitiesV2 = {
-  ...AcpProviderCapabilitiesV2,
-  sessions: { ...AcpProviderCapabilitiesV2.sessions, supportsModelSwitchInSession: true },
-  planning: { ...AcpProviderCapabilitiesV2.planning, emitsProposedPlan: true },
+const GitHubCopilotProviderCapabilities = {
+  ...AcpProviderCapabilities,
+  sessions: { ...AcpProviderCapabilities.sessions, supportsModelSwitchInSession: true },
+  planning: { ...AcpProviderCapabilities.planning, emitsProposedPlan: true },
   subagents: {
-    ...AcpProviderCapabilitiesV2.subagents,
+    ...AcpProviderCapabilities.subagents,
     supportsSubagents: true,
     emitsSubagentLifecycle: true,
   },
-  tools: { ...AcpProviderCapabilitiesV2.tools, supportsMcpTools: true },
+  tools: { ...AcpProviderCapabilities.tools, supportsMcpTools: true },
   // An interrupt ends the main turn's running tool but leaves its background agents alive.
   turns: {
-    ...AcpProviderCapabilitiesV2.turns,
+    ...AcpProviderCapabilities.turns,
     supportsActiveSteering: true,
     activeSteeringAcceptsAttachments: true,
     activeSteeringInterruptsTools: true,
@@ -97,7 +96,7 @@ const GitHubCopilotProviderCapabilitiesV2 = {
 
 function makeCopilotSdkMcpApps(
   runtime: () => AcpSessionRuntime.AcpSessionRuntime["Service"],
-): ProviderAdapter.ProviderAdapterV2McpApps {
+): ProviderAdapter.ProviderAdapterMcpApps {
   const run = <A>(
     operation: string,
     call: (
@@ -125,7 +124,7 @@ function makeCopilotSdkMcpApps(
 }
 
 /** Offers "Always allow" only where the runtime attached a rule, under the scope it stands for. */
-const gitHubCopilotApprovalOptions: NonNullable<AcpAdapterV2Flavor["approvalOptions"]> = ({
+const gitHubCopilotApprovalOptions: NonNullable<AcpAdapterFlavor["approvalOptions"]> = ({
   options,
 }) => {
   const always = options.find((option) => option.kind === "allow_always");
@@ -162,21 +161,21 @@ function gitHubCopilotPromptFailure(cause: unknown) {
   });
 }
 
-export interface GitHubCopilotAdapterV2Options {
+export interface GitHubCopilotAdapterOptions {
   readonly instanceId: ProviderInstanceId;
   readonly settings: GitHubCopilotSettings;
   readonly environment: NodeJS.ProcessEnv;
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly selfInvocation: SelfInvocation;
-  readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
-  readonly nativeLogging?: Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"];
+  readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
+  readonly nativeLogging?: Parameters<typeof makeAcpAdapter>[0]["nativeLogging"];
   readonly makeRuntime?: (
     input: CopilotRuntimeInput,
-  ) => ReturnType<AcpAdapterV2Flavor["makeRuntime"]>;
+  ) => ReturnType<AcpAdapterFlavor["makeRuntime"]>;
 }
 
-type CopilotRuntimeInput = AcpAdapterV2RuntimeInput &
+type CopilotRuntimeInput = AcpAdapterRuntimeInput &
   Pick<
     CopilotSdkRuntimeOptions,
     "onCommands" | "customModels" | "disabledMcpServers" | "mcpSignInDismissed"
@@ -202,9 +201,9 @@ const makeMcpPreferences = Effect.gen(function* () {
 });
 
 function makeFlavor(
-  options: GitHubCopilotAdapterV2Options,
+  options: GitHubCopilotAdapterOptions,
   mcp: Effect.Success<typeof makeMcpPreferences>,
-): AcpAdapterV2Flavor {
+): AcpAdapterFlavor {
   const routing = makeCopilotSubagentRouting();
   const sessionSkills = new Map<string, ReadonlySet<string>>();
   const skillCommandText = (sessionId: string, text: string) =>
@@ -216,7 +215,7 @@ function makeFlavor(
   return {
     driver: GITHUB_COPILOT_PROVIDER,
     runtimeHarness: "GitHub Copilot",
-    capabilities: GitHubCopilotProviderCapabilitiesV2,
+    capabilities: GitHubCopilotProviderCapabilities,
     customModels,
     clientCapabilitiesMeta: copilotClientCapabilitiesMeta,
     mcpOverHttp: true,
@@ -292,7 +291,7 @@ function makeFlavor(
   };
 }
 
-function makeDefaultRuntime(options: GitHubCopilotAdapterV2Options) {
+function makeDefaultRuntime(options: GitHubCopilotAdapterOptions) {
   return Effect.fnUntraced(function* (input: CopilotRuntimeInput) {
     const { processEnvironment, ...runtimeInput } = input;
     const env = { ...options.environment, ...processEnvironment };
@@ -317,10 +316,10 @@ function makeDefaultRuntime(options: GitHubCopilotAdapterV2Options) {
   });
 }
 
-export const makeGitHubCopilotAdapterV2 = Effect.fn("makeGitHubCopilotAdapterV2")(function* (
-  options: GitHubCopilotAdapterV2Options,
+export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(function* (
+  options: GitHubCopilotAdapterOptions,
 ) {
-  return yield* makeAcpAdapterV2({
+  return yield* makeAcpAdapter({
     instanceId: options.instanceId,
     flavor: makeFlavor(options, yield* makeMcpPreferences),
     selfInvocation: options.selfInvocation,
@@ -331,7 +330,7 @@ export const makeGitHubCopilotAdapterV2 = Effect.fn("makeGitHubCopilotAdapterV2"
   });
 });
 
-export type GitHubCopilotAdapterV2DriverEnv =
+export type GitHubCopilotAdapterDriverEnv =
   | ChildProcessSpawner.ChildProcessSpawner
   | SecureRandom.SecureRandom
   | FileSystem.FileSystem
@@ -341,20 +340,17 @@ export type GitHubCopilotAdapterV2DriverEnv =
   | ProviderEventLoggers.ProviderEventLoggers
   | ProviderHost.ProviderHost;
 
-export const GitHubCopilotAdapterV2Driver: ProviderAdapterDriver<
+export const GitHubCopilotAdapterDriver: ProviderAdapterDriver<
   GitHubCopilotSettings,
-  GitHubCopilotAdapterV2DriverEnv
+  GitHubCopilotAdapterDriverEnv
 > = {
-  driverKind: GITHUB_COPILOT_PROVIDER,
-  configSchema: GitHubCopilotSettings,
-  defaultConfig: (): GitHubCopilotSettings => DEFAULT_SETTINGS,
-  create: Effect.fn("GitHubCopilotAdapterV2Driver.create")(
+  create: Effect.fn("GitHubCopilotAdapterDriver.create")(
     function* (input: ProviderAdapterDriverCreateInput<GitHubCopilotSettings>) {
       const hostEnvironment = yield* HostProcess.Environment;
       const selfInvocation = yield* resolveSelfInvocation();
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
       const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
-      return yield* makeGitHubCopilotAdapterV2({
+      return yield* makeGitHubCopilotAdapter({
         instanceId: input.instanceId,
         settings: { ...input.config, enabled: input.enabled },
         environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),

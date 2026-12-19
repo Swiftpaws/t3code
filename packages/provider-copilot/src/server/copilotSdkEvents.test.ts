@@ -3,7 +3,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import type * as AcpSchema from "effect-acp/compat";
 
-import type { AcpAdapterV2ExtensionContext } from "@t3tools/provider-acp/server/adapter";
+import type { AcpAdapterExtensionContext } from "@t3tools/provider-acp/server/adapter";
 import { makeCopilotSubagentRouting } from "@t3tools/provider-acp-registry/server/copilotAcp";
 
 import {
@@ -595,7 +595,7 @@ it.effect("reports a stopped subagent as cancelled, not completed", () =>
         Effect.sync(() => {
           finished.push(notice.status);
         }),
-    } as unknown as AcpAdapterV2ExtensionContext);
+    } as unknown as AcpAdapterExtensionContext);
 
     const end = (data: Record<string, unknown>) =>
       onEvent({ sessionId: "s", type: "subagent.completed", data: { toolCallId: "t", ...data } });
