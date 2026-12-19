@@ -9,6 +9,8 @@ apps/mobile/src/lib/contextChipIcons.generated.ts
 apps/server/src/mcp/AgentMcpServers.ts
 apps/server/src/mcp/OrchestratorMcpService.ts
 apps/server/src/orchestration-v2/Orchestrator.ts
+apps/server/src/policy/fixtures/v0.1.14.json # upstream release baseline, never edited
+apps/server/src/policy/fixtures/v0.1.16.json # upstream release baseline, never edited
 apps/server/src/provider/ProviderRegistry.ts
 apps/server/src/resourceTelemetry/Model.ts
 apps/server/src/server.ts
