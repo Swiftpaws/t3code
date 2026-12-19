@@ -10,8 +10,10 @@ branch with a clean tree and dependencies installed.
 
 ## 1. Plan, then ask
 
-`node scripts/fork-check.ts live --list-models` lists the sign-in's models, cheapest first, and
-spends nothing. If it says only `auto` is offered, stop: this sign-in cannot run these checks.
+`node scripts/fork-check.ts live --list-models` lists the sign-in's quota and models, cheapest
+first, and spends nothing. If it says only `auto` is offered, stop: this sign-in cannot run these
+checks. Its `premium_interactions` line must stop some models, not every model, unless overage is
+allowed (then none).
 
 Pick the cheapest model for each check (`x0` costs no premium requests), and for Long context the
 cheapest one marked `long`. Show the owner a short table of each check with its model and

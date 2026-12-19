@@ -190,6 +190,18 @@ const checkStatus = Effect.fn("forkLive.checkStatus")(function* (input: { readon
     return report("FAIL", input.name, `status ${status.status}: ${status.message ?? "no message"}`);
   }
   report("PASS", `${input.name} (Copilot ${status.version}, ${status.auth.status})`);
+  for (const window of status.usageLimits?.windows ?? []) {
+    const stops =
+      window.modelIds === undefined
+        ? "every model"
+        : window.modelIds.length === 0
+          ? "no model"
+          : `${window.modelIds.length} model(s)`;
+    report(
+      "INFO",
+      `quota ${window.id}: ${window.usedPercent}% used; when used up it stops ${stops}`,
+    );
+  }
   return status;
 });
 
@@ -582,7 +594,10 @@ const trailFields = (data: unknown) =>
   );
 
 /** A runtime on the installed CLI, with its session and what the runtime asked of it. */
-const openRuntime = Effect.fn("forkLive.openRuntime")(function* (cwd: string) {
+const openRuntime = Effect.fn("forkLive.openRuntime")(function* (
+  cwd: string,
+  extraRoots?: ReadonlyArray<string>,
+) {
   const binary = BINARY || "copilot";
   const base = makeCopilotSdkClient({
     command: yield* copilotLaunchCommand(
@@ -597,6 +612,7 @@ const openRuntime = Effect.fn("forkLive.openRuntime")(function* (cwd: string) {
   const trail: Array<string> = [];
   const runtime = yield* makeCopilotSdkRuntime({
     cwd,
+    ...(extraRoots === undefined ? {} : { extraRoots }),
     client: {
       ...base,
       createSession: async (config) => {
@@ -678,7 +694,7 @@ const checkAllowAllRestore = Effect.fn("forkLive.checkAllowAllRestore")(function
   report(problems.length === 0 ? "PASS" : "FAIL", name, problems.join("; ") || undefined);
 }, Effect.scoped);
 
-/** Two steers in Autopilot: the second interrupts the first, and the turn must still end once. */
+/** Two steers in Autopilot: both join the running turn, and it must still end once. */
 const checkAutopilotSteers = Effect.fn("forkLive.checkAutopilotSteers")(function* (cwd: string) {
   const name = "autopilot: two steers, and the turn ends after the second is answered";
   const { runtime, history, trail } = yield* openRuntime(cwd);
@@ -716,7 +732,7 @@ const checkAutopilotSteers = Effect.fn("forkLive.checkAutopilotSteers")(function
   yield* runtime.copilotSdk.steer({
     text: "Stop that. Instead run `git log -1` and `git status` again, one at a time.",
   });
-  const interrupted = Option.isSome(yield* second);
+  const ranAgain = Option.isSome(yield* second);
   trail.push("-- steer 1 sent");
   const secondId = yield* runtime.copilotSdk.steer({
     text: "Stop there. Reply with just the word PIVOT.",
@@ -749,7 +765,7 @@ const checkAutopilotSteers = Effect.fn("forkLive.checkAutopilotSteers")(function
   if (problems.length > 0) report("INFO", "autopilot: event trail", trail.join("\n      "));
   report(
     "INFO",
-    `autopilot: the second steer ${interrupted ? "interrupted the first steer's run" : "was sent before the first steer ran a tool"}`,
+    `autopilot: the second steer was sent ${ranAgain ? "after" : "before"} the agent ran another tool`,
   );
 }, Effect.scoped);
 
@@ -758,8 +774,12 @@ const checkAutopilotSteers = Effect.fn("forkLive.checkAutopilotSteers")(function
  * boundary must keep it in its turn, and the turn must end once, after the steer was answered.
  */
 const checkSteer = Effect.fn("forkLive.checkSteer")(function* (cwd: string) {
-  const name = "steer: marked in history, kept in its turn, and the turn ends after it";
-  const { runtime, history: readHistory } = yield* openRuntime(cwd);
+  const name =
+    "steer: marked in history, kept in its turn, stops nothing, and the turn ends after it";
+  // An extra folder also proves the installed CLI accepts the session's `filesystem` setting.
+  const { runtime, history: readHistory } = yield* openRuntime(cwd, [
+    makeScratchFolder("fork-check-extra-"),
+  ]);
   const working = yield* Deferred.make<void>();
   yield* runtime.handleSessionUpdate(({ update }) =>
     update.sessionUpdate === "tool_call" ? Deferred.succeed(working, undefined) : Effect.void,
@@ -803,6 +823,9 @@ const checkSteer = Effect.fn("forkLive.checkSteer")(function* (cwd: string) {
       ? "the fork boundary cuts the turn at the steer"
       : undefined,
     steer !== undefined && !answered ? "the turn ended before the steer was answered" : undefined,
+    history.some((event) => event.type === "abort")
+      ? "the steer aborted the running turn"
+      : undefined,
     stopReason === "end_turn" ? undefined : `the turn ended ${stopReason}`,
   ].filter((problem) => problem !== undefined);
   report(problems.length === 0 ? "PASS" : "FAIL", name, problems.join("; ") || undefined);
@@ -906,8 +929,9 @@ const dry = guarded(
   }),
 );
 
-/** The sign-in's models, cheapest first, so a check can pick one; spends no request. */
+/** The sign-in's quota and models, cheapest first, so a check can pick one; spends no request. */
 const listModels = Effect.gen(function* () {
+  yield* checkStatus({ name: "installed CLI: starts, signed in, compatible with the SDK pin" });
   const client = makeCopilotSdkClient({
     command: yield* copilotLaunchCommand(
       (yield* resolveCommandPath(BINARY || "copilot", { env: process.env })) ??
