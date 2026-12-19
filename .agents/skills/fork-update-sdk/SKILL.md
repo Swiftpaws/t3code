@@ -17,6 +17,8 @@ For each stable version after the pin, up to the newest
 - Typings and CLI version:
   `npm diff --diff=@microsoft/copilot-sdk@<previous> --diff=@microsoft/copilot-sdk@<version> -- package.json dist/types.d.ts dist/generated/rpc.d.ts dist/generated/session-events.d.ts`.
   `git grep` changed or removed names in `packages/provider-copilot/src`.
+- Behaviour the typings do not settle: the SDK's source and docs. If `FORK.local.md` names a local
+  clone, pull it and read it at the version's tag.
 
 ## 2. Plan, then ask
 
