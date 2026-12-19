@@ -54,4 +54,4 @@ everything the fork adds; `git log --first-parent` is its history.
 ## Fork-only files
 
 Never in a pull request to another repository: anything named `fork*` in any case, `docs/fork/`,
-and the fork lines in `AGENTS.md`, `CLAUDE.md`, `.gitignore` and `knip.jsonc`.
+`README.md`, and the fork lines in `AGENTS.md`, `CLAUDE.md`, `.gitignore` and `knip.jsonc`.

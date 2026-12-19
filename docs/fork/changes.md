@@ -75,6 +75,8 @@ merge conflict in its files, and before porting something that touches it. Paths
   runtimes, empty compactions), `ProviderTurnStartService` and `Orchestrator` in `apps/server` (a
   session the provider rewound itself keeps its history instead of starting empty), and in the web
   app, emptied task lists and the **Turn on** button beside a turned-off MCP server.
+- **`README.md` is the fork's own.** Upstream's read as the official app and its downloads, which
+  lack this provider. When a release changes upstream's README, keep ours.
 
 ## The SDK pin
 
