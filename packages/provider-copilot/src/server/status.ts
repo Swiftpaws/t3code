@@ -119,9 +119,28 @@ function monthlyWindowDurationMins(resetsAt: DateTime.Utc): number | undefined {
   return mins > 0 ? mins : undefined;
 }
 
+// Completions are an editor allowance the CLI never spends, and with overage allowed Copilot bills
+// past the allowance instead of stopping. Premium requests stop only models that cost them.
+function modelsStoppedWhenUsedUp(
+  id: string,
+  entry: NonNullable<CopilotSdkQuotaResult["quotaSnapshots"][string]>,
+  catalog: CopilotSdkModelCatalog | undefined,
+): Pick<ServerProviderUsageWindow, "modelIds"> {
+  if (id === "completions" || entry.overageAllowedWithExhaustedQuota) return { modelIds: [] };
+  if (id !== "premium_interactions" || catalog === undefined || catalog.models.length === 0) {
+    return {};
+  }
+  return {
+    modelIds: catalog.models
+      .filter((model) => (model.billing?.multiplier ?? 1) > 0)
+      .map((model) => model.id),
+  };
+}
+
 export function gitHubCopilotUsageLimits(
   quota: CopilotSdkQuotaResult,
   checkedAt: string,
+  catalog?: CopilotSdkModelCatalog,
 ): ServerProviderUsageLimits {
   const windows: Array<ServerProviderUsageWindow> = [];
   for (const [id, entry] of Object.entries(quota.quotaSnapshots)) {
@@ -141,6 +160,7 @@ export function gitHubCopilotUsageLimits(
       usedPercent: clampPercent(Math.round((100 - entry.remainingPercentage) * 100) / 100),
       ...(resetsAt === undefined ? {} : { resetsAt }),
       ...(windowDurationMins === undefined ? {} : { windowDurationMins }),
+      ...modelsStoppedWhenUsedUp(id, entry, catalog),
     });
   }
   return makeUsageLimits({ checkedAt, windows });
@@ -373,8 +393,12 @@ export const readGitHubCopilotQuota = (client: CopilotSdkClient) =>
   withCopilotSdkProbe(client, async (sdk) => {
     await sdk.start();
     const auth = await sdk.authStatus();
-    if (!auth.isAuthenticated) return { auth, quota: undefined };
-    return { auth, quota: await sdk.getQuota() };
+    if (!auth.isAuthenticated) return { auth, quota: undefined, models: undefined };
+    const [quota, models] = await Promise.all([
+      sdk.getQuota(),
+      sdk.listModels().catch(() => undefined),
+    ]);
+    return { auth, quota, models };
   });
 
 export function gitHubCopilotAuth(input: {
@@ -496,7 +520,7 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
     const usageLimits =
       quota === undefined
         ? makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" })
-        : gitHubCopilotUsageLimits(quota, checkedAt);
+        : gitHubCopilotUsageLimits(quota, checkedAt, models);
     return snapshot(
       settings,
       checkedAt,
@@ -526,11 +550,11 @@ export const checkGitHubCopilotUsageLimits = Effect.fn("checkGitHubCopilotUsageL
   if (Result.isFailure(result) || Option.isNone(result.success)) {
     return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
   }
-  const { auth, quota } = result.success.value;
+  const { auth, quota, models } = result.success.value;
   if (!auth.isAuthenticated || quota === undefined) {
     return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
   }
-  return gitHubCopilotUsageLimits(quota, checkedAt);
+  return gitHubCopilotUsageLimits(quota, checkedAt, models);
 });
 
 /** The skills for a project's composer. A failed read fails, so the list found before stays. */

@@ -51,7 +51,6 @@ function makeFakes() {
   let pingHangs = false;
   let startFailure: Error | undefined;
   let sendFailure: Error | undefined;
-  let interruptFailure: Error | undefined;
   let startCalls = 0;
   let listModelsCalls = 0;
   let sourceHistory: ReadonlyArray<SessionEvent> = [];
@@ -81,27 +80,19 @@ function makeFakes() {
       listener = handler;
       return () => undefined;
     },
-    send: async ({ prompt, attachments }) => {
+    send: async ({ prompt, attachments, mode }) => {
       if (sendFailure !== undefined) {
         const error = sendFailure;
         sendFailure = undefined;
         throw error;
       }
-      calls.push(`send:${prompt}`);
+      calls.push(mode === undefined ? `send:${prompt}` : `send:${prompt}:${mode}`);
       listener(event("user.message", { messageId: `message:${prompt}` }));
       if (attachments !== undefined) sent.push(attachments);
       return `message:${prompt}`;
     },
     abort: async () => {
       calls.push("abort");
-    },
-    interruptMainTurn: async (flushQueued) => {
-      if (interruptFailure !== undefined) {
-        const error = interruptFailure;
-        interruptFailure = undefined;
-        throw error;
-      }
-      calls.push(`interrupt:${flushQueued}`);
     },
     currentModel: async () => ({
       modelId: currentModelId,
@@ -241,9 +232,6 @@ function makeFakes() {
     failNextSend: (error: Error) => {
       sendFailure = error;
     },
-    failNextInterrupt: (error: Error) => {
-      interruptFailure = error;
-    },
     failPing: (error: Error) => {
       pingFailure = error;
     },
@@ -344,44 +332,21 @@ it("swaps npm's Windows shim for the binary behind it", () => {
   assert.strictEqual(resolve("C:\\tools\\copilot.exe"), "C:\\tools\\copilot.exe");
 });
 
-it.effect("steers a working main agent by queueing, then interrupting only its turn", () =>
+it.effect("steers a working main agent inside its turn, stopping nothing", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();
     const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
     const prompt = yield* startPrompt(runtime);
     fakes.emit(event("assistant.turn_start"));
-    fakes.emit(event("assistant.idle", {}, "agent-1"));
 
     const messageId = yield* runtime.copilotSdk.steer({ text: "change course" });
 
     assert.strictEqual(messageId, "message:change course");
-    assert.deepEqual(fakes.calls, ["send:go", "send:change course", "interrupt:true"]);
-    // The steer's own abort must not end the prompt: its follow-up turn is still to come.
-    fakes.emit(event("abort", { reason: "user_initiated" }));
-    fakes.emit(event("assistant.turn_start"));
+    assert.deepEqual(fakes.calls, ["send:go", "send:change course:immediate"]);
     fakes.emit(event("assistant.idle"));
     fakes.emit(event("session.idle"));
     assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
   }).pipe(Effect.scoped),
-);
-
-it.effect(
-  "keeps a steer's abort from counting as a cancel across subagent or queued next turn",
-  () =>
-    Effect.gen(function* () {
-      const fakes = makeFakes();
-      const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
-      const prompt = yield* startPrompt(runtime);
-      fakes.emit(event("assistant.turn_start"));
-      yield* runtime.copilotSdk.steer({ text: "change course" });
-
-      fakes.emit(event("assistant.turn_start", {}, "agent-1"));
-      fakes.emit(event("session.idle", { aborted: true }));
-      // Emitted synchronously right behind session.idle; dispatch order must preserve steered=true.
-      fakes.emit(event("assistant.turn_start"));
-
-      assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
-    }).pipe(Effect.scoped),
 );
 
 it.effect("reports cancelled when the user cancels while a steer is in flight", () =>
@@ -397,24 +362,6 @@ it.effect("reports cancelled when the user cancels while a steer is in flight", 
 
     assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "cancelled");
   }).pipe(Effect.scoped),
-);
-
-it.effect(
-  "clears steered flag if interruptMainTurn fails so a later abort counts as cancelled",
-  () =>
-    Effect.gen(function* () {
-      const fakes = makeFakes();
-      const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
-      const prompt = yield* startPrompt(runtime);
-      fakes.emit(event("assistant.turn_start"));
-      fakes.failNextInterrupt(new Error("interrupt rejected"));
-
-      const failure = yield* runtime.copilotSdk.steer({ text: "change course" }).pipe(Effect.flip);
-      assert.include(failure.message, "interrupt rejected");
-
-      fakes.emit(event("session.idle", { aborted: true }));
-      assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "cancelled");
-    }).pipe(Effect.scoped),
 );
 
 it.effect("cleans up activePrompt when send rejects so a subsequent prompt settles cleanly", () =>
@@ -625,7 +572,6 @@ it.effect("approves a read-only shell command without asking, and nothing else",
   }).pipe(Effect.scoped),
 );
 
-// regression: interrupting after the main agent finished loses the queued message
 it.effect("applies a reasoning level when Copilot reports no current one", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();
@@ -877,6 +823,7 @@ it.effect("appends T3 system instructions and exposes Fusion tier on auto/fusion
       cwd: "/repo",
       client: fakes.client,
       systemInstructions: "Follow T3 instructions.",
+      extraRoots: ["/shared"],
     });
     const started = yield* runtime.start();
     assert.isTrue(copilotSdkCarriesSystemInstructions(started.initializeResult));
@@ -885,6 +832,7 @@ it.effect("appends T3 system instructions and exposes Fusion tier on auto/fusion
       content: "Follow T3 instructions.",
     });
     assert.isTrue(fakes.sessionConfig().enableConfigDiscovery);
+    assert.deepEqual(fakes.sessionConfig().filesystem, { additionalDirectories: ["/shared"] });
     assert.deepEqual(fakes.sessionConfig().extensionSources, {
       user: false,
       project: false,
@@ -897,23 +845,6 @@ it.effect("appends T3 system instructions and exposes Fusion tier on auto/fusion
     assert.strictEqual(tierOption?.currentValue, "hydrafusion");
     yield* runtime.setConfigOption("auto_tier", "hydrafusion-max");
     assert.include(fakes.calls, "autoTier:hydrafusion-max");
-  }).pipe(Effect.scoped),
-);
-
-it.effect("sends without interrupting once the main agent has finished", () =>
-  Effect.gen(function* () {
-    const fakes = makeFakes();
-    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
-    const prompt = yield* startPrompt(runtime);
-    fakes.emit(event("assistant.turn_start"));
-    fakes.emit(event("assistant.idle"));
-    fakes.emit(event("assistant.turn_start", {}, "agent-1"));
-
-    yield* runtime.copilotSdk.steer({ text: "change course" });
-
-    assert.deepEqual(fakes.calls, ["send:go", "send:change course"]);
-    fakes.emit(event("session.idle"));
-    yield* Fiber.join(prompt);
   }).pipe(Effect.scoped),
 );
 
@@ -1055,26 +986,6 @@ it.effect("does not run a native command stopped during its permission check", (
 
     assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "cancelled");
     assert.deepEqual(fakes.calls, ["abort"]);
-  }).pipe(Effect.scoped),
-);
-
-// Event order recorded from CLI 1.0.125: the steer's interrupt stops the first request as aborted.
-it.effect("keeps an Autopilot turn open while its steer runs", () =>
-  Effect.gen(function* () {
-    const fakes = makeFakes();
-    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
-    const prompt = yield* startPrompt(runtime);
-    fakes.emit(event("assistant.turn_start"));
-    yield* runtime.copilotSdk.steer({ text: "change course" });
-
-    fakes.emit(event("abort", { reason: "user_abort" }));
-    fakes.emit(event("session.autopilot_stopped", { reason: "aborted", requestId: "message:go" }));
-    fakes.emit(event("assistant.turn_start"));
-    fakes.emit(
-      event("session.error", { originatingMessageId: "message:change course", message: "boom" }),
-    );
-
-    assert.include((yield* Fiber.join(prompt).pipe(Effect.flip)).message, "boom");
   }).pipe(Effect.scoped),
 );
 
@@ -2187,24 +2098,6 @@ it.effect("carries a steer's images to Copilot", () =>
     ]);
     fakes.emit(event("session.idle"));
     yield* Fiber.join(prompt);
-  }).pipe(Effect.scoped),
-);
-
-it.effect("keeps an earlier steer's abort from counting as a cancel when a later steer fails", () =>
-  Effect.gen(function* () {
-    const fakes = makeFakes();
-    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
-    const prompt = yield* startPrompt(runtime);
-    fakes.emit(event("assistant.turn_start"));
-    yield* runtime.copilotSdk.steer({ text: "a" });
-
-    // Steer "a" interrupted the turn, but its idle has not arrived, so the agent still looks busy.
-    fakes.failNextInterrupt(new Error("interrupt rejected"));
-    const failure = yield* runtime.copilotSdk.steer({ text: "b" }).pipe(Effect.flip);
-    assert.include(failure.message, "interrupt rejected");
-
-    fakes.emit(event("session.idle", { aborted: true }));
-    assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
   }).pipe(Effect.scoped),
 );
 

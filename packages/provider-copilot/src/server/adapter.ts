@@ -220,6 +220,7 @@ function makeFlavor(
     customModels,
     clientCapabilitiesMeta: copilotClientCapabilitiesMeta,
     mcpOverHttp: true,
+    deferMcpTools: options.settings.deferMcpTools,
     promptFailure: gitHubCopilotPromptFailure,
     registerExtensions: routing.registerExtensions,
     normalizeSessionUpdate: routing.normalizeSessionUpdate,

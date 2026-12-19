@@ -100,6 +100,7 @@ export type CopilotSdkSessionConfig = Pick<
   | "workingDirectory"
   | "enableConfigDiscovery"
   | "extensionSources"
+  | "filesystem"
   | "systemMessage"
   | "events"
   | "mcp"
@@ -131,9 +132,9 @@ export interface CopilotSdkSession {
       readonly data: string;
       readonly mimeType: string;
     }>;
+    readonly mode?: "immediate";
   }) => Promise<string>;
   readonly abort: () => Promise<void>;
-  readonly interruptMainTurn: (flushQueued: boolean) => Promise<void>;
   readonly currentModel: () => Promise<{
     readonly modelId?: string;
     readonly reasoningEffort?: string;
@@ -340,11 +341,9 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
         ...(options.displayPrompt === undefined ? {} : { displayPrompt: options.displayPrompt }),
         ...(options.clientTurnId === undefined ? {} : { clientTurnId: options.clientTurnId }),
         ...(options.attachments === undefined ? {} : { attachments: [...options.attachments] }),
+        ...(options.mode === undefined ? {} : { mode: options.mode }),
       }),
     abort: () => session.abort(),
-    interruptMainTurn: async (flushQueued) => {
-      await session.rpc.interruptMainTurn({ flushQueued });
-    },
     currentModel: () => session.rpc.model.getCurrent(),
     currentMode: () => session.rpc.mode.get(),
     switchModel: (input) => session.rpc.model.switchTo(input),

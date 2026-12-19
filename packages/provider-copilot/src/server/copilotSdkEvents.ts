@@ -1264,8 +1264,8 @@ function namedPairRecord(entries: unknown): Record<string, string> {
   );
 }
 
-// T3's own tools stay loaded when Copilot defers MCP tools: deferring them halved how often
-// models found the right one.
+// T3's server lists its own tools on demand, behind its own tool search, so Copilot must not hide
+// that search too.
 const pinned = (serverName: string) =>
   serverName === "t3-code" ? { deferTools: "never" as const } : {};
 

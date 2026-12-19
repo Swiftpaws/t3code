@@ -109,7 +109,7 @@ function makeFakeSdkClient() {
   const calls: Array<string> = [];
   const firstSend = Deferred.makeUnsafe<void>();
   const sendAfterRestart = Deferred.makeUnsafe<void>();
-  const steerInterrupted = Deferred.makeUnsafe<void>();
+  const steerSent = Deferred.makeUnsafe<void>();
   let listener: (next: SessionEvent) => void = () => undefined;
   let sessionConfig: Parameters<CopilotSdkClient["createSession"]>[0] | undefined;
   let connected = true;
@@ -123,17 +123,14 @@ function makeFakeSdkClient() {
       listener = handler;
       return () => undefined;
     },
-    send: async ({ prompt }) => {
+    send: async ({ prompt, mode }) => {
       calls.push(`send:${prompt}`);
+      if (mode === "immediate") Deferred.doneUnsafe(steerSent, Exit.void);
       Deferred.doneUnsafe(prompt.includes(AFTER_RESTART) ? sendAfterRestart : firstSend, Exit.void);
       return `msg:${prompt}`;
     },
     abort: async () => {
       calls.push("abort");
-    },
-    interruptMainTurn: async (flushQueued) => {
-      calls.push(`interrupt:${flushQueued}`);
-      Deferred.doneUnsafe(steerInterrupted, Exit.void);
     },
     currentModel: async () => ({ modelId: "model-a" }),
     currentMode: async () => "interactive",
@@ -225,7 +222,7 @@ function makeFakeSdkClient() {
     client,
     firstSend,
     sendAfterRestart,
-    steerInterrupted,
+    steerSent,
     disconnect: () => {
       connected = false;
     },
@@ -517,7 +514,7 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
               },
             })
             .pipe(Effect.forkScoped);
-          yield* Deferred.await(fake.steerInterrupted);
+          yield* Deferred.await(fake.steerSent);
           assert.include(fake.calls, "send:pivot now");
           fake.emit({
             type: "user.message",

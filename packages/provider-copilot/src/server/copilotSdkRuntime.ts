@@ -259,7 +259,6 @@ interface ActivePrompt {
   readonly steerIds: Set<string>;
   steerSent?: Deferred.Deferred<void>;
   started: boolean;
-  steered: boolean;
   userCancelled: boolean;
   aborting?: Promise<void> | undefined;
 }
@@ -281,7 +280,6 @@ interface QueuedEvent {
   readonly source: CopilotSdkSession;
   readonly prompt: ActivePrompt | undefined;
   readonly event: SessionEvent;
-  readonly steered: boolean;
 }
 
 export type CopilotSdkRuntimeOptions = Pick<
@@ -296,6 +294,8 @@ export type CopilotSdkRuntimeOptions = Pick<
 > & {
   readonly client: CopilotSdkClient;
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  /** Folders the thread may use besides `cwd`. */
+  readonly extraRoots?: ReadonlyArray<string>;
   /** Model IDs the user added in Settings, which Copilot may accept without listing them. */
   readonly customModels?: ReadonlyArray<string>;
   readonly systemInstructions?: string;
@@ -357,8 +357,6 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   let cancelCount = 0;
   // A native command can switch the CLI to allow-all; nothing is sent until it is switched back.
   const permissionLock = yield* Semaphore.make(1);
-  // True while the main agent works. Interrupting after it finished loses the queued message.
-  let mainAgentBusy = false;
   let unsubscribe: (() => void) | undefined;
   let commands: ReadonlyArray<CopilotSdkCommand> = [];
   let promptUsage:
@@ -514,7 +512,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     });
   });
 
-  const dispatch = Effect.fnUntraced(function* ({ source, prompt, event, steered }: QueuedEvent) {
+  const dispatch = Effect.fnUntraced(function* ({ source, prompt, event }: QueuedEvent) {
     if (session !== source) return;
     const { sessionId } = source;
     if (FORWARDED_SESSION_EVENTS.has(event.type)) {
@@ -627,14 +625,6 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const ours = (id: string | undefined) =>
       id !== undefined && (id === messageId || prompt.steerIds.has(id));
     if (event.type === "session.autopilot_stopped" && !ours(event.data.requestId)) return;
-    // A steer's interrupt aborts the request it lands on, and the steer's own request follows.
-    if (
-      event.type === "session.autopilot_stopped" &&
-      event.data.reason === "aborted" &&
-      steered &&
-      !prompt.userCancelled
-    )
-      return;
     if (
       event.type === "session.error" &&
       event.data.originatingMessageId &&
@@ -670,7 +660,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         event.type === "session.idle"
           ? event.data.aborted === true
           : event.data.reason === "aborted";
-      const cancelled = activePrompt?.userCancelled === true || (!steered && abortedEvent);
+      const cancelled = activePrompt?.userCancelled === true || abortedEvent;
       const capped =
         event.type === "session.autopilot_stopped" && event.data.reason === "cap_reached";
       const usage = promptUsage;
@@ -701,7 +691,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         description: event.data.message,
       });
     } else if (event.type === "session.error") {
-      const hint = staticContextHint(event.data);
+      const hint = errorHint(event.data);
       yield* settlePrompt(
         Effect.fail(
           new AcpErrors.AcpRequestError({
@@ -744,21 +734,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         }
       }
     }
-    // Capture steered at arrival so a subsequent turn_start in the same tick cannot clobber it.
-    const steered = activePrompt?.steered === true;
     // Subagents share the main agent's todo table.
     if (event.type === "session.todos_changed") todosChanged = true;
-    // Subagent events carry agentId; only the root agent drives interrupt/steer state.
-    if (event.agentId === undefined) {
-      if (event.type === "assistant.turn_start") {
-        mainAgentBusy = true;
-        if (activePrompt !== undefined) activePrompt.steered = false;
-      }
-      if (event.type === "assistant.idle") {
-        mainAgentBusy = false;
-      }
-    }
-    Queue.offerUnsafe(updates, { source, prompt: activePrompt, event, steered });
+    Queue.offerUnsafe(updates, { source, prompt: activePrompt, event });
   };
 
   // The adapter holds an answer as unconfirmed until its transport reports the response sent.
@@ -981,8 +959,13 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     );
   };
 
-  // Copilot refuses a turn whose instructions and tool definitions alone exceed the window.
-  const staticContextHint = (error: { readonly message: string }) => {
+  const errorHint = (error: { readonly message: string }) => {
+    // Copilot can save an on-demand tool call without its namespace, and GPT models then refuse
+    // every later request in the conversation (github/copilot-cli#5400).
+    if (error.message.includes("Missing namespace for function_call")) {
+      return "To continue, switch this thread to a Claude model, or start a new thread.";
+    }
+    // Copilot refuses a turn whose instructions and tool definitions alone exceed the window.
     if (!error.message.includes("static system messages")) return undefined;
     const longContext = copilotContextTiers(models.find((model) => model.id === modelId)).some(
       (tier) => tier.id === "long_context",
@@ -1014,6 +997,10 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       enableConfigDiscovery: true,
       // Discovery would also start every Copilot extension, which T3 Code cannot show or approve.
       extensionSources: { user: false, project: false, plugins: false, session: false },
+      // Copilot keeps no grant across a resume, so every open supplies it again.
+      ...(options.extraRoots === undefined || options.extraRoots.length === 0
+        ? {}
+        : { filesystem: { additionalDirectories: options.extraRoots } }),
       ...(options.systemInstructions === undefined
         ? {}
         : { systemMessage: { mode: "append" as const, content: options.systemInstructions } }),
@@ -1027,8 +1014,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         ...(disabledServers.length === 0 ? {} : { disabledServers }),
       },
       // Preloading every tool of the user's own MCP servers can outgrow the default context
-      // window. T3's servers above are never deferred: deferring those halved how often models
-      // found the right tool.
+      // window.
       tools: { search: { enabled: options.deferMcpTools === true } },
       permissions: {
         mode: permissionMode,
@@ -1109,7 +1095,6 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     session = next;
     commands = [];
     if (previousSessionId !== next.sessionId) {
-      mainAgentBusy = false;
       promptUsage = undefined;
       translate = makeCopilotSdkEventTranslator();
       autopilotSummary = makeCopilotAutopilotSummary();
@@ -1263,10 +1248,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     Effect.tap(() =>
       Effect.sync(() => {
         cancelCount += 1;
-        if (activePrompt !== undefined) {
-          activePrompt.userCancelled = true;
-          activePrompt.steered = false;
-        }
+        if (activePrompt !== undefined) activePrompt.userCancelled = true;
       }),
     ),
     Effect.flatMap((active) =>
@@ -1452,10 +1434,12 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           // Terminal events for the steer can arrive before its id is known.
           const sent = yield* Deferred.make<void>();
           if (target !== undefined) target.steerSent = sent;
+          // Copilot reads it before its next model request in this turn; nothing running stops.
           return yield* sdk("copilot/steer", () =>
             active.send({
               prompt: input.text,
               clientTurnId: COPILOT_STEER_TURN_ID,
+              mode: "immediate",
               ...(attachments.length === 0 ? {} : { attachments }),
             }),
           ).pipe(
@@ -1464,19 +1448,6 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           );
         }),
       );
-      // Only an interrupt that lands on a working main agent flushes the queue.
-      if (mainAgentBusy) {
-        const previousSteered = target?.steered === true;
-        // The interrupt's abort belongs to the steer, not to a user cancelling the prompt.
-        if (target !== undefined && !target.userCancelled) target.steered = true;
-        yield* sdk("copilot/steer", () => active.interruptMainTurn(true)).pipe(
-          Effect.tapError(() =>
-            Effect.sync(() => {
-              if (target !== undefined) target.steered = previousSteered;
-            }),
-          ),
-        );
-      }
       return messageId;
     }),
     disconnected: () => !client.connected(),
@@ -1754,11 +1725,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       messageId,
       steerIds: new Set(),
       started: false,
-      steered: false,
       userCancelled: false,
     };
     activePrompt = current;
-    mainAgentBusy = true;
     promptUsage = undefined;
     const watchdog = yield* watchConnection(current).pipe(Effect.forkChild);
     return yield* Effect.gen(function* () {
@@ -1776,7 +1745,6 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
             Effect.sync(() => {
               if (activePrompt === current) {
                 activePrompt = undefined;
-                mainAgentBusy = false;
                 promptUsage = undefined;
               }
             }),
@@ -1855,7 +1823,6 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
             unsubscribe?.();
             unsubscribe = undefined;
             session = undefined;
-            mainAgentBusy = false;
             promptUsage = undefined;
           }).pipe(Effect.andThen(Ref.set(started, undefined))),
         ),

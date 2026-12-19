@@ -15,8 +15,9 @@ If `copilot` is not on your `PATH`, set **Binary path** in the provider's settin
 
 ## Steering a running turn
 
-Send a follow-up while Copilot works, with or without images. It stops the tool the main agent is
-running and answers right away, while background agents keep working. A skill you pick waits in the
+Send a follow-up while Copilot works, with or without images. Copilot reads it before its next
+step and changes course in the same turn; nothing it is running is stopped. Use **Stop** to end the
+turn instead. A skill you pick waits in the
 queue until the turn ends, because Copilot runs skills only between turns.
 
 A steer uses the running turn's permissions, even when it has to wait for that turn to end. If you
@@ -80,9 +81,9 @@ with are marked **Default**.
 
 Copilot loads the MCP servers from its own configuration into every T3 Code session. With
 **Load MCP tools on demand** on (the default, under Settings > Providers > GitHub Copilot), Copilot
-looks those tools up when it needs them, as its own apps do, and only T3 Code's tools are always
-loaded. Turn it off if Copilot stops finding a tool from one of your servers; every tool
-definition is then sent with each request.
+looks those tools up when it needs them, as its own apps do, and T3 Code's own tools load the
+same way. Turn it off if Copilot stops finding a tool; every tool definition is then sent with
+each request.
 
 When a server needs you to sign in, the thread says so once and works without its tools. Choose
 **Sign in** on that message and follow the dialog; the thread gets the tools right away, and Copilot
@@ -141,8 +142,8 @@ Stop a running background agent from **Lineage** without ending the turn.
 
 ## Generated text
 
-Copilot can write thread titles, commit messages, branch names, pull request titles and
-descriptions, and review guides when you select it for text generation in **Settings**. It is not
+Copilot can write thread titles, commit messages, branch names, and pull request titles and
+descriptions when you select it for text generation in **Settings**. It is not
 chosen automatically, because generated text uses your Copilot quota.
 
 Thread titles can avoid that. Turn on **Free thread titles** in the provider's settings and titles
@@ -151,8 +152,8 @@ you selected. If that model is unavailable, its answer is unusable, or it takes 
 title time limit** (30 seconds unless you set another), the title falls back to your selected model
 and uses your quota.
 
-Review guides can only read the checkout and run `git diff`, `git log`, and `git show`. They are not
-available on Windows, so choose another model for them there.
+Review guides need a provider that can investigate the checkout, such as Codex or Claude; T3 Code
+uses one of those even when Copilot is selected.
 
 ## If Copilot reports it is not compatible
 

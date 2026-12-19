@@ -282,6 +282,39 @@ it("maps finite Copilot quota snapshots and skips unlimited entitlements", () =>
   ]);
 });
 
+it("stops only the models a used-up Copilot allowance meters", () => {
+  const usedUp = (overageAllowedWithExhaustedQuota: boolean) => ({
+    isUnlimitedEntitlement: false,
+    entitlementRequests: 300,
+    usedRequests: 300,
+    usageAllowedWithExhaustedQuota: true,
+    remainingPercentage: 0,
+    overage: 0,
+    overageAllowedWithExhaustedQuota,
+  });
+  const catalog = {
+    models: [
+      model({ id: "premium", billing: { multiplier: 1 } }),
+      model({ id: "included", billing: { multiplier: 0 } }),
+    ],
+  };
+  const stopped = (overage: boolean) =>
+    gitHubCopilotUsageLimits(
+      { quotaSnapshots: { premium_interactions: usedUp(overage), completions: usedUp(false) } },
+      "2026-11-15T12:00:00.000Z",
+      catalog,
+    ).windows.map((window) => [window.id, window.modelIds]);
+
+  assert.deepEqual(stopped(false), [
+    ["completions", []],
+    ["premium_interactions", ["premium"]],
+  ]);
+  assert.deepEqual(stopped(true), [
+    ["completions", []],
+    ["premium_interactions", []],
+  ]);
+});
+
 it("recovers account quota reset date when getQuota leaks snapshot timestamp_utc", () => {
   assert.strictEqual(
     resolveQuotaResetDate({

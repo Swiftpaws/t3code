@@ -9,9 +9,9 @@ merge conflict in its files, and before porting something that touches it. Paths
 
 - **MCP tools load on demand** (a setting, on by default; `settings.ts`, `copilotSdkRuntime.ts`).
   Preloading every tool definition from every MCP server can overflow the default context window;
-  Copilot's own tool search defers them. T3 Code's `t3-code` server stays pinned, because
-  deferring its tools made models find the right one far less often. When Copilot still refuses a
-  turn for its tool size, the error names the remedies.
+  Copilot's own tool search defers them. T3 Code's `t3-code` server lists its own tools on demand,
+  as upstream does for Copilot over ACP, so Copilot never defers that server. When Copilot still
+  refuses a turn for its tool size, the error names the remedies.
 - **Threads load the user's Copilot config** (`enableConfigDiscovery` in `copilotSdkRuntime.ts`):
   personal and project skills, Copilot-home hooks and custom agents. The SDK leaves discovery off
   unless asked, so threads saw only built-in skills. The cost is a larger first request, growing
@@ -57,7 +57,11 @@ merge conflict in its files, and before porting something that touches it. Paths
   `apps/web/src/components/chat/McpSignInAction.tsx`), and a server turned off in T3 Code does not
   start. The sign-in refuses a second redirect address and never goes through a proxy.
 - **Review guides investigate read-only** (`investigationPolicy.ts`): only plain `git diff`, `log`
-  and `show`, and only files inside the checkout.
+  and `show`, and only files inside the checkout. Not switched on: the driver does not declare
+  `investigatesCheckout`, so T3 Code gives review guides to another provider. The rules are written
+  for bash and cannot hold for Copilot's PowerShell on Windows.
+- **A steer joins the running turn** (`copilotSdkRuntime.ts`): Copilot's immediate mode, as in
+  VS Code. It used to interrupt the turn, which killed the running tool.
 - **A message never joins a turn with looser permissions than chosen**
   (`apps/web/src/components/chat/steerPermissions.ts`). It waits in the composer or queue until the
   turn stops. An automatic restart was tried and dropped: Copilot refused it, and other providers
@@ -110,7 +114,6 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
 ## Known gaps
 
 - A turn shows as running until every background agent and attached shell has ended.
-- Review-guide read-only rules are off on Windows and have only unit-test coverage.
 - sensslen's provider changes some behaviour shared by all providers without tests (when a
   follow-up steers versus queues, and the status of ACP proposed plans) and turns on Copilot's MCP
   Apps feature with an environment variable.
