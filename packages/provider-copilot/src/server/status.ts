@@ -313,7 +313,7 @@ export const buildInitialGitHubCopilotProviderSnapshot = Effect.fn(
 )(function* (settings: GitHubCopilotSettings): Effect.fn.Return<ServerProviderDraft> {
   const now = yield* DateTime.now;
   return snapshot(settings, DateTime.formatIso(now), {
-    installed: settings.enabled,
+    installed: false,
     version: null,
     status: "warning",
     auth: { status: "unknown" },

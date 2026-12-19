@@ -84,12 +84,12 @@ const GitHubCopilotProviderCapabilities = {
     emitsSubagentLifecycle: true,
   },
   tools: { ...AcpProviderCapabilities.tools, supportsMcpTools: true },
-  // An interrupt ends the main turn's running tool but leaves its background agents alive.
   turns: {
     ...AcpProviderCapabilities.turns,
     supportsActiveSteering: true,
     activeSteeringAcceptsAttachments: true,
-    activeSteeringInterruptsTools: true,
+    // A steer joins the turn and stops nothing, so automatic messages may steer too.
+    activeSteeringInterruptsTools: false,
     supportsSteeringByInterruptRestart: false,
   },
 };

@@ -96,8 +96,8 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   to the long context. No problem seen that they would fix.
 - Keeping one Copilot CLI running for skill reads: a read takes under a second.
 - From SDK 2.0.16:
-  - `acceptAssistedApproval()`: it only labels the answer for Copilot's telemetry, and the
-    shared approval path cannot tell an automatic yes from a person's.
+  - `acceptAssistedApproval()`: it labels an answer as Assisted's; without it Copilot records the
+    answer as the user's. The shared approval path cannot tell an automatic yes from a person's.
   - Instruction files from a thread's extra folders (`includeAdditionalDirectories`): off in
     Copilot by default, and every request would carry them.
   - Escalate & Fix, Fusion feedback and parking a blocked Autopilot approval: experimental, and

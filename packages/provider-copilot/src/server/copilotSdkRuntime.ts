@@ -793,10 +793,15 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     }
     // Copilot says who may answer. Managed policy or a request to leave the sandbox takes the
     // answer from the host, and Assisted may still settle what its review approved. A CLI before
-    // 1.0.129 reports only the host's part, so there the review's own verdict decides.
-    const hostMayApprove = invocation.hostAutoApprovalAllowed === true;
+    // 1.0.129 reports only the host's part, so there the review's own verdict decides. Leaving
+    // the sandbox takes a person whatever Copilot reports.
+    const leavesSandbox =
+      "requestSandboxBypass" in request && request.requestSandboxBypass === true;
+    const hostMayApprove = invocation.hostAutoApprovalAllowed === true && !leavesSandbox;
     const assistedMayApprove =
-      permissionMode === "assisted" && invocation.canAcceptAssistedApproval === true;
+      permissionMode === "assisted" &&
+      invocation.canAcceptAssistedApproval === true &&
+      !leavesSandbox;
     const assessment = invocation.assistedApprovalAssessment;
     const assistedApproval =
       assistedMayApprove ||
