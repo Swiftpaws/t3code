@@ -45,6 +45,9 @@ merge conflict in its files, and before porting something that touches it. Paths
 - **Approvals** (`copilotSdkEvents.ts`, `copilotSdkRuntime.ts`). Cards show the exact command,
   address or MCP call, not the model's description. Auto runs Copilot's Assisted review and
   accepts only what it approved; it used to answer every request with yes, like Full access.
+  Whether a person must answer is Copilot's call (`hostAutoApprovalAllowed`,
+  `canAcceptAssistedApproval`), so managed policy holds in every mode; a CLI before 1.0.129
+  reports only the first, and there the review's own verdict decides.
   Decline lets the turn go on; Cancel stops the whole turn and closes every card. T3 Code answers
   `/allow-all`, `/permissions`, `/plan`, `/fleet` and the schedule commands itself, because they
   change permissions or start work T3 Code cannot follow.
@@ -92,6 +95,13 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
 - VS Code's other behaviours: always deferring MCP tools, a built-in tool allow-list, defaulting
   to the long context. No problem seen that they would fix.
 - Keeping one Copilot CLI running for skill reads: a read takes under a second.
+- From SDK 2.0.16:
+  - `acceptAssistedApproval()`: it only labels the answer for Copilot's telemetry, and the
+    shared approval path cannot tell an automatic yes from a person's.
+  - Instruction files from a thread's extra folders (`includeAdditionalDirectories`): off in
+    Copilot by default, and every request would carry them.
+  - Escalate & Fix, Fusion feedback and parking a blocked Autopilot approval: experimental, and
+    each needs UI or a suspend and resume T3 Code does not have.
 
 ## Sources reviewed
 
@@ -99,7 +109,7 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   `fork-check.ts status` compares their head with this commit. `e821629d5d` is the last of their
   commits the provider commit holds. `b046fab1ef` only merges upstream `main`, adapting the
   provider to upstream's rename of the V2 ACP adapter and MCP types and to its new
-  `ProviderAdapterDriver` shape: the guide when a stable release brings those changes.
+  `ProviderAdapterDriver` shape. Release v0.1.17 brought those changes, and the merge follows it.
   sensslen plans to retire their branch in favour of this fork (pull request 7, 2026-12-17) and
   sent their last fixes there; they are ported as `28cd5e6e29`.
 - **Other integrations, reviewed 2026-12-18:**
@@ -107,9 +117,6 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   - the Copilot SDK through 2.0.16, and Copilot CLI release notes through 1.0.129;
   - Orca (`stablyai/orca` at `0fbbfbe`), plus Vibe Kanban, KiroCrew, OpenClaw and Emdash;
   - other T3 Code Copilot forks, and the automated review of upstream pull request 58691.
-
-  For the 2.0.16 update, look at the new assisted-approval helpers (`requiresHumanApproval`,
-  `acceptAssistedApproval()`). CLI 1.0.129 stops trusting some PowerShell commands as read-only.
 
 ## Known gaps
 

@@ -791,21 +791,27 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     ) {
       return { kind: "reject" };
     }
+    // Copilot says who may answer. Managed policy or a request to leave the sandbox takes the
+    // answer from the host, and Assisted may still settle what its review approved. A CLI before
+    // 1.0.129 reports only the host's part, so there the review's own verdict decides.
+    const hostMayApprove = invocation.hostAutoApprovalAllowed === true;
+    const assistedMayApprove =
+      permissionMode === "assisted" && invocation.canAcceptAssistedApproval === true;
     const assessment = invocation.assistedApprovalAssessment;
     const assistedApproval =
-      permissionMode === "assisted" &&
-      assessment?.status === "completed" &&
-      assessment.recommendation === "approve";
-    const requiresApproval =
-      ("managedApprovalRequired" in request && request.managedApprovalRequired === true) ||
-      ("requestSandboxBypass" in request && request.requestSandboxBypass === true);
+      assistedMayApprove ||
+      (permissionMode === "assisted" &&
+        hostMayApprove &&
+        assessment?.status === "completed" &&
+        assessment.recommendation === "approve");
+    const requiresApproval = !hostMayApprove && !assistedMayApprove;
     // Copilot ran these unasked until CLI 1.0.119; now it asks so the host can keep doing so.
     // Policy-managed, sandbox-escaping or file-writing commands still need a person.
     if (
       request.kind === "shell" &&
       permissionMode === "manual" &&
       request.readOnly === true &&
-      !requiresApproval &&
+      hostMayApprove &&
       request.hasWriteFileRedirection !== true
     ) {
       return { kind: "approve-once" };
@@ -813,9 +819,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const handler = permissionHandler;
     if (handler === undefined) return { kind: "reject" };
     const asking = activePrompt;
-    const sessionApproval = requiresApproval
-      ? undefined
-      : copilotSessionApproval(request, invocation.promptRequest);
+    const sessionApproval = hostMayApprove
+      ? copilotSessionApproval(request, invocation.promptRequest)
+      : undefined;
     // Under Assisted review Copilot drops these answers when the turn ends.
     const approvalLifetime = permissionMode === "assisted" ? "this turn" : "this session";
     const presentation = copilotApprovalPresentation(request, invocation.promptRequest);

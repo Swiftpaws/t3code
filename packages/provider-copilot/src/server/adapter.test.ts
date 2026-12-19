@@ -399,11 +399,25 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
               { kind: "write", toolCallId: "edit-1", fileName: "/repo/a.txt" } as PermissionRequest,
               {
                 sessionId: "copilot-session-1",
+                // A CLI before 1.0.129: only the host's part, and the review's verdict decides.
+                hostAutoApprovalAllowed: true,
+                canAcceptAssistedApproval: false,
                 assistedApprovalAssessment: { status: "completed", recommendation: "approve" },
               },
             ),
           );
           assert.deepEqual(approved, { kind: "approve-once" });
+          // Policy that asks by default still lets Assisted settle what its review approved.
+          assert.deepEqual(
+            yield* Effect.promise(async () =>
+              permission({ kind: "mcp", toolCallId: "mcp-1" } as PermissionRequest, {
+                sessionId: "copilot-session-1",
+                hostAutoApprovalAllowed: false,
+                canAcceptAssistedApproval: true,
+              }),
+            ),
+            { kind: "approve-once" },
+          );
           fake.emit(
             event("tool.execution_complete", {
               toolCallId: "edit-1",
@@ -432,10 +446,11 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
                   toolCallId: id,
                   intention: "Run shell",
                   fullCommandText: `rm ${id}`,
-                  managedApprovalRequired: managed,
                 } as PermissionRequest,
                 {
                   sessionId: "copilot-session-1",
+                  hostAutoApprovalAllowed: !managed,
+                  canAcceptAssistedApproval: false,
                   ...(assessment && { assistedApprovalAssessment: assessment }),
                 },
               ),

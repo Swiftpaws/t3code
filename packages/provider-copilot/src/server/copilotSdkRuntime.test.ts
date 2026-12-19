@@ -547,10 +547,11 @@ it.effect("approves a read-only shell command without asking, and nothing else",
     );
     yield* runtime.start();
     const onPermissionRequest = fakes.sessionConfig().permissions?.onRequest;
-    const decide = (request: object) =>
+    const decide = (request: object, hostAutoApprovalAllowed = true) =>
       Effect.promise(async () =>
         onPermissionRequest!({ toolCallId: "t1", ...request } as PermissionRequest, {
           sessionId: "session-1",
+          hostAutoApprovalAllowed,
         }),
       );
 
@@ -559,16 +560,13 @@ it.effect("approves a read-only shell command without asking, and nothing else",
     assert.deepEqual(yield* decide({ kind: "shell", readOnly: false }), { kind: "reject" });
     assert.deepEqual(yield* decide({ kind: "shell" }), { kind: "reject" });
     assert.deepEqual(yield* decide({ kind: "mcp", readOnly: true }), { kind: "reject" });
-    for (const guard of [
-      { managedApprovalRequired: true },
-      { requestSandboxBypass: true },
-      { hasWriteFileRedirection: true },
-    ]) {
-      assert.deepEqual(yield* decide({ kind: "shell", readOnly: true, ...guard }), {
-        kind: "reject",
-      });
-    }
-    assert.strictEqual(asked, 6);
+    // Copilot withholds the host's say for managed policy and for leaving the sandbox.
+    assert.deepEqual(yield* decide({ kind: "shell", readOnly: true }, false), { kind: "reject" });
+    assert.deepEqual(
+      yield* decide({ kind: "shell", readOnly: true, hasWriteFileRedirection: true }),
+      { kind: "reject" },
+    );
+    assert.strictEqual(asked, 5);
   }).pipe(Effect.scoped),
 );
 
