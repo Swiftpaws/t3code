@@ -1,41 +1,74 @@
-# Unofficial fork of T3 Code with a GitHub Copilot provider
+<p align="center">
+  <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code" />
+  <img src="./docs/fork/plus.svg" width="40" height="80" alt="+" />
+  <img src="./docs/fork/copilot.svg" width="80" height="80" alt="GitHub Copilot" />
+</p>
 
-This is a personal fork of [T3 Code](https://github.com/pingdotgg/t3code). It follows upstream's
-stable releases and adds one thing: GitHub Copilot as a built-in provider, started by
-[sensslen](https://github.com/sensslen/t3code). It is not affiliated with, endorsed by, or
-maintained by T3 Tools, Inc.
+<h1 align="center">T3 Code + GitHub Copilot</h1>
 
-For everything else about T3 Code, including its downloads, see
-[upstream](https://github.com/pingdotgg/t3code). Those downloads do not include this provider.
+<p align="center">
+  First class GitHub Copilot integration for T3 Code.<br>
+  Unofficial fork · Checked on Windows · Phone app untested
+</p>
 
-## Try it
+## Why this exists
 
-No installers are published. Build from source:
+Official T3 Code runs Copilot through a generic connection (ACP). That means:
 
-```sh
-git clone -c core.longpaths=true https://github.com/Swiftpaws/t3code.git
-cd t3code
-vp i
-vp run dev
-```
+- You can't redirect Copilot mid-task. Your message waits until it finishes.
+- You can't switch models mid-chat.
+- Rewinding a chat doesn't make Copilot forget.
+- Long chats lose T3 Code's instructions.
+- You can't see your remaining quota.
 
-`vp` is [Vite+](https://viteplus.dev/guide/). A desktop build (`vp run dist:desktop:win:x64` and
-its siblings) replaces an installed official T3 Code and uses its data folder.
+**This fork connects to Copilot directly, through its SDK. That fixes all five, and a lot more.**
+Everything else is the latest official T3 Code release.
 
-Then install the [GitHub Copilot CLI](https://github.com/github/copilot-cli), run `copilot login`,
-and enable **GitHub Copilot** in **Settings > Providers**. The
-[Copilot guide](./docs/user/providers-copilot.md) covers the rest.
+[Why ACP can't do this](https://github.com/pingdotgg/t3code/discussions/34902) ·
+[All changes](./docs/fork/changes.md)
 
-## Status
+## Side by side
 
-- Web and desktop only. Mobile is not supported.
-- Checked live on Windows with Copilot's `auto` model, December 2026.
-- Not verified: macOS, Linux, plans with model choice, and the premium quota.
-- [What the fork changes, and its known gaps](./docs/fork/changes.md).
+| Copilot in T3 Code                            | Official | This fork |
+| :-------------------------------------------- | :------: | :-------: |
+| **Redirect Copilot mid-task**                 |    —     |    ✅     |
+| **Switch models mid-chat**                    |    —     |    ✅     |
+| **Rewind makes Copilot forget**               |    —     |    ✅     |
+| **T3 Code's instructions survive long chats** |    —     |    ✅     |
+| **Remaining quota and reset date**            |    —     |    ✅     |
+| Plan mode with an Implement button            |    —     |    ✅     |
+| Copilot's own safety review in Auto mode      |    —     |    ✅     |
+| Stop one background agent, not the whole turn |    —     |    ✅     |
+| Forks keep the full conversation              |    —     |    ✅     |
+| Sign in to MCP servers from the thread        |    —     |    ✅     |
+| Copilot in the Usage dashboard                |    —     |    ✅     |
+| Free thread titles                            |    —     |    ✅     |
+| Choose the tier Auto picks models from        |    —     |    ✅     |
+| Your Copilot skills in the `$` menu           |    —     |    ✅     |
+| Live command output                           |    —     |    ✅     |
+| MCP tools show their own interface            |    —     |    ✅     |
+| Project instructions aren't duplicated        |    —     |    ✅     |
 
-This is a personal project with no support promise.
+## How it works
 
-## License
+Both versions use the Copilot CLI on your computer, with your login and settings. If you already
+use the Copilot CLI, there's nothing new to install. What differs is how T3 Code talks to it:
 
-The source code is under the [MIT License](./LICENSE). The license does not cover T3 Tools, Inc.'s
-trademarks or branding; see [TRADEMARK.md](./TRADEMARK.md).
+|               | Talks to Copilot through              | Gets                       |
+| :------------ | :------------------------------------ | :------------------------- |
+| **Official**  | ACP, a shared language for all agents | The basics                 |
+| **This fork** | Copilot's own SDK, made by GitHub     | Copilot's full feature set |
+
+> [!WARNING]
+> A project can include scripts that Copilot runs automatically. Here they start without asking
+> you first, so only open projects you trust.
+
+## Get it
+
+Ask your coding agent to build it. It replaces the official app and keeps your threads.
+
+---
+
+Provider started by [sensslen](https://github.com/sensslen/t3code). Not affiliated with or
+endorsed by T3 Tools, Inc. · [Copilot guide](./docs/user/providers-copilot.md) ·
+[Trademarks](./TRADEMARK.md) · [MIT License](./LICENSE)
