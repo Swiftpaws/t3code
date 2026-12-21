@@ -73,6 +73,7 @@ import {
   t3OwnedCopilotCommand,
   visibleCopilotAutoTiers,
 } from "./copilotSdkEvents.ts";
+import { copilotTrustSessionConfig } from "./copilotTrust.ts";
 
 const CONNECTION_WATCHDOG_INTERVAL = Duration.seconds(10);
 const CONNECTION_PING_TIMEOUT = Duration.seconds(30);
@@ -997,6 +998,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     activation: AcpSessionRuntime.AcpSessionActivationOptions | undefined,
     sandbox: CopilotSdkSavedSandbox,
     disabledServers: ReadonlyArray<string>,
+    trusted: boolean,
   ) => {
     const httpServers = activation?.httpMcpServers ?? options.httpMcpServers ?? [];
     const selectedServers =
@@ -1004,8 +1006,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     return {
       clientName: "t3-code",
       workingDirectory: options.cwd,
-      // Without this the runtime skips the user's own skills and the hooks in their Copilot home.
-      enableConfigDiscovery: true,
+      ...copilotTrustSessionConfig(trusted, client.copilotHome),
       // Discovery would also start every Copilot extension, which T3 Code cannot show or approve.
       extensionSources: { user: false, project: false, plugins: false, session: false },
       // Copilot keeps no grant across a resume, so every open supplies it again.
@@ -1048,10 +1049,19 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     open: (config: CopilotSdkSessionConfig) => Promise<CopilotSdkSession>,
     inheritFrom?: string,
   ) {
-    const sandbox = yield* boundedRpc(method, () => client.savedSandbox());
-    const disabledServers = yield* options.disabledMcpServers ?? Effect.succeed([]);
+    const workspaceRoots = [options.cwd, ...(options.extraRoots ?? [])];
+    const { sandbox, disabledServers, trusted } = yield* Effect.all(
+      {
+        sandbox: boundedRpc(method, () => client.savedSandbox()),
+        disabledServers: options.disabledMcpServers ?? Effect.succeed([]),
+        trusted: boundedRpc(method, () => client.areFoldersTrusted(workspaceRoots)).pipe(
+          Effect.orElseSucceed(() => false),
+        ),
+      },
+      { concurrency: "unbounded" },
+    );
     const opened = yield* boundedRpc(method, () =>
-      open(sessionConfig(activation, sandbox, disabledServers)),
+      open(sessionConfig(activation, sandbox, disabledServers, trusted)),
     );
     const { sessionChoice } = yield* boundedRpc(method, () => opened.sandboxState());
     // Opening with a disabled policy fails where an organization requires the sandbox. Applied

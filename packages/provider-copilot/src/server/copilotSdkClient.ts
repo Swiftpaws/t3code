@@ -15,6 +15,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
+import { filterDiscoveredSkillsForTrust, resolveCopilotHomeDir } from "./copilotTrust.ts";
 import {
   INVESTIGATION_TOOLS,
   copilotInvestigationDecision,
@@ -103,6 +104,10 @@ export type CopilotSdkSessionConfig = Pick<
   | "filesystem"
   | "systemMessage"
   | "events"
+  | "hooks"
+  | "agents"
+  | "skills"
+  | "instructions"
   | "mcp"
   | "tools"
   | "permissions"
@@ -209,8 +214,10 @@ export interface CopilotSdkClient {
   readonly getQuota: () => Promise<CopilotSdkQuotaResult>;
   /** By default Copilot leaves out the commands that need a session; `all` lists those too. */
   readonly serverCommands: (all?: boolean) => Promise<ReadonlyArray<CopilotSdkCommand>>;
-  /** The skills a thread in `cwd` would load, read without opening a session. */
+  /** The skills for the composer, including project skills only in trusted folders. */
   readonly discoverSkills: (cwd: string) => Promise<ReadonlyArray<CopilotSdkSkill>>;
+  readonly areFoldersTrusted: (paths: ReadonlyArray<string>) => Promise<boolean>;
+  readonly copilotHome?: string;
   readonly listModels: () => Promise<CopilotSdkModelCatalog>;
   /** The user's own sandbox setting, or undefined when they never made a choice. */
   readonly savedSandbox: () => Promise<SandboxConfig | undefined>;
@@ -316,19 +323,20 @@ export function importedInstructionSourceIds(
     .map((source) => source.id);
 }
 
-/** Best effort: a runtime without these calls keeps both copies. */
-async function withoutImportedInstructions(
-  session: Awaited<ReturnType<CopilotClient["createSession"]>>,
-) {
-  try {
-    const disabledSources = importedInstructionSourceIds(
-      (await session.rpc.instructions.getSources()).sources,
-    );
-    if (disabledSources.length > 0) {
-      await session.rpc.options.update({ instructions: { disabledSources } });
+async function finalizeSession(session: CopilotSession, config: CopilotSdkSessionConfig) {
+  if (config.instructions?.skipCustomInstructions !== true) {
+    try {
+      const disabledSources = importedInstructionSourceIds(
+        (await session.rpc.instructions.getSources()).sources,
+      );
+      if (disabledSources.length > 0) {
+        await session.rpc.options.update({ instructions: { disabledSources } });
+      }
+    } catch {
+      // Best effort: older runtimes without these calls keep both copies.
     }
-  } catch {}
-  return session;
+  }
+  return wrapSession(session);
 }
 
 function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>>) {
@@ -422,6 +430,9 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
 
 export const DEFAULT_UTILITY_TIMEOUT_MS = 30_000;
 const MCP_DISCOVER_TIMEOUT_MS = 5_000;
+const DEFAULT_FOLDER_TRUST_TIMEOUT_MS = 15_000;
+const DEFAULT_PROBE_CLEANUP_TIMEOUT_MS = 5_000;
+const NO_EXTENSION_SOURCES = { user: false, project: false, plugins: false, session: false };
 
 function resolvedWithin<A>(work: Promise<A>, timeoutMs: number): Promise<A | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -432,6 +443,80 @@ function resolvedWithin<A>(work: Promise<A>, timeoutMs: number): Promise<A | und
       timer = setTimeout(() => resolve(undefined), timeoutMs);
     }),
   ]).finally(() => clearTimeout(timer));
+}
+
+async function cleanupTrustProbe(
+  client: Pick<CopilotClient, "deleteSession">,
+  probe: CopilotSession,
+  timeoutMs: number,
+): Promise<boolean> {
+  let deletion: Promise<boolean> | undefined;
+  const deleteProbe = () =>
+    (deletion ??= Promise.resolve()
+      .then(() => client.deleteSession(probe.sessionId))
+      .then(
+        () => true,
+        () => false,
+      ));
+  const detachedAndDeleted = Promise.resolve()
+    .then(() => probe.disconnect())
+    .then(
+      () => true,
+      () => false,
+    )
+    .then(async (disconnected) => (await deleteProbe()) && disconnected);
+  const cleaned = await resolvedWithin(detachedAndDeleted, timeoutMs);
+  // A stuck detach must not prevent a deletion attempt.
+  void deleteProbe();
+  return cleaned === true;
+}
+
+export async function probeFoldersTrusted(
+  client: Pick<CopilotClient, "createSession" | "deleteSession">,
+  paths: ReadonlyArray<string>,
+  {
+    timeoutMs = DEFAULT_FOLDER_TRUST_TIMEOUT_MS,
+    cleanupTimeoutMs = DEFAULT_PROBE_CLEANUP_TIMEOUT_MS,
+  }: { readonly timeoutMs?: number; readonly cleanupTimeoutMs?: number } = {},
+): Promise<boolean> {
+  const roots = [...new Set(paths.filter((path) => path.length > 0))];
+  const workingDirectory = roots[0];
+  if (workingDirectory === undefined) return false;
+
+  const opened = Promise.resolve().then(() =>
+    client.createSession({
+      workingDirectory,
+      enableConfigDiscovery: false,
+      extensionSources: NO_EXTENSION_SOURCES,
+      skills: { enabled: false },
+      hooks: { enableRepositoryHooks: false, enableHostHooks: false },
+      instructions: { skipCustomInstructions: true },
+      state: { memory: { enabled: false } },
+      tools: { availableTools: [] },
+      permissions: { mode: "manual", onRequest: () => ({ kind: "reject" }) },
+    }),
+  );
+  let timedOut = false;
+  const verdict = opened
+    .then(async (probe) => {
+      for (const path of roots) {
+        if (timedOut || !(await probe.rpc.permissions.folderTrust.isTrusted({ path })).trusted) {
+          return false;
+        }
+      }
+      return true;
+    })
+    .catch(() => false);
+  const trusted = await resolvedWithin(verdict, timeoutMs);
+  timedOut = true;
+
+  // The SDK cannot cancel session creation. Clean up even if the session arrives after the deadline.
+  const cleanup = opened.then(
+    (probe) => cleanupTrustProbe(client, probe, cleanupTimeoutMs),
+    () => false,
+  );
+  if (trusted === undefined) return false;
+  return (await cleanup) && trusted;
 }
 
 async function utilityModelId(list: () => Promise<CopilotSdkModelCatalog>) {
@@ -456,6 +541,7 @@ export async function generateCopilotText(
     readonly investigate?: boolean;
     /** A title needs nothing from the project's instruction files. */
     readonly skipInstructions?: boolean;
+    readonly isFolderTrusted?: (cwd: string) => Promise<boolean>;
     /** Names of the MCP servers a session here would start. */
     readonly mcpServers?: () => Promise<ReadonlyArray<string>>;
   },
@@ -468,17 +554,18 @@ export async function generateCopilotText(
   },
 ) {
   let disabledServers: ReadonlyArray<string> = [];
+  let skipCustomInstructions = true;
   const ask = async (model: string, timeoutMs: number, signal?: AbortSignal) => {
     const session = await client.createSession({
       model,
       workingDirectory: input.cwd,
+      enableConfigDiscovery: false,
+      extensionSources: NO_EXTENSION_SOURCES,
       // These requests can call no skill or MCP tool, so loading them only costs time and tokens.
       skills: { enabled: false },
       mcp: { disabledServers },
       state: { memory: { enabled: false } },
-      ...(input.skipInstructions === true
-        ? { instructions: { skipCustomInstructions: true } }
-        : {}),
+      instructions: { skipCustomInstructions },
       tools: { availableTools: input.investigate === true ? INVESTIGATION_TOOLS : [] },
       permissions: {
         onRequest: (request) =>
@@ -519,6 +606,9 @@ export async function generateCopilotText(
       if (discovered === undefined)
         throw new Error("Copilot MCP discovery timed out before background generation.");
       disabledServers = discovered;
+    }
+    if (input.skipInstructions !== true && input.isFolderTrusted !== undefined) {
+      skipCustomInstructions = !(await input.isFolderTrusted(input.cwd).catch(() => false));
     }
     if (utility !== undefined) {
       const stageTimeoutMs = utility.timeoutMs ?? DEFAULT_UTILITY_TIMEOUT_MS;
@@ -620,6 +710,8 @@ export function makeCopilotSdkClient(input: {
       env: { ...definedEnvironment(input.env ?? {}), COPILOT_MCP_APPS: "true" },
     }),
   });
+  const areFoldersTrusted = (paths: ReadonlyArray<string>) => probeFoldersTrusted(client, paths);
+  const copilotHome = resolveCopilotHomeDir(input.env);
   return {
     start: () => client.start(),
     connected: () => {
@@ -659,8 +751,13 @@ export function makeCopilotSdkClient(input: {
     serverCommands: async (all) =>
       (await client.rpc.commands.list(all === true ? { includeUnavailable: true } : undefined))
         .commands,
-    discoverSkills: async (cwd) =>
-      (await client.rpc.skills.discover({ projectPaths: [cwd] })).skills,
+    discoverSkills: async (cwd) => {
+      const trusted = await areFoldersTrusted([cwd]);
+      const { skills } = await client.rpc.skills.discover({ projectPaths: trusted ? [cwd] : [] });
+      return filterDiscoveredSkillsForTrust(skills, trusted, copilotHome);
+    },
+    areFoldersTrusted,
+    ...(copilotHome === undefined ? {} : { copilotHome }),
     listModels: () => client.rpc.models.list({}),
     savedSandbox: async () => {
       const saved = (await client.rpc.user.settings.get()).settings.sandbox;
@@ -680,10 +777,9 @@ export function makeCopilotSdkClient(input: {
       }
       return { ...policy, enabled };
     },
-    createSession: async (config) =>
-      wrapSession(await withoutImportedInstructions(await client.createSession(config))),
+    createSession: async (config) => finalizeSession(await client.createSession(config), config),
     resumeSession: async (sessionId, config) =>
-      wrapSession(await withoutImportedInstructions(await client.resumeSession(sessionId, config))),
+      finalizeSession(await client.resumeSession(sessionId, config), config),
     fork: async (sessionId, toEventId) =>
       (
         await client.rpc.sessions.fork({
@@ -713,6 +809,7 @@ export function makeCopilotSdkClient(input: {
         client,
         {
           ...generateInput,
+          isFolderTrusted: (cwd) => areFoldersTrusted([cwd]),
           mcpServers: async () =>
             (await client.rpc.mcp.discover({ workingDirectory: generateInput.cwd })).servers.map(
               (server) => server.name,

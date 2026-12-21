@@ -12,14 +12,17 @@ merge conflict in its files, and before porting something that touches it. Paths
   Copilot's own tool search defers them. T3 Code's `t3-code` server lists its own tools on demand,
   as upstream does for Copilot over ACP, so Copilot never defers that server. When Copilot still
   refuses a turn for its tool size, the error names the remedies.
-- **Threads load the user's Copilot config** (`enableConfigDiscovery` in `copilotSdkRuntime.ts`):
-  personal and project skills, Copilot-home hooks and custom agents. The SDK leaves discovery off
-  unless asked, so threads saw only built-in skills. The cost is a larger first request, growing
-  with what the user has installed. Copilot extensions stay off: T3 Code can neither show nor
-  approve them, and each one started delays the first token. Needs CLI 1.0.118 or later; Settings
-  warns below it. sensslen's `f93836f4a5` uses explicit skill folders and inline expansion
-  instead; keep ours, because explicit folders skip personal hooks and agents, and inline
-  expansion changes how ordinary messages are sent.
+- **Copilot config follows folder trust** (`copilotTrust.ts`, `copilotSdkClient.ts`,
+  `copilotSdkRuntime.ts`). A repository hook can approve a tool call on its own, and a project
+  custom agent can start its own MCP servers, so T3 Code checks Copilot CLI folder trust for every
+  workspace folder (including extra directories) before opening a session. Trusted workspaces keep
+  full config discovery (`enableConfigDiscovery`), which needs CLI 1.0.118 or later (Settings warns
+  below it). Untrusted workspaces and failed trust checks turn discovery off and load only personal
+  skills, agents, and hooks from `~/.copilot` (or `$COPILOT_HOME`) plus built-in skills; the
+  composer filters its `$` skill list to match. Copilot extensions stay off in all folders because
+  T3 Code can neither show nor approve them, and each one delays the first token. Unlike sensslen's
+  `f93836f4a5`, keep native `/name` skill invocation rather than expanding skills inline into
+  ordinary messages.
 - **An instruction file is sent once** (`importedInstructionSourceIds` in `copilotSdkClient.ts`).
   Copilot loads a folder's `AGENTS.md` and also the `CLAUDE.md` beside it with its `@AGENTS.md`
   import expanded, so threads in such a repository paid for it twice. A source whose whole text
@@ -34,8 +37,9 @@ merge conflict in its files, and before porting something that touches it. Paths
   cached for five minutes.
 - **Background requests are bare** (`generateCopilotText` in `copilotSdkClient.ts`). Titles,
   commit messages, branch names and pull request text start no hooks, skills, MCP servers or
-  memory, and a title skips instruction files. They call no tools; hooks ran twice per new thread,
-  and a slow MCP server held up the title.
+  memory. Custom instructions load only when Copilot CLI trusts the working folder, and titles
+  always skip them. They call no tools; hooks ran twice per new thread, and a slow MCP server held
+  up the title.
 - **A cost note on the Long context option** (`longContextCost` in `copilotSdkEvents.ts`) when
   Copilot's price past the default window is higher, so choosing Long is not a guess.
 - **Copilot's sandbox applies in threads** (`copilotSdkRuntime.ts`). Copilot leaves its saved
@@ -93,7 +97,8 @@ compatibility ranges are in `apps/server/src/provider/model-manifest.json`.
 
 Checked by `fork-update-sdk` and `fork-research` before proposing anything again.
 
-- A folder trust step before a project's hooks, skills and agents run.
+- An in-app folder trust prompt. Trust the folder in Copilot CLI to load repository configuration
+  in T3 Code.
 - VS Code's other behaviours: always deferring MCP tools, a built-in tool allow-list, defaulting
   to the long context. No problem seen that they would fix.
 - Keeping one Copilot CLI running for skill reads: a read takes under a second.

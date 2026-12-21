@@ -125,9 +125,12 @@ function makeScratchRepository() {
   return directory;
 }
 
-/** A Copilot home holding nothing but the fixture MCP server. */
-function makeCopilotHome(fixture: string) {
+function makeCopilotHome(fixture: string, trustedCwd: string) {
   const home = makeScratchFolder("t3-fork-live-home-");
+  NodeFS.writeFileSync(
+    NodePath.join(home, "config.json"),
+    JSON.stringify({ trusted_folders: [trustedCwd] }),
+  );
   NodeFS.writeFileSync(
     NodePath.join(home, "mcp-config.json"),
     JSON.stringify({
@@ -846,7 +849,7 @@ const checkSteer = Effect.fn("forkLive.checkSteer")(function* (cwd: string) {
 const checkMcpOnDemand = Effect.fn("forkLive.checkMcpOnDemand")(function* (cwd: string) {
   const name = "MCP tools on demand: smaller first request, and the tool is still found";
   if (mcpFixture === undefined) return report("SKIP", name, "FORK_MCP_FIXTURE is not set");
-  const home = makeCopilotHome(mcpFixture);
+  const home = makeCopilotHome(mcpFixture, cwd);
   const environment = { ...process.env, COPILOT_HOME: home };
   const status = yield* checkGitHubCopilotProviderStatus(
     yield* decodeSettings({ enabled: true, binaryPath: BINARY }),

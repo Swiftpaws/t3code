@@ -363,6 +363,7 @@ const probeClient = (overrides: Partial<CopilotSdkClient>) =>
   ({
     start: async () => undefined,
     authStatus: async () => ({ isAuthenticated: false }),
+    areFoldersTrusted: async () => false,
     stop: async () => undefined,
     forceStop: async () => undefined,
     ...overrides,

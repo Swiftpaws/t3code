@@ -79,8 +79,8 @@ with are marked **Default**.
 
 ## MCP tools and the context window
 
-Copilot loads the MCP servers from its own configuration into every T3 Code session. With
-**Load MCP tools on demand** on (the default, under Settings > Providers > GitHub Copilot), Copilot
+When Copilot CLI trusts every workspace folder, Copilot loads MCP servers from its own configuration.
+With **Load MCP tools on demand** on (the default, under Settings > Providers > GitHub Copilot), Copilot
 looks those tools up when it needs them, as its own apps do, and T3 Code's own tools load the
 same way. Turn it off if Copilot stops finding a tool; every tool definition is then sent with
 each request.
@@ -106,20 +106,30 @@ dashboard.
 T3 Code session instructions are appended via the Copilot SDK `systemMessage` hook rather than
 prepended to the first user message.
 
-Your own Copilot skills, custom agents and the hooks in your Copilot home (`~/.copilot/skills`,
-`~/.copilot/agents`, `~/.copilot/hooks`) load in T3 Code threads, as do a project's. So do GitHub's
-built-in MCP server and a project's `.mcp.json` when Copilot trusts the folder. Copilot extensions
-do not run in T3 Code.
+## Folder trust and skills
+
+T3 Code asks Copilot CLI whether it trusts each workspace folder before opening a session and does
+not show a trust prompt. Copilot uses full config discovery and enables repository hooks only when
+it trusts every workspace folder, including any extra directories. A loaded hook can approve tool
+calls on its own, even in Supervised mode.
+
+If any workspace folder is untrusted, Copilot turns off config discovery. It skips repository hooks,
+`.mcp.json`, project agents and their MCP servers, project skills, and repository instructions. In
+an untrusted project folder, the composer offers only built-in skills and personal skills from the
+Copilot home, hiding plugin skills and skills from `~/.agents/skills`. Personal skills, agents, and
+hooks still load from `~/.copilot/{skills,agents,hooks}` or the same directories under
+`$COPILOT_HOME`.
+
+With discovery off, Copilot also skips `~/.copilot/mcp-config.json` (or its `$COPILOT_HOME`
+equivalent), installed Copilot plugins, and the built-in GitHub MCP server. To load them in a new
+session, trust every workspace folder in Copilot CLI first. T3 Code's own MCP servers still load in
+untrusted folders. Copilot extensions do not run in T3 Code.
 
 Type `$` in the composer to pick a skill. Starting a message with a skill runs it; mentioned later
 in a message, the skill is left to the model to pick up. A skill named like one of Copilot's own
 commands, such as `review`, is not listed, because Copilot runs its command instead.
 After adding or editing a skill, send `/skills reload` in the open thread to refresh its skills.
 Copilot reports any loading errors or warnings in the thread.
-
-T3 Code does not ask whether you trust a project: its hooks, skills and agents run as soon as you
-start a thread there, even where the Copilot CLI would hold them back. A hook can approve tool
-calls on its own, including in Supervised mode, so open only projects you trust.
 
 ## Rewind, forks, compaction, and commands
 
@@ -151,6 +161,9 @@ are first asked of one of Copilot's free utility models, when your account has o
 you selected. If that model is unavailable, its answer is unusable, or it takes longer than **Free
 title time limit** (30 seconds unless you set another), the title falls back to your selected model
 and uses your quota.
+
+Background text generation uses custom instructions only when Copilot CLI trusts the working
+folder. Thread titles always skip them.
 
 Review guides need a provider that can investigate the checkout, such as Codex or Claude; T3 Code
 uses one of those even when Copilot is selected.

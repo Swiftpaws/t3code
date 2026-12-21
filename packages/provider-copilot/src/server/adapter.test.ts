@@ -200,6 +200,7 @@ function makeFakeSdkClient() {
     getQuota: async () => ({ quotaSnapshots: {} }),
     serverCommands: async () => [],
     discoverSkills: async () => [],
+    areFoldersTrusted: async () => false,
     savedSandbox: async () => undefined,
     listModels: async () => ({ models: [{ id: "model-a", name: "Model A" } as Model] }),
     createSession: async (config) => {

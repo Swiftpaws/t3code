@@ -1,6 +1,8 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- A loopback listener stands in for Copilot's own.
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- SDK config paths use the host's native separators.
+import * as NodePath from "node:path";
 
 import type {
   CopilotClient,
@@ -9,7 +11,7 @@ import type {
   PermissionRequest,
   SessionEvent,
 } from "@microsoft/copilot-sdk";
-import { assert, it, vi } from "@effect/vitest";
+import { assert, expect, it, vi } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -43,6 +45,24 @@ const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const event = (type: string, data: unknown = {}, agentId?: string) =>
   ({ type, data, ...(agentId === undefined ? {} : { agentId }) }) as unknown as SessionEvent;
 
+const copilotHome = NodePath.resolve("copilot-home");
+
+const untrustedConfig = {
+  enableConfigDiscovery: false,
+  hooks: { enableRepositoryHooks: false, directories: [NodePath.join(copilotHome, "hooks")] },
+  skills: { enabled: true, directories: [NodePath.join(copilotHome, "skills")] },
+  agents: { directories: [NodePath.join(copilotHome, "agents")] },
+  instructions: { skipCustomInstructions: true },
+};
+
+const trustedConfig = {
+  enableConfigDiscovery: true,
+  hooks: { enableRepositoryHooks: true, directories: [] },
+  instructions: { skipCustomInstructions: false },
+  skills: { enabled: true, directories: [] },
+  agents: { directories: [] },
+};
+
 function makeFakes() {
   const calls: Array<string> = [];
   const sent: Array<unknown> = [];
@@ -74,6 +94,7 @@ function makeFakes() {
   let todos: Awaited<ReturnType<CopilotSdkSession["todos"]>> = [];
   let savedSandbox: Awaited<ReturnType<CopilotSdkClient["savedSandbox"]>>;
   let sandbox = { enabled: false, sessionChoice: false };
+  const areFoldersTrusted = vi.fn<CopilotSdkClient["areFoldersTrusted"]>().mockResolvedValue(false);
   const makeSession = (sessionId: string): CopilotSdkSession => ({
     sessionId,
     on: (handler) => {
@@ -195,6 +216,7 @@ function makeFakes() {
     getQuota: async () => ({ quotaSnapshots: {} }),
     serverCommands: async () => [],
     discoverSkills: async () => [],
+    areFoldersTrusted,
     listModels: async () => {
       listModelsCalls += 1;
       return { models: [...models], ...(auto === undefined ? {} : { auto }) };
@@ -223,6 +245,7 @@ function makeFakes() {
   return {
     calls,
     client,
+    areFoldersTrusted,
     emit: (next: SessionEvent) => listener(next),
     startCalls: () => startCalls,
     listModelsCalls: () => listModelsCalls,
@@ -399,6 +422,116 @@ it.effect("times out an unresponsive CLI before a thread can hang on startup", (
   }).pipe(Effect.scoped),
 );
 
+it.effect.each([
+  { operation: "new", trusted: false, sessionId: "session-1" },
+  { operation: "new", trusted: true, sessionId: "session-1" },
+  { operation: "resume", trusted: false, sessionId: "resumed-session" },
+  { operation: "fork", trusted: true, sessionId: "session-2" },
+])(
+  "checks folder trust before opening ($operation, trusted=$trusted)",
+  ({ operation, trusted, sessionId }) =>
+    Effect.gen(function* () {
+      const fakes = makeFakes();
+      fakes.areFoldersTrusted.mockResolvedValue(trusted);
+      const client = { ...fakes.client, copilotHome };
+      const open = vi.spyOn(client, operation === "new" ? "createSession" : "resumeSession");
+      const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client });
+      const opened = yield* operation === "fork"
+        ? runtime.forkSession("source")
+        : operation === "resume"
+          ? runtime.resumeSession(sessionId)
+          : runtime.start();
+
+      assert.strictEqual(opened.sessionId, sessionId);
+      expect(fakes.areFoldersTrusted).toHaveBeenCalledExactlyOnceWith(["/repo"]);
+      expect(fakes.areFoldersTrusted).toHaveBeenCalledBefore(open);
+      expect(fakes.sessionConfig()).toMatchObject(trusted ? trustedConfig : untrustedConfig);
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(["rejection", "timeout"])(
+  "opens without repository config after a trust lookup %s",
+  (failure) =>
+    Effect.gen(function* () {
+      const fakes = makeFakes();
+      if (failure === "timeout") {
+        fakes.areFoldersTrusted.mockImplementation(() => new Promise<boolean>(() => undefined));
+      } else {
+        fakes.areFoldersTrusted.mockRejectedValue(new Error("RPC unavailable"));
+      }
+      const runtime = yield* makeCopilotSdkRuntime({
+        cwd: "/repo",
+        client: { ...fakes.client, copilotHome },
+      });
+      const opening = yield* runtime.start().pipe(Effect.forkChild);
+      if (failure === "timeout") yield* TestClock.adjust("60 seconds");
+
+      assert.strictEqual((yield* Fiber.join(opening)).sessionId, "session-1");
+      expect(fakes.areFoldersTrusted).toHaveBeenCalledExactlyOnceWith(["/repo"]);
+      expect(fakes.sessionConfig()).toMatchObject(untrustedConfig);
+    }).pipe(Effect.scoped),
+);
+
+it.effect("disables discovery for mixed trust without revoking additional directory access", () =>
+  Effect.gen(function* () {
+    const fakes = makeFakes();
+    const extraRoots = ["/shared"];
+    fakes.areFoldersTrusted.mockImplementation(async (paths) =>
+      paths.every((path) => path === "/repo"),
+    );
+    const runtime = yield* makeCopilotSdkRuntime({
+      cwd: "/repo",
+      extraRoots,
+      client: { ...fakes.client, copilotHome },
+    });
+
+    yield* runtime.start();
+
+    expect(fakes.areFoldersTrusted).toHaveBeenCalledExactlyOnceWith(["/repo", "/shared"]);
+    expect(fakes.sessionConfig()).toMatchObject({
+      ...untrustedConfig,
+      filesystem: { additionalDirectories: extraRoots },
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "keeps built-in skills enabled without personal config directories when no Copilot home is resolved",
+  () =>
+    Effect.gen(function* () {
+      const fakes = makeFakes();
+      const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
+      yield* runtime.start();
+
+      expect(fakes.sessionConfig()).toMatchObject({
+        enableConfigDiscovery: false,
+        hooks: { enableRepositoryHooks: false, directories: [] },
+        instructions: { skipCustomInstructions: true },
+        skills: { enabled: true, directories: [] },
+        agents: { directories: [] },
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "resets discovery options when the same session resumes after the folder is trusted",
+  () =>
+    Effect.gen(function* () {
+      const fakes = makeFakes();
+      const runtime = yield* makeCopilotSdkRuntime({
+        cwd: "/repo",
+        client: { ...fakes.client, copilotHome },
+      });
+      const { sessionId } = yield* runtime.start();
+      expect(fakes.sessionConfig()).toMatchObject(untrustedConfig);
+
+      fakes.areFoldersTrusted.mockResolvedValue(true);
+      yield* runtime.resumeSession(sessionId);
+
+      expect(fakes.sessionConfig()).toMatchObject(trustedConfig);
+    }).pipe(Effect.scoped),
+);
+
 it.effect("starts the client once across concurrent and subsequent session calls", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();
@@ -492,6 +625,7 @@ it.effect("prefers httpMcpServers when non-empty and preserves user stdio server
 
     yield* runtime.start();
 
+    assert.isFalse(fakes.sessionConfig().enableConfigDiscovery);
     assert.deepEqual(fakes.sessionConfig().mcp?.servers, {
       "t3-code": {
         type: "http",
@@ -510,7 +644,6 @@ it.effect("prefers httpMcpServers when non-empty and preserves user stdio server
 
     yield* runtime.newSession({ httpMcpServers: [], mcpServers: [] });
     assert.deepEqual(fakes.sessionConfig().mcp?.servers, {});
-    assert.equal(fakes.sessionConfig().enableConfigDiscovery, true);
   }).pipe(Effect.scoped),
 );
 
@@ -829,7 +962,7 @@ it.effect("appends T3 system instructions and exposes Fusion tier on auto/fusion
       mode: "append",
       content: "Follow T3 instructions.",
     });
-    assert.isTrue(fakes.sessionConfig().enableConfigDiscovery);
+    assert.deepEqual(fakes.sessionConfig().instructions, { skipCustomInstructions: true });
     assert.deepEqual(fakes.sessionConfig().filesystem, { additionalDirectories: ["/shared"] });
     assert.deepEqual(fakes.sessionConfig().extensionSources, {
       user: false,
@@ -1465,16 +1598,87 @@ it("keeps background text sessions bare, with read-only tools only for an invest
   assert.lengthOf(configs, 1);
   await generateCopilotText(client, { ...input, investigate: true, mcpServers: async () => [] });
 
+  for (const config of configs) {
+    assert.isFalse(config.enableConfigDiscovery);
+    assert.deepEqual(config.extensionSources, {
+      user: false,
+      project: false,
+      plugins: false,
+      session: false,
+    });
+  }
   assert.deepEqual(configs[0]?.tools?.availableTools, []);
   assert.deepEqual(configs[0]?.skills, { enabled: false });
   assert.deepEqual(configs[0]?.mcp, { disabledServers: ["mine"] });
   assert.deepEqual(configs[0]?.instructions, { skipCustomInstructions: true });
   assert.deepEqual(configs[1]?.mcp, { disabledServers: [] });
-  assert.isUndefined(configs[1]?.instructions);
   assert.deepEqual(configs[0]?.hooks, { enableRepositoryHooks: false, enableHostHooks: false });
   assert.deepEqual(configs[1]?.tools?.availableTools, ["view", "grep", "glob", "bash"]);
   assert.isDefined(configs[1]?.hooks?.handlers?.onPreToolUse);
 });
+
+it.each([
+  {
+    name: "skips trust lookup when skipInstructions is set",
+    skipInstructions: true,
+    trustCheck: vi.fn<(cwd: string) => Promise<boolean>>().mockResolvedValue(true),
+    expectedSkip: true,
+    expectedCalls: 0,
+  },
+  {
+    name: "skips instructions in an untrusted folder",
+    skipInstructions: false,
+    trustCheck: vi.fn<(cwd: string) => Promise<boolean>>().mockResolvedValue(false),
+    expectedSkip: true,
+    expectedCalls: 1,
+  },
+  {
+    name: "loads instructions in a trusted folder",
+    skipInstructions: false,
+    trustCheck: vi.fn<(cwd: string) => Promise<boolean>>().mockResolvedValue(true),
+    expectedSkip: false,
+    expectedCalls: 1,
+  },
+  {
+    name: "skips instructions when trust lookup fails",
+    skipInstructions: false,
+    trustCheck: vi
+      .fn<(cwd: string) => Promise<boolean>>()
+      .mockRejectedValue(new Error("trust unavailable")),
+    expectedSkip: true,
+    expectedCalls: 1,
+  },
+])(
+  "background text generation $name",
+  async ({ skipInstructions, trustCheck, expectedSkip, expectedCalls }) => {
+    let seenConfig: Parameters<CopilotClient["createSession"]>[0] | undefined;
+    const client = {
+      start: async () => undefined,
+      createSession: async (config: Parameters<CopilotClient["createSession"]>[0]) => {
+        seenConfig = config;
+        return {
+          sessionId: "text",
+          sendAndWait: async () => undefined,
+          disconnect: async () => undefined,
+        } as unknown as CopilotSession;
+      },
+      deleteSession: async () => undefined,
+      stop: async () => [],
+    };
+
+    await generateCopilotText(client, {
+      cwd: "/repo",
+      model: "m",
+      prompt: "p",
+      timeoutMs: 1,
+      skipInstructions,
+      isFolderTrusted: trustCheck,
+    });
+
+    expect(trustCheck).toHaveBeenCalledTimes(expectedCalls);
+    assert.deepEqual(seenConfig?.instructions, { skipCustomInstructions: expectedSkip });
+  },
+);
 
 it("answers background text on a utility model and falls back to the chosen model", async () => {
   const asked: Array<string | undefined> = [];

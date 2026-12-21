@@ -32,6 +32,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
   it.effect("reads the model's JSON reply and sends the selected model", () =>
     Effect.gen(function* () {
       let model: string | undefined;
+      let skipInstructions: boolean | undefined;
       let utility: ((reply: string) => Promise<boolean>) | undefined;
       const generation = makeGitHubCopilotTextGeneration({
         settings: freeTitleSettings,
@@ -42,9 +43,11 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
           ({
             generateText: async (input: {
               readonly model: string;
+              readonly skipInstructions?: boolean;
               readonly utility?: (reply: string) => Promise<boolean>;
             }) => {
               model = input.model;
+              skipInstructions = input.skipInstructions;
               utility = input.utility;
               return 'Here you go: {"title":"Fix the login flow"}';
             },
@@ -62,6 +65,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
 
       assert.strictEqual(result.title, "Fix the login flow");
       assert.strictEqual(model, "claude-haiku-4.5");
+      assert.isTrue(skipInstructions);
       assert.isTrue(yield* Effect.promise(() => utility!('{"title":"Fix it"}')));
       assert.isFalse(yield* Effect.promise(() => utility!("Sure, here is a title: Fix it")));
     }),
@@ -69,9 +73,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
 
   it.effect("gives a review guide read access and the investigation time limit", () =>
     Effect.gen(function* () {
-      let sent:
-        | { readonly investigate?: boolean; readonly utility?: unknown; readonly timeoutMs: number }
-        | undefined;
+      let sent: Parameters<CopilotSdkClient["generateText"]>[0] | undefined;
       const generation = makeGitHubCopilotTextGeneration({
         settings: posixSettings,
         environment: {},
@@ -104,6 +106,7 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
         .pipe(Effect.ignore, Effect.provideService(HostProcess.Platform, "darwin"));
 
       assert.isTrue(sent?.investigate);
+      assert.isFalse(sent?.skipInstructions);
       assert.isUndefined(sent?.utility);
       assert.strictEqual(sent?.timeoutMs, 900_000);
     }),

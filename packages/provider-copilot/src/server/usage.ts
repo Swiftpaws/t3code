@@ -15,6 +15,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import type { GitHubCopilotSettings } from "../settings.ts";
+import { resolveCopilotEnvHome } from "./copilotTrust.ts";
 
 const CumulativeModelTotals = Schema.Struct({
   uncachedInputTokens: Schema.Number,
@@ -212,10 +213,7 @@ export function resolveCopilotSessionStateDir(
   platform: NodeJS.Platform,
   path: Path.Path,
 ): string {
-  const envHome =
-    (platform === "win32" ? environment.USERPROFILE : undefined)?.trim() ||
-    environment.HOME?.trim() ||
-    hostHome;
+  const envHome = resolveCopilotEnvHome(environment, platform) ?? hostHome;
   // Copilot takes this path literally, without expanding `~`.
   if (environment.COPILOT_HOME) return path.resolve(environment.COPILOT_HOME, "session-state");
   const xdgStateHome = environment.XDG_STATE_HOME?.trim();
