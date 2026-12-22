@@ -3,7 +3,6 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { unknownRecord } from "@t3tools/provider-acp/server/clientPolicy";
-import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   parseTimestampMs,
   tokenCount,
@@ -218,11 +217,7 @@ export function resolveCopilotSessionStateDir(
     hostHome;
   // Copilot takes this path literally, without expanding `~`.
   if (environment.COPILOT_HOME) return path.resolve(environment.COPILOT_HOME, "session-state");
-  const xdgStateHome = environment.XDG_STATE_HOME?.trim();
-  const baseDir = xdgStateHome
-    ? path.join(expandHomePath(xdgStateHome, envHome), ".copilot")
-    : path.join(envHome, ".copilot");
-  return path.resolve(baseDir, "session-state");
+  return path.resolve(envHome, ".copilot", "session-state");
 }
 
 export const gitHubCopilotUsageReader: ProviderUsageReader<GitHubCopilotSettings, Path.Path> = {
