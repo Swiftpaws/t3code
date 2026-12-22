@@ -37,6 +37,8 @@ const nonEmptyString = (value: unknown) =>
 
 /** GitHub bills AI credits at $0.01 each, and Copilot reports a call's charge in billionths of one. */
 function reportedCostUsd(usage: Record<string, unknown>): number | null {
+  // Otherwise the number is a subtotal, or a zero that does not mean free. Older CLIs say nothing.
+  if ((usage.aiCreditsStatus ?? "complete") !== "complete") return null;
   const nanoCredits = unknownRecord(usage.copilotUsage)?.totalNanoAiu;
   return typeof nanoCredits === "number" && Number.isFinite(nanoCredits) && nanoCredits >= 0
     ? nanoCredits / 1e11
@@ -188,6 +190,7 @@ export const gitHubCopilotUsageFormat: TranscriptUsageFormat<CopilotScanStateTyp
       cacheWriteTokens: true,
       reasoningTokens: true,
       copilotUsage: { totalNanoAiu: true },
+      aiCreditsStatus: true,
       usage: true,
       modelMetrics: true,
       accountingSnapshot: { modelMetrics: true },

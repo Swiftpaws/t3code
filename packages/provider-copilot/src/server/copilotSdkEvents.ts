@@ -593,11 +593,14 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
         if (!isMainAgent(event)) return [];
         const { content, messageId, fusion } = event.data;
         const withdrawn = withdrawRetried();
+        const isShown = (streamedReplies.get(messageId) ?? []).some((id) =>
+          shownReplies.includes(id),
+        );
         // A retry can answer without streaming its text, and a Fusion phase streams only text that
         // is withheld. History brings its own copy.
         const unstreamed =
           content.trim() !== "" &&
-          ((retried && shownReplies.length === 0) ||
+          ((retried && !isShown) ||
             (fusion?.commitId !== undefined &&
               options.replay !== true &&
               !streamedReplies.has(messageId)));
@@ -795,7 +798,7 @@ const decodeTurnEndMeta = Schema.decodeUnknownOption(
   Schema.Struct({ [COPILOT_META_KEY]: Schema.Struct({ turnEndId: Schema.String }) }),
 );
 
-/** Names where a turn ended, for one that Copilot can follow with a reply no message asked for. */
+/** Tells a rewind where a turn is, when a reply no message asked for came before it or can follow. */
 export const copilotSdkTurnEnd = (turnEndId: string) =>
   ({
     sessionUpdate: "session_info_update",

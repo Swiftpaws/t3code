@@ -78,6 +78,28 @@ it("keeps a charge that came with no tokens", () => {
   );
 });
 
+it("takes no charge from a call Copilot could not price in full", () => {
+  const records = parseLines(
+    ["complete", "partial", "unavailable"].map((aiCreditsStatus) => ({
+      type: "session.usage_record",
+      id: aiCreditsStatus,
+      timestamp: "2026-12-01T08:01:00.000Z",
+      data: {
+        usage: {
+          model: "gpt-6.1-sol",
+          inputTokens: 10,
+          aiCreditsStatus,
+          copilotUsage: { totalNanoAiu: 1_500_000_000 },
+        },
+      },
+    })),
+  );
+  assert.deepEqual(
+    records.map((record) => record.reportedCostUsd),
+    [0.015, null, null],
+  );
+});
+
 it("emits deltas across cumulative session.shutdown entries when no per-call records exist", () => {
   const records = parseLines([
     {
