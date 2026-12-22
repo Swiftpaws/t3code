@@ -32,6 +32,11 @@ isolated dev state:
 - **Titles:** with Free thread titles on, a new thread gets a title from a utility model; an
   `auto`-only sign-in lists none.
 - **Custom model names** from Settings can be picked in a running thread.
+- **Model change while Copilot reacts to a finished command:** have Copilot leave a command running,
+  let it end, and pick another model before the follow-up is over. The follow-up finishes and the
+  next message uses the new model. Copilot can postpone such a change, which T3 Code reports as an
+  error.
+- **Copilot High and Max (Fusion):** the reply appears once, without the drafts Copilot throws away.
 
 ## 3. Acceptance, build and install
 
