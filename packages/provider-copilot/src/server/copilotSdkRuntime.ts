@@ -700,7 +700,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
             code: -32603,
             errorMessage: hint === undefined ? event.data.message : `${event.data.message} ${hint}`,
             method: "session/prompt",
-            data: { errorType: event.data.errorType, statusCode: event.data.statusCode },
+            data: {
+              errorType: event.data.errorType,
+              errorCode: event.data.errorCode,
+              statusCode: event.data.statusCode,
+            },
           }),
         ),
       );
@@ -974,14 +978,22 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     );
   };
 
-  const errorHint = (error: { readonly message: string }) => {
+  const errorHint = (error: { readonly message: string; readonly errorCode?: string }) => {
+    if (error.errorCode === "request_too_large") {
+      return "To continue, start a new thread, or go back to before large images or files were added.";
+    }
     // Copilot can save an on-demand tool call without its namespace, and GPT models then refuse
     // every later request in the conversation (github/copilot-cli#5400).
     if (error.message.includes("Missing namespace for function_call")) {
       return "To continue, switch this thread to a Claude model, or start a new thread.";
     }
     // Copilot refuses a turn whose instructions and tool definitions alone exceed the window.
-    if (!error.message.includes("static system messages")) return undefined;
+    if (
+      error.errorCode !== "static_context_blocked" &&
+      !error.message.includes("static system messages")
+    ) {
+      return undefined;
+    }
     const longContext = copilotContextTiers(models.find((model) => model.id === modelId)).some(
       (tier) => tier.id === "long_context",
     );

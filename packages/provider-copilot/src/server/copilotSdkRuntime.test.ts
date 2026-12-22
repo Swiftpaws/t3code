@@ -1351,7 +1351,11 @@ it.effect("says how to fix a turn whose instructions and tools outgrow the conte
       ],
       undefined,
     );
-    const failWith = Effect.fnUntraced(function* (deferMcpTools: boolean, longContext: boolean) {
+    const failWith = Effect.fnUntraced(function* (
+      deferMcpTools: boolean,
+      longContext: boolean,
+      error: { errorCode?: string; message: string } = { message: STATIC_CONTEXT_ERROR },
+    ) {
       const runtime = yield* makeCopilotSdkRuntime({
         cwd: "/repo",
         client: fakes.client,
@@ -1360,9 +1364,7 @@ it.effect("says how to fix a turn whose instructions and tools outgrow the conte
       const prompt = yield* startPrompt(runtime);
       assert.strictEqual(fakes.sessionConfig().tools?.search?.enabled, deferMcpTools);
       if (longContext) yield* runtime.setConfigOption("context_tier", "long_context");
-      fakes.emit(
-        event("session.error", { errorType: "context_limit", message: STATIC_CONTEXT_ERROR }),
-      );
+      fakes.emit(event("session.error", { errorType: "context_limit", ...error }));
       const failure = yield* Fiber.join(prompt).pipe(Effect.flip);
       return isAcpRequestError(failure) ? failure.errorMessage : "";
     });
@@ -1374,6 +1376,15 @@ it.effect("says how to fix a turn whose instructions and tools outgrow the conte
     assert.strictEqual(
       yield* failWith(true, true),
       `${STATIC_CONTEXT_ERROR} To fix this, remove MCP servers you do not use from Copilot's configuration.`,
+    );
+    // Copilot's wording can change; its code does not.
+    assert.include(
+      yield* failWith(true, true, { errorCode: "static_context_blocked", message: "Too long." }),
+      "Too long. To fix this,",
+    );
+    assert.include(
+      yield* failWith(true, true, { errorCode: "request_too_large", message: "Too big." }),
+      "Too big. To continue, start a new thread",
     );
   }).pipe(Effect.scoped),
 );
