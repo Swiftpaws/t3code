@@ -1,6 +1,10 @@
 import { assert, it } from "@effect/vitest";
 
-import { importedInstructionSourceIds, normalizeMcpAppTool } from "./copilotSdkClient.ts";
+import {
+  copilotShellDescendants,
+  importedInstructionSourceIds,
+  normalizeMcpAppTool,
+} from "./copilotSdkClient.ts";
 
 const WEATHER_TOOL = {
   name: "forecast",
@@ -41,4 +45,20 @@ it("drops an instruction source that another one already imports whole", () => {
     },
   ];
   assert.deepEqual(importedInstructionSourceIds(sources), ["model-agents-md"]);
+});
+
+// regression: Stop could end a program whose dead parent had the number a command's shell got later
+it("ends only what a command's shell started, not an older program with the same parent number", () => {
+  const at = (seconds: number) => Date.parse("2026-01-01T00:00:00Z") + seconds * 1000;
+  const processes = [
+    { pid: 11, parentPid: 10, createdAtMs: at(1) },
+    { pid: 12, parentPid: 11, createdAtMs: at(2) },
+    { pid: 13, parentPid: 12, createdAtMs: at(-600) },
+    { pid: 20, parentPid: 10, createdAtMs: at(-600) },
+    { pid: 21, parentPid: 20, createdAtMs: at(3) },
+    { pid: 30, parentPid: 1, createdAtMs: at(1) },
+  ];
+  const shell = { pid: 10, startedAt: "2026-01-01T00:00:00Z" };
+  assert.deepEqual(copilotShellDescendants(processes, [shell]), [11, 12]);
+  assert.deepEqual(copilotShellDescendants(processes, [{ pid: 10, startedAt: "" }]), []);
 });

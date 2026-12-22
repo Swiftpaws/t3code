@@ -768,6 +768,8 @@ export interface AcpAdapterFlavor {
     sessionId: string,
     nativeTurnId: string,
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  /** Whether this failure must stop the rewind, before it restores any files. */
+  readonly refusesRollback?: (error: EffectAcpErrors.AcpError) => boolean;
   /** Stops one background task while the turn that started it keeps running. */
   readonly stopBackgroundTask?: (
     runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
@@ -14955,10 +14957,18 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     }).pipe(
                       Effect.as(true),
                       Effect.catch((error) =>
-                        Effect.logWarning("ACP session rewind failed; starting afresh", {
-                          driver,
-                          reason: error._tag,
-                        }).pipe(Effect.as(false)),
+                        error._tag !== "ProviderAdapterProtocolError" &&
+                        flavor.refusesRollback?.(error) === true
+                          ? Effect.fail(
+                              new ProviderAdapter.ProviderAdapterProtocolError({
+                                driver,
+                                detail: error.message,
+                              }),
+                            )
+                          : Effect.logWarning("ACP session rewind failed; starting afresh", {
+                              driver,
+                              reason: error._tag,
+                            }).pipe(Effect.as(false)),
                       ),
                     );
                     if (rewound) {

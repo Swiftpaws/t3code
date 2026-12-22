@@ -194,6 +194,7 @@ function makeFakeSdkClient() {
     cancelTaskById: async (id) => {
       calls.push(`cancel-task:${id}`);
       tasks = tasks.filter((task) => task.id !== id);
+      return true;
     },
   };
 
@@ -965,7 +966,7 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
         assert.strictEqual(offers[0]?.notification?.summary, 'Command "Build" finished (exit 0)');
         yield* start("", true);
         assert.strictEqual((yield* finish).status, "failed");
-        assert.include(listed, "run b");
+        assert.deepEqual(listed, ["run b", "run c"]);
 
         fake.runShells("c");
         fake.emit(ended("b"));

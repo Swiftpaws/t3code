@@ -186,7 +186,8 @@ export interface CopilotSdkSession {
   readonly cancelTask: (toolCallId: string) => Promise<boolean>;
   /** The session's commands and agents, finished ones included. */
   readonly tasks: () => Promise<ReadonlyArray<CopilotSdkTask>>;
-  readonly cancelTaskById: (id: string) => Promise<unknown>;
+  /** False when Copilot did not end it, also because it had already ended. */
+  readonly cancelTaskById: (id: string) => Promise<boolean>;
   /** Absent when the session has no server of this name. */
   readonly mcpServerStatus: (server: string) => Promise<string | undefined>;
   /** The page to approve on; absent when saved credentials already connected the server. */
@@ -429,7 +430,7 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
       return (await session.rpc.tasks.cancel({ id: task.id })).cancelled;
     },
     tasks: async () => (await session.rpc.tasks.list()).tasks,
-    cancelTaskById: (id) => session.rpc.tasks.cancel({ id }),
+    cancelTaskById: async (id) => (await session.rpc.tasks.cancel({ id })).cancelled,
   } satisfies CopilotSdkSession;
 }
 
@@ -615,32 +616,84 @@ export const copilotLaunchCommand = Effect.fnUntraced(function* (command: string
     : command;
 });
 
+export interface CopilotShellProcess {
+  readonly pid: number;
+  /** When Copilot started it, as it reports the time. */
+  readonly startedAt: string;
+}
+
+interface WindowsProcess {
+  readonly pid: number;
+  readonly parentPid: number;
+  readonly createdAtMs: number;
+}
+
+/** Copilot can note a shell's start slightly after Windows does. */
+const SHELL_START_TOLERANCE_MS = 2_000;
+
+/**
+ * What these shells started, and what that started. Windows gives a dead process's number to a new
+ * one, so a process older than its supposed parent belongs to something else.
+ */
+export function copilotShellDescendants(
+  processes: ReadonlyArray<WindowsProcess>,
+  shells: ReadonlyArray<CopilotShellProcess>,
+): ReadonlyArray<number> {
+  const startedAtMs = new Map<number, number>();
+  for (const { pid, startedAt } of shells) {
+    const started = Date.parse(startedAt);
+    if (Number.isFinite(started)) startedAtMs.set(pid, started - SHELL_START_TOLERANCE_MS);
+  }
+  const found: Array<number> = [];
+  // Oldest first, so a parent is always known before its children.
+  for (const next of processes.toSorted((a, b) => a.createdAtMs - b.createdAtMs)) {
+    const parentStarted = startedAtMs.get(next.parentPid);
+    if (parentStarted === undefined || next.createdAtMs < parentStarted) continue;
+    if (startedAtMs.has(next.pid)) continue;
+    startedAtMs.set(next.pid, next.createdAtMs);
+    found.push(next.pid);
+  }
+  return found;
+}
+
+const LIST_WINDOWS_PROCESSES =
+  'Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | Where-Object CreationDate | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$(([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds())" }';
+
 /**
  * On Windows Copilot ends only a command's shell, so a dev server that shell started runs on. Such a
  * process still names the shell as its parent after the shell has gone.
  */
 export const endCopilotShellChildren = Effect.fnUntraced(
-  function* (shells: ReadonlyArray<number>) {
+  function* (shells: ReadonlyArray<CopilotShellProcess>) {
     if ((yield* HostProcess.Platform) !== "win32") return;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const env = yield* HostProcess.Environment;
-    const children = shells.map((pid) => `ParentProcessId=${pid}`).join(" OR ");
-    const taskkill = windowsSystem32Path(env, "taskkill.exe");
-    const child = yield* spawner.spawn(
+    const listed = yield* spawner.string(
       ChildProcess.make(
         windowsPowerShellPath(env),
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `Get-CimInstance Win32_Process -Filter '${children}' | ForEach-Object { & '${taskkill}' /PID $_.ProcessId /T /F }`,
-        ],
+        ["-NoProfile", "-NonInteractive", "-Command", LIST_WINDOWS_PROCESSES],
+        { stdin: "ignore", stderr: "ignore" },
+      ),
+    );
+    const processes = listed.split(/\r?\n/).flatMap((line) => {
+      const [pid, parentPid, createdAtMs] = line.split("|").map(Number);
+      return pid === undefined || parentPid === undefined || createdAtMs === undefined
+        ? []
+        : [{ pid, parentPid, createdAtMs }];
+    });
+    const left = copilotShellDescendants(processes, shells);
+    if (left.length === 0) return;
+    const taskkill = yield* spawner.spawn(
+      ChildProcess.make(
+        windowsSystem32Path(env, "taskkill.exe"),
+        ["/F", ...left.flatMap((pid) => ["/PID", String(pid)])],
         { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
       ),
     );
-    yield* child.exitCode;
+    yield* taskkill.exitCode;
   },
-  (effect) => effect.pipe(Effect.scoped, Effect.timeout("10 seconds"), Effect.ignore),
+  // With Copilot's own limits on Stop, this stays inside the 15 seconds the server gives it.
+  (effect) => effect.pipe(Effect.scoped, Effect.timeout("6 seconds"), Effect.ignore),
 );
 
 export function resolveQuotaResetDate(input: {

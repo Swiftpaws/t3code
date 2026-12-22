@@ -67,6 +67,7 @@ import {
   copilotSdkMcpAppControls,
   copilotSdkSteering,
   followCopilotSdkReaction,
+  isCopilotRewindBlocked,
   isCopilotSdkDisconnected,
   makeCopilotSdkRuntime,
   type CopilotSdkRuntimeOptions,
@@ -282,6 +283,7 @@ function makeFlavor(
     mcpApps: makeCopilotSdkMcpApps,
     mcpSignIn: { make: makeCopilotMcpSignIn, noticeServer: copilotSdkMcpSignInServer },
     rollbackSession: rollbackCopilotSdkSession,
+    refusesRollback: isCopilotRewindBlocked,
     sessionCarriesPullRequestLinking: copilotSdkCarriesSystemInstructions,
     sessionCarriesT3Instructions: copilotSdkCarriesSystemInstructions,
     rewriteUserText: (text, turnInput) =>

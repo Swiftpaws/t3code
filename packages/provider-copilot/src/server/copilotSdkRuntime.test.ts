@@ -42,6 +42,7 @@ import {
 import {
   copilotSdkSteering,
   followCopilotSdkReaction,
+  isCopilotRewindBlocked,
   makeCopilotSdkRuntime,
   reportCopilotSdkCommands,
   rollbackCopilotSdkSession,
@@ -64,6 +65,17 @@ const runningShell = (id: string) =>
     pid: id.charCodeAt(0),
     startedAt: "2026-01-01T00:00:00Z",
   }) satisfies Awaited<ReturnType<CopilotSdkSession["tasks"]>>[number];
+
+const RUNNING_AGENT = {
+  type: "agent",
+  id: "agent-1",
+  toolCallId: "agent-1",
+  description: "Explore",
+  agentType: "explore",
+  prompt: "Explore",
+  status: "running",
+  startedAt: "2026-01-01T00:00:00Z",
+} satisfies Awaited<ReturnType<CopilotSdkSession["tasks"]>>[number];
 
 function makeFakes() {
   const calls: Array<string> = [];
@@ -99,6 +111,9 @@ function makeFakes() {
   let tasks: Awaited<ReturnType<CopilotSdkSession["tasks"]>> = [];
   let tasksGate: { entered: () => void; released: Promise<void> } | undefined;
   let tasksFail = false;
+  let tasksHang = false;
+  let refusesCancel = false;
+  let abortFailure: Error | undefined;
   let unreadPrompt: string | undefined;
   const makeSession = (sessionId: string): CopilotSdkSession => ({
     sessionId,
@@ -114,13 +129,17 @@ function makeFakes() {
       }
       calls.push(mode === undefined ? `send:${prompt}` : `send:${prompt}:${mode}`);
       if (prompt !== unreadPrompt) {
-        listener(event("user.message", { messageId: `message:${prompt}` }));
+        listener({
+          ...event("user.message", { messageId: `message:${prompt}` }),
+          id: `asked:${prompt}`,
+        } as SessionEvent);
       }
       if (attachments !== undefined) sent.push(attachments);
       return `message:${prompt}`;
     },
     abort: async () => {
       calls.push("abort");
+      if (abortFailure !== undefined) throw abortFailure;
     },
     currentModel: async () => ({
       modelId: currentModelId,
@@ -211,12 +230,16 @@ function makeFakes() {
     tasks: async () => {
       tasksGate?.entered();
       await tasksGate?.released;
+      if (tasksHang) await new Promise(() => undefined);
       if (tasksFail) throw new Error("no tasks");
       return tasks;
     },
     cancelTaskById: async (id) => {
       calls.push(`cancel-task:${id}`);
+      if (tasksHang) await new Promise(() => undefined);
+      if (refusesCancel) return false;
       tasks = tasks.filter((task) => task.id !== id);
+      return true;
     },
   });
   const client: CopilotSdkClient = {
@@ -292,6 +315,18 @@ function makeFakes() {
     },
     failTasks: () => {
       tasksFail = true;
+    },
+    hangTasks: (hangs: boolean) => {
+      tasksHang = hangs;
+    },
+    refuseCancel: () => {
+      refusesCancel = true;
+    },
+    failAbort: (error: Error) => {
+      abortFailure = error;
+    },
+    runAgent: () => {
+      tasks = [...tasks, RUNNING_AGENT];
     },
     holdTasks: () => {
       const entered = Promise.withResolvers<void>();
@@ -1341,7 +1376,49 @@ it.effect("shows a reaction before sending a message written as the command ende
     assert.strictEqual((yield* Fiber.join(blue)).usage?.totalTokens, 18);
     assert.deepEqual(t.offers, []);
     assert.deepEqual(
-      t.shown.filter((text) => !text.startsWith("end:")),
+      t.shown.filter((text) => !/^(end|asked):/.test(text)),
+      ["STARTED", "A DONE", "BLUE"],
+    );
+  }).pipe(Effect.scoped),
+);
+
+// regression: the turn kept the reaction's end as its own, so a rewind to it cut the message
+it.effect("rewinds to the message, not to the reaction shown before it", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    yield* t.leaveRunning("a");
+    t.fakes.runShells();
+    const blue = yield* t.prompt("BLUE").pipe(Effect.forkChild);
+    t.fakes.emit(commandEnded("a"));
+    t.say("A DONE");
+    t.fakes.emit(event("session.idle"));
+    yield* Effect.promise(() => vi.waitFor(() => assert.include(t.fakes.calls, "send:BLUE")));
+    t.say("BLUE");
+    t.fakes.emit(event("session.idle"));
+    yield* Fiber.join(blue);
+    assert.deepEqual(t.shown.slice(2), ["A DONE", "end:A DONE", "asked:BLUE", "BLUE"]);
+  }).pipe(Effect.scoped),
+);
+
+// regression: the message took the place of a reaction nobody had shown, and every event waited
+it.effect("shows a reaction that starts while a message is being prepared", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    yield* t.leaveRunning("a");
+    const gate = t.fakes.holdPermissionChecks();
+    const blue = yield* t.prompt("BLUE").pipe(Effect.forkChild);
+    yield* Effect.promise(() => gate.entered);
+    t.fakes.runShells();
+    t.fakes.emit(commandEnded("a"));
+    t.say("A DONE");
+    t.fakes.emit(event("session.idle"));
+    gate.release();
+    yield* Effect.promise(() => vi.waitFor(() => assert.include(t.fakes.calls, "send:BLUE")));
+    t.say("BLUE");
+    t.fakes.emit(event("session.idle"));
+    assert.strictEqual((yield* Fiber.join(blue)).stopReason, "end_turn");
+    assert.deepEqual(
+      t.shown.filter((text) => !/^(end|asked):/.test(text)),
       ["STARTED", "A DONE", "BLUE"],
     );
   }).pipe(Effect.scoped),
@@ -1367,44 +1444,70 @@ it.effect("sends a waiting message after three seconds and says when a command o
   }).pipe(Effect.scoped),
 );
 
-it.effect.each(["agent", "autopilot", "unread steer", "no task list"] as const)(
-  "keeps a turn open past its reply: %s",
-  (reason) =>
-    Effect.gen(function* () {
-      const t = yield* openWithCommands();
-      const prompt = yield* startPrompt(t.runtime);
-      t.fakes.runShells("a");
-      if (reason === "agent") t.fakes.emit(event("subagent.started", { toolCallId: "agent-1" }));
-      if (reason === "autopilot") t.fakes.setMode("autopilot");
-      if (reason === "unread steer") {
-        t.fakes.leaveUnread("also");
-        yield* copilotSdkSteering.send(t.runtime, "session-1", "also", []);
-      }
-      if (reason === "no task list") t.fakes.failTasks();
-      t.say("STARTED");
-      yield* TestClock.adjust("1 second");
-      yield* Effect.promise(() => vi.waitFor(() => assert.include(t.shown, "STARTED")));
-      assert.isUndefined(prompt.pollUnsafe());
-      t.fakes.emit(event("session.idle"));
-      assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
-    }).pipe(Effect.scoped),
-);
-
-it.effect("gives a command that ends as the turn closes a turn of its own", () =>
+it.effect.each([
+  "background agent",
+  "older agent",
+  "autopilot",
+  "unread steer",
+  "no task list",
+] as const)("keeps a turn open past its reply: %s", (reason) =>
   Effect.gen(function* () {
     const t = yield* openWithCommands();
     const prompt = yield* startPrompt(t.runtime);
-    t.fakes.runShells("a", "b");
+    t.fakes.runShells("a");
+    if (reason === "background agent") {
+      t.fakes.emit(
+        event("subagent.started", { toolCallId: "agent-1", executionMode: "background" }),
+      );
+    }
+    if (reason === "older agent") t.fakes.runAgent();
+    if (reason === "autopilot") t.fakes.setMode("autopilot");
+    if (reason === "unread steer") {
+      t.fakes.leaveUnread("also");
+      yield* copilotSdkSteering.send(t.runtime, "session-1", "also", []);
+    }
+    if (reason === "no task list") t.fakes.failTasks();
+    t.say("STARTED");
+    yield* TestClock.adjust("1 second");
+    yield* Effect.promise(() => vi.waitFor(() => assert.include(t.shown, "STARTED")));
+    assert.isUndefined(prompt.pollUnsafe());
+    t.fakes.emit(event("session.idle"));
+    assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ends a turn whose agent has finished while an older command runs", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    yield* t.leaveRunning("a");
+    const prompt = yield* startPrompt(t.runtime);
+    t.fakes.emit(event("subagent.started", { toolCallId: "agent-1", executionMode: "sync" }));
+    t.fakes.emit(event("subagent.completed", { toolCallId: "agent-1" }));
+    t.say("EXPLORED");
+    assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("gives every command that ends as a turn closes a turn of its own", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    const prompt = yield* startPrompt(t.runtime);
+    t.fakes.runShells("a", "b", "c");
     const list = t.fakes.holdTasks();
     t.say("STARTED");
     yield* Effect.promise(() => list.entered);
     t.fakes.emit(commandEnded("a"));
     t.say("A DONE");
+    t.fakes.emit(commandEnded("b"));
+    t.say("B DONE");
     list.release();
     yield* Fiber.join(prompt);
     assert.deepEqual(t.shown, ["STARTED", "end:STARTED"]);
     yield* t.follow;
     assert.deepEqual(t.shown.slice(2), ["A DONE", "end:A DONE"]);
+    yield* t.follow;
+    assert.deepEqual(t.shown.slice(4), ["B DONE", "end:B DONE"]);
+    assert.deepEqual(t.offers, ["Run a: completed", "Run b: completed"]);
   }).pipe(Effect.scoped),
 );
 
@@ -1412,7 +1515,8 @@ it.effect("Stop ends the wait, the reaction and every command", () =>
   Effect.gen(function* () {
     const ended: Array<ReadonlyArray<number>> = [];
     const t = yield* openWithCommands({
-      endShellChildren: (shells) => Effect.sync(() => void ended.push(shells)),
+      endShellChildren: (shells) =>
+        Effect.sync(() => void ended.push(shells.map(({ pid }) => pid))),
     });
     yield* t.leaveRunning("a", "b");
     t.fakes.runShells("b");
@@ -1435,22 +1539,68 @@ it.effect("Stop ends the wait, the reaction and every command", () =>
     assert.strictEqual((yield* Fiber.join(followed)).stopReason, "cancelled");
     assert.include(t.fakes.calls, "cancel-task:d");
     assert.deepEqual(ended, [["b".charCodeAt(0)], ["d".charCodeAt(0)]]);
+
+    yield* t.leaveRunning("e");
+    t.fakes.failAbort(new Error("abort failed"));
+    assert.include(String(yield* Effect.flip(t.runtime.cancel)), "abort failed");
+    assert.include(t.fakes.calls, "cancel-task:e");
   }).pipe(Effect.scoped),
 );
 
-it.effect("fails a follow-up on Copilot's error, but not the message that waited for it", () =>
+it.effect("finishes Stop within the server's 15 seconds when nothing answers", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands({ endShellChildren: () => Effect.sleep("6 seconds") });
+    yield* t.leaveRunning("a");
+    t.fakes.hangTasks(true);
+    const stop = yield* t.runtime.cancel.pipe(Effect.forkChild({ startImmediately: true }));
+    // One second at a time, because each step sets its own limit once the one before it is over.
+    yield* TestClock.adjust("1 second").pipe(Effect.repeat({ times: 13 }));
+    const stopped = stop.pollUnsafe();
+    const running = t.running();
+    t.fakes.hangTasks(false);
+    t.fakes.runShells();
+    assert.isDefined(stopped);
+    // Nothing confirmed that the command ended.
+    assert.deepEqual(running, ["run a"]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ends what still runs when T3 Code closes during a reply", () =>
+  Effect.gen(function* () {
+    const ended: Array<number> = [];
+    const calls = yield* Effect.gen(function* () {
+      const t = yield* openWithCommands({
+        endShellChildren: (shells) =>
+          Effect.sync(() => void ended.push(...shells.map(({ pid }) => pid))),
+      });
+      yield* startPrompt(t.runtime);
+      t.fakes.runShells("a");
+      return t.fakes.calls;
+    }).pipe(Effect.scoped);
+    assert.include(calls, "cancel-task:a");
+    assert.deepEqual(ended, ["a".charCodeAt(0)]);
+  }),
+);
+
+const failed = event("session.error", { errorType: "query", message: "Rate limited" });
+const blocked = event("session.warning", { warningType: "policy_blocked", message: "Blocked" });
+
+it.effect.each([
+  ["error", failed],
+  ["policy", blocked],
+] as const)("fails a follow-up, but not the message that waited for it: %s", ([, failure]) =>
   Effect.gen(function* () {
     const t = yield* openWithCommands();
-    const failed = event("session.error", { errorType: "query", message: "Rate limited" });
     yield* t.leaveRunning("a", "b", "c");
     t.fakes.runShells("b", "c");
     t.fakes.emit(commandEnded("a"));
     t.fakes.emit(failed);
     assert.include(String(yield* Effect.flip(t.follow)), "Rate limited");
+    assert.deepEqual(t.running(), ["run b", "run c"]);
 
     t.fakes.runShells("c");
     t.fakes.emit(commandEnded("b"));
-    t.fakes.emit(failed);
+    t.fakes.emit(failure);
     const blue = yield* t.prompt("BLUE").pipe(Effect.forkChild);
     yield* Effect.promise(() => vi.waitFor(() => assert.include(t.fakes.calls, "send:BLUE")));
     t.say("BLUE");
@@ -1459,13 +1609,78 @@ it.effect("fails a follow-up on Copilot's error, but not the message that waited
   }).pipe(Effect.scoped),
 );
 
-it.effect("notices a lost connection while only commands run", () =>
+it.effect("lists the commands of a turn that failed, or that Autopilot left", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    const prompt = yield* startPrompt(t.runtime);
+    t.fakes.runShells("a");
+    t.fakes.emit(failed);
+    yield* Effect.flip(Fiber.join(prompt));
+    assert.deepEqual(t.running(), ["run a"]);
+
+    const autopilot = yield* startPrompt(t.runtime);
+    t.fakes.emit(
+      event("session.autopilot_stopped", { reason: "task_complete", requestId: "message:go" }),
+    );
+    yield* Fiber.join(autopilot);
+    assert.deepEqual(t.running(), ["run a"]);
+    // Copilot does not react to this one, so only the list says that it ended.
+    t.fakes.runShells();
+    yield* Effect.promise(() => vi.waitFor(() => assert.deepEqual(t.running(), [])));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("does not ask what Copilot settled before a turn could show it", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    let asked = 0;
+    yield* t.runtime.handleRequestPermission(() =>
+      Effect.sync(() => {
+        asked += 1;
+        return { outcome: { outcome: "selected" as const, optionId: "allow_once" } };
+      }),
+    );
+    yield* t.leaveRunning("a");
+    t.fakes.runShells();
+    t.fakes.emit(commandEnded("a"));
+    const approval = t.fakes.sessionConfig().permissions!.onRequest!(
+      { kind: "shell", toolCallId: "tool-1" } as PermissionRequest,
+      { sessionId: "session-1", requestId: "request-1" },
+    );
+    t.fakes.emit(event("permission.completed", { requestId: "request-1" }));
+    const followed = yield* t.follow.pipe(Effect.forkChild);
+    assert.strictEqual((yield* Effect.promise(async () => approval)).kind, "reject");
+    assert.strictEqual(asked, 0);
+    t.say("DONE");
+    t.fakes.emit(event("session.idle"));
+    yield* Fiber.join(followed);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("holds a message when the task list cannot say whether a command ended", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    yield* t.leaveRunning("a");
+    t.fakes.failTasks();
+    t.fakes.runShells();
+    const blue = yield* t.prompt("BLUE").pipe(Effect.forkChild);
+    yield* TestClock.adjust("2 seconds");
+    assert.notInclude(t.fakes.calls, "send:BLUE");
+    yield* TestClock.adjust("1 second");
+    yield* Effect.promise(() => vi.waitFor(() => assert.include(t.fakes.calls, "send:BLUE")));
+    yield* Fiber.interrupt(blue);
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each([false, true])("notices a lost connection between turns, reaction: %s", (reacts) =>
   Effect.gen(function* () {
     const lost = yield* Deferred.make<string>();
     const t = yield* openWithCommands({
       onTermination: (error) => Deferred.succeed(lost, error.message).pipe(Effect.asVoid),
     });
-    yield* t.leaveRunning("a");
+    yield* t.leaveRunning("a", "b");
+    t.fakes.runShells("b");
+    if (reacts) t.fakes.emit(commandEnded("a"));
     t.fakes.failPing(new Error("connection closed"));
     yield* TestClock.adjust("10 seconds");
     assert.include(yield* Deferred.await(lost), "connection closed");
@@ -1490,6 +1705,19 @@ it.effect("rewinds to before a reaction, after stopping what still runs", () =>
       "truncate:a-ended",
     ]);
     assert.deepEqual(t.running(), []);
+
+    // Files are restored after this, so nothing may still write to them.
+    yield* t.leaveRunning("b");
+    t.fakes.refuseCancel();
+    const refused = yield* Effect.flip(
+      rollbackCopilotSdkSession(t.runtime, "session-1", "end:STARTED"),
+    );
+    assert.isTrue(isCopilotRewindBlocked(refused));
+    assert.deepEqual(t.running(), ["run b"]);
+    assert.lengthOf(
+      t.fakes.calls.filter((call) => call.startsWith("truncate:")),
+      1,
+    );
   }).pipe(Effect.scoped),
 );
 
