@@ -230,8 +230,10 @@ function makeFakes() {
       return toolCallId === "task-1";
     },
     tasks: async () => {
-      tasksGate?.entered();
-      await tasksGate?.released;
+      const gate = tasksGate;
+      tasksGate = undefined;
+      gate?.entered();
+      await gate?.released;
       if (tasksHang) await new Promise(() => undefined);
       if (tasksFail) throw new Error("no tasks");
       return tasks;
@@ -1577,21 +1579,27 @@ it.effect("finishes Stop within the server's 15 seconds when nothing answers", (
   }).pipe(Effect.scoped),
 );
 
-it.effect("ends what still runs when T3 Code closes during a reply", () =>
-  Effect.gen(function* () {
-    const ended: Array<number> = [];
-    const calls = yield* Effect.gen(function* () {
-      const t = yield* openWithCommands({
-        endShells: (shells) => Effect.sync(() => void ended.push(...shells.map(({ pid }) => pid))),
-      });
-      yield* startPrompt(t.runtime);
-      t.fakes.runShells("a");
-      return t.fakes.calls;
-    }).pipe(Effect.scoped);
-    // The reply first, or Copilot could go on and start another.
-    assert.deepEqual(calls.slice(-2), ["abort", "cancel-task:a"]);
-    assert.deepEqual(ended, ["a".charCodeAt(0)]);
-  }),
+it.effect.each(["runtime", "session"] as const)(
+  "ends a reply and its commands on closing the %s",
+  (closes) =>
+    Effect.gen(function* () {
+      const ended: Array<number> = [];
+      const calls = yield* Effect.gen(function* () {
+        const t = yield* openWithCommands({
+          endShells: (shells) =>
+            Effect.sync(() => void ended.push(...shells.map(({ pid }) => pid))),
+        });
+        const prompt = yield* startPrompt(t.runtime);
+        t.fakes.runShells("a");
+        // The thread's turn goes away before its runtime does.
+        yield* Fiber.interrupt(prompt);
+        if (closes === "session") yield* t.runtime.closeSession();
+        return t.fakes.calls;
+      }).pipe(Effect.scoped);
+      // The reply first, or Copilot could go on and start another.
+      assert.deepEqual(calls.slice(-2), ["abort", "cancel-task:a"]);
+      assert.deepEqual(ended, ["a".charCodeAt(0)]);
+    }),
 );
 
 const failed = event("session.error", { errorType: "query", message: "Rate limited" });
@@ -1771,6 +1779,42 @@ it.effect("does not rewind while Copilot still reacts to a command", () =>
     t.fakes.emit(commandEnded("a"));
     t.fakes.failAbort(new Error("abort failed"));
     yield* Effect.flip(quietCopilotSdkSession(t.runtime));
+    // The server tries again by itself.
+    yield* Effect.flip(quietCopilotSdkSession(t.runtime));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("does not rewind while Copilot cannot say what runs", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    const prompt = yield* startPrompt(t.runtime);
+    t.fakes.failTasks();
+    t.fakes.runShells("a");
+    t.fakes.emit(event("session.autopilot_stopped", { requestId: "message:go" }));
+    yield* Fiber.join(prompt);
+    assert.deepEqual(t.running(), []);
+    yield* Effect.flip(quietCopilotSdkSession(t.runtime));
+    t.fakes.failTasks(false);
+    yield* quietCopilotSdkSession(t.runtime);
+    assert.include(t.fakes.calls, "cancel-task:a");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("does not list a left session's commands when its task list comes in late", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    yield* t.leaveRunning("a", "b");
+    const failing = yield* startPrompt(t.runtime);
+    const list = t.fakes.holdTasks();
+    t.fakes.refuseCancel();
+    t.fakes.emit(failed);
+    yield* Effect.promise(() => list.entered);
+    yield* t.runtime.loadSession("session-2");
+    list.release();
+    t.say("NEXT");
+    yield* Effect.promise(() => vi.waitFor(() => assert.include(t.shown, "NEXT")));
+    assert.deepEqual(t.running(), []);
+    yield* Fiber.interrupt(failing);
   }).pipe(Effect.scoped),
 );
 
