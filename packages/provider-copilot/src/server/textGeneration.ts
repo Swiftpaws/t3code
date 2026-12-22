@@ -7,6 +7,7 @@ import {
   type Request,
 } from "@t3tools/provider-core/server/textGenerationOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -19,6 +20,7 @@ import {
   makeCopilotSdkClient,
   DEFAULT_UTILITY_TIMEOUT_MS,
 } from "./copilotSdkClient.ts";
+import { isCopilotAutoModel } from "./copilotSdkEvents.ts";
 
 const PROVIDER = "GitHub Copilot";
 const TIMEOUT_MS = 180_000;
@@ -68,6 +70,9 @@ export function makeGitHubCopilotTextGeneration(input: {
         client.generateText({
           cwd: request.cwd,
           model: request.modelSelection.model,
+          reasoningEffort: isCopilotAutoModel(request.modelSelection.model)
+            ? undefined
+            : getModelSelectionStringOptionValue(request.modelSelection, "reasoning_effort"),
           prompt: request.prompt,
           timeoutMs,
           investigate: request.investigate !== undefined,

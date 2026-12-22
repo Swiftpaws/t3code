@@ -1539,11 +1539,15 @@ it("keeps background text sessions bare, with read-only tools only for an invest
 
 it("answers background text on a utility model and falls back to the chosen model", async () => {
   const asked: Array<string | undefined> = [];
+  const efforts: Array<string | undefined> = [];
   const replies: Record<string, string | Error> = { free: "from free", m: "from m" };
   const client = {
     start: async () => undefined,
     createSession: async (config: Parameters<CopilotClient["createSession"]>[0]) => {
+      const effort = config.inference?.reasoningEffort;
+      if (effort === "stale") throw new Error("Reasoning effort is not supported.");
       asked.push(config.model);
+      efforts.push(effort);
       return {
         sessionId: "text",
         sendAndWait: async () => {
@@ -1584,6 +1588,13 @@ it("answers background text on a utility model and falls back to the chosen mode
   replies.free = "unusable";
   assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
   assert.deepEqual(asked, ["free", "free", "m", "free", "m", "m", "m", "free", "m"]);
+  // The level chosen in Settings is for the chosen model, and one it lacks does not stop the text.
+  efforts.length = 0;
+  const withEffort = (reasoningEffort: string) =>
+    generateCopilotText(client, { ...input, reasoningEffort }, utilityModels);
+  assert.strictEqual(await withEffort("low"), "from m");
+  assert.strictEqual(await withEffort("stale"), "from m");
+  assert.deepEqual(efforts, [undefined, "low", undefined, undefined]);
 });
 
 it("asks the chosen model when the utility model catalog never answers", async () => {

@@ -226,6 +226,7 @@ export interface CopilotSdkClient {
   readonly generateText: (input: {
     readonly cwd: string;
     readonly model: string;
+    readonly reasoningEffort?: string | undefined;
     readonly prompt: string;
     readonly timeoutMs: number;
     /** Lets the model read the checkout, limited by `copilotInvestigationToolDecision`. */
@@ -451,6 +452,8 @@ export async function generateCopilotText(
   input: {
     readonly cwd: string;
     readonly model: string;
+    /** For `model` only; a utility model runs at its own level. */
+    readonly reasoningEffort?: string | undefined;
     readonly prompt: string;
     readonly timeoutMs: number;
     readonly investigate?: boolean;
@@ -468,8 +471,15 @@ export async function generateCopilotText(
   },
 ) {
   let disabledServers: ReadonlyArray<string> = [];
-  const ask = async (model: string, timeoutMs: number, signal?: AbortSignal) => {
-    const session = await client.createSession({
+  const ask = async (
+    model: string,
+    timeoutMs: number,
+    {
+      signal,
+      reasoningEffort,
+    }: { signal?: AbortSignal; reasoningEffort?: string | undefined } = {},
+  ) => {
+    const config: Parameters<typeof client.createSession>[0] = {
       model,
       workingDirectory: input.cwd,
       // These requests can call no skill or MCP tool, so loading them only costs time and tokens.
@@ -498,7 +508,13 @@ export async function generateCopilotText(
             }
           : {}),
       },
-    });
+    };
+    const session = await (reasoningEffort === undefined
+      ? client.createSession(config)
+      : client
+          .createSession({ ...config, inference: { reasoningEffort } })
+          // Copilot refuses a level the model does not have, such as one saved for another model.
+          .catch(() => client.createSession(config)));
     const abort = () => {
       void session.abort().catch(() => undefined);
     };
@@ -528,11 +544,9 @@ export async function generateCopilotText(
       const utilityReply = async () => {
         const model = await utilityModelId(utility.list);
         if (model === undefined || stage.signal.aborted) return undefined;
-        const reply = await ask(
-          model,
-          Math.min(input.timeoutMs, stageTimeoutMs),
-          stage.signal,
-        ).catch(() => "");
+        const reply = await ask(model, Math.min(input.timeoutMs, stageTimeoutMs), {
+          signal: stage.signal,
+        }).catch(() => "");
         return reply.trim() !== "" && (await utility.accept(reply).catch(() => false))
           ? reply
           : undefined;
@@ -541,7 +555,7 @@ export async function generateCopilotText(
       stage.abort();
       if (reply !== undefined) return reply;
     }
-    return await ask(input.model, input.timeoutMs);
+    return await ask(input.model, input.timeoutMs, { reasoningEffort: input.reasoningEffort });
   } finally {
     await client.stop();
   }
