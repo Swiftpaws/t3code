@@ -35,6 +35,14 @@ type CopilotScanStateType = typeof CopilotScanState.Type;
 const nonEmptyString = (value: unknown) =>
   typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 
+/** GitHub bills AI credits at $0.01 each, and Copilot reports a call's charge in billionths of one. */
+function reportedCostUsd(usage: Record<string, unknown>): number | null {
+  const nanoCredits = unknownRecord(usage.copilotUsage)?.totalNanoAiu;
+  return typeof nanoCredits === "number" && Number.isFinite(nanoCredits) && nanoCredits >= 0
+    ? nanoCredits / 1e11
+    : null;
+}
+
 function totalsFromCopilotUsage(usage: Record<string, unknown>) {
   // Copilot's `inputTokens` includes cached reads and cache writes.
   const cachedInputTokens = tokenCount(usage.cacheReadTokens);
@@ -72,7 +80,7 @@ function parsePerCallRecord(
       model,
       sessionId: state.sessionId,
       totals,
-      reportedCostUsd: null,
+      reportedCostUsd: reportedCostUsd(usage),
       speed: "standard",
       dedupeKey: JSON.stringify(["githubCopilot", entryId, entry.timestamp, model]),
     },
@@ -178,6 +186,7 @@ export const gitHubCopilotUsageFormat: TranscriptUsageFormat<CopilotScanStateTyp
       cacheReadTokens: true,
       cacheWriteTokens: true,
       reasoningTokens: true,
+      copilotUsage: { totalNanoAiu: true },
       usage: true,
       modelMetrics: true,
       accountingSnapshot: { modelMetrics: true },

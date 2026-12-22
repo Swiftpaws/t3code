@@ -19,6 +19,7 @@ import {
 } from "../ui/dialog";
 import { UsageProviderChart, type UsageChartMetric } from "./UsageProviderChart";
 import { UsageShareBar } from "./UsageShareBar";
+import { useCostFormatter } from "./copilotCredits";
 import {
   cacheHitRate,
   costPerMillionTokens,
@@ -61,10 +62,14 @@ export function UsageModelDialog({
   const providers = [model.provider];
   const presentation = PROVIDER_PRESENTATION[model.provider];
   const costUnknown = isModelCostUnknown(model);
+  const formatCost = useCostFormatter(environments);
   const hitRate = cacheHitRate(model);
   const perMillion = costPerMillionTokens(model);
   const stats = [
-    { label: gt`Cost`, value: costUnknown ? gt`Unpriced` : formatUsd(model.costUsd, locale) },
+    {
+      label: gt`Cost`,
+      value: costUnknown ? gt`Unpriced` : formatCost(model.costUsd, model.provider, model.model),
+    },
     { label: gt`Tokens`, value: formatTokens(model.totalTokens, locale) },
     perMillion === null ? null : { label: gt`Per 1M tokens`, value: formatUsd(perMillion, locale) },
     hitRate === null

@@ -22215,6 +22215,16 @@
   "4e3651869ea68676": "Einrichtungsfortschritt",
   "e7bc1ae8c3cc7ad1": [["step"], ", Schritt ", ["number"], ", ", ["summary"]],
   "714f828e9d55616b": [["step"], ", Schritt ", ["number"]],
+  "c8f8b4b0f94b8ab2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["credits"], " Credit (", ["usd"], ")"],
+        "other": [["credits"], " Credits (", ["usd"], ")"]
+      }
+    ]
+  ],
   "8d802467f2a7f93b": "Agenten-Nutzung anzeigen?",
   "7722abfa18e471c0": "T3 Code liest das systemweit von jedem Agenten. Wähle, welche Agenten du erlaubst.",
   "d0eb90f0a42166b7": "Nicht erlauben",

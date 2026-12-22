@@ -21846,6 +21846,16 @@
   "4e3651869ea68676": "Setup progress",
   "e7bc1ae8c3cc7ad1": [["step"], ", step ", ["number"], ", ", ["summary"]],
   "714f828e9d55616b": [["step"], ", step ", ["number"]],
+  "c8f8b4b0f94b8ab2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["credits"], " credit (", ["usd"], ")"],
+        "other": [["credits"], " credits (", ["usd"], ")"]
+      }
+    ]
+  ],
   "8d802467f2a7f93b": "Show agent usage?",
   "7722abfa18e471c0": "T3 Code reads these from each agent, system-wide. Pick which agents to allow.",
   "d0eb90f0a42166b7": "Don't allow",

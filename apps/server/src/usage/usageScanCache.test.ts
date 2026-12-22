@@ -322,6 +322,21 @@ describe("scan cache round trip", () => {
     });
   });
 
+  it("re-parses Copilot sessions saved without their charge and keeps their usage", () => {
+    const path = "/copilot/events.jsonl";
+    const original = cacheWith([[path, 100, [record({ provider: "githubCopilot" })]]]);
+    original.set(path, { ...original.get(path)!, provider: "githubCopilot" });
+    const encoded = parse(makeScanCacheWriter()(original, {}));
+    const saved = original.get(path)!;
+    expect(
+      decodeScanCache({ ...encoded, copilotCredits: undefined }, TEST_FORMAT_MAP).get(path),
+    ).toEqual({
+      ...saved,
+      size: -1,
+      position: { resumeOffset: 0, guardLength: 0, guardHash: 0, state: null },
+    });
+  });
+
   it.each([20, 21])("re-parses v%i Grok transcripts and keeps their saved usage", (version) => {
     const original = cacheWith([
       ["/grok/updates.jsonl", 100, [record({ provider: "grok", model: "grok-4.5" })]],

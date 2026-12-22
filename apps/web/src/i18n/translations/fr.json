@@ -22238,6 +22238,16 @@
   "4e3651869ea68676": "Progression de la configuration",
   "e7bc1ae8c3cc7ad1": [["step"], ", étape ", ["number"], ", ", ["summary"]],
   "714f828e9d55616b": [["step"], ", étape ", ["number"]],
+  "c8f8b4b0f94b8ab2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["credits"], " crédit (", ["usd"], ")"],
+        "other": [["credits"], " crédits (", ["usd"], ")"]
+      }
+    ]
+  ],
   "8d802467f2a7f93b": "Afficher l’utilisation des agents ?",
   "7722abfa18e471c0": "T3 Code lit ces données pour chaque agent, sur tout le système. Choisissez les agents à autoriser.",
   "d0eb90f0a42166b7": "Ne pas autoriser",

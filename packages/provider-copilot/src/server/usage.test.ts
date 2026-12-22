@@ -27,6 +27,7 @@ it("parses per-call session.usage_record without double counting shutdown totals
           cacheWriteTokens: 150,
           outputTokens: 80,
           reasoningTokens: 20,
+          copilotUsage: { totalNanoAiu: 1_500_000_000 },
         },
       },
     },
@@ -53,6 +54,7 @@ it("parses per-call session.usage_record without double counting shutdown totals
   assert.strictEqual(records.length, 1);
   assert.strictEqual(records[0]?.sessionId, "sess-1");
   assert.strictEqual(records[0]?.model, "gpt-6.1-sol");
+  assert.strictEqual(records[0]?.reportedCostUsd, 0.015);
   assert.deepEqual(records[0]?.totals, {
     uncachedInputTokens: 250,
     cachedInputTokens: 600,

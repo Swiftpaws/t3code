@@ -23810,6 +23810,18 @@
   "4e3651869ea68676": "Postęp konfiguracji",
   "e7bc1ae8c3cc7ad1": [["step"], ", krok ", ["number"], ", ", ["summary"]],
   "714f828e9d55616b": [["step"], ", krok ", ["number"]],
+  "c8f8b4b0f94b8ab2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["credits"], " kredyt (", ["usd"], ")"],
+        "few": [["credits"], " kredyty (", ["usd"], ")"],
+        "many": [["credits"], " kredytów (", ["usd"], ")"],
+        "other": [["credits"], " kredytu (", ["usd"], ")"]
+      }
+    ]
+  ],
   "8d802467f2a7f93b": "Pokazać użycie agentów?",
   "7722abfa18e471c0": "T3 Code odczytuje te dane z każdego agenta w całym systemie. Wybierz, którym agentom na to pozwolić.",
   "d0eb90f0a42166b7": "Nie zezwalaj",

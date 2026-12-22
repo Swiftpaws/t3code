@@ -22147,6 +22147,16 @@
   "4e3651869ea68676": "Progresso da configuração",
   "e7bc1ae8c3cc7ad1": [["step"], ", etapa ", ["number"], ", ", ["summary"]],
   "714f828e9d55616b": [["step"], ", etapa ", ["number"]],
+  "c8f8b4b0f94b8ab2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["credits"], " crédito (", ["usd"], ")"],
+        "other": [["credits"], " créditos (", ["usd"], ")"]
+      }
+    ]
+  ],
   "8d802467f2a7f93b": "Mostrar o uso dos agentes?",
   "7722abfa18e471c0": "O T3 Code lê isso de cada agente em todo o sistema. Escolha quais agentes permitir.",
   "d0eb90f0a42166b7": "Não permitir",
