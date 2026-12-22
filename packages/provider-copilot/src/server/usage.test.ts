@@ -64,6 +64,20 @@ it("parses per-call session.usage_record without double counting shutdown totals
   });
 });
 
+it("keeps a charge that came with no tokens", () => {
+  const usage = (totalNanoAiu: number) => ({
+    type: "session.usage_record",
+    id: `u${totalNanoAiu}`,
+    timestamp: "2026-12-01T08:01:00.000Z",
+    data: { usage: { model: "gpt-6.1-sol", copilotUsage: { totalNanoAiu } } },
+  });
+  const records = parseLines([usage(0), usage(1_500_000_000)]);
+  assert.deepEqual(
+    records.map((record) => record.reportedCostUsd),
+    [0.015],
+  );
+});
+
 it("emits deltas across cumulative session.shutdown entries when no per-call records exist", () => {
   const records = parseLines([
     {

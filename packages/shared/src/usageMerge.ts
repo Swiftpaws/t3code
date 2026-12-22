@@ -23,6 +23,8 @@ export interface ProviderTotals {
   readonly sessions: number;
   readonly costShare: number;
   readonly tokenShare: number;
+  /** The provider itself reported every cost in `costUsd`. */
+  readonly costReported: boolean;
 }
 
 export interface ModelTotals {
@@ -36,6 +38,7 @@ export interface ModelTotals {
   readonly unpricedTokens: number;
   readonly costShare: number;
   readonly tokenShare: number;
+  readonly costReported: boolean;
 }
 
 /** When every record lacks rates, costUsd is unknown and must not be displayed as a dollar figure. */
@@ -416,6 +419,8 @@ export function mergeUsage(
       byProvider: Map<UsageProviderKind, { costUsd: number; totalTokens: number }>;
     }
   >();
+  const estimatedProviders = new Set<UsageProviderKind>();
+  const estimatedModels = new Set<string>();
   const contributingEnvironments: EnvironmentId[] = [];
 
   for (const environment of current) {
@@ -476,6 +481,10 @@ export function mergeUsage(
       providerAccumulator.set(bucket.provider, provider);
 
       const modelKey = `${bucket.provider} ${bucket.model}`;
+      if (bucket.costSource !== "providerReported") {
+        estimatedProviders.add(bucket.provider);
+        estimatedModels.add(modelKey);
+      }
       const model = modelAccumulator.get(modelKey) ?? {
         provider: bucket.provider,
         costUsd: 0,
@@ -555,6 +564,7 @@ export function mergeUsage(
       sessions: totals.sessions,
       costShare: costUsd === 0 ? 0 : totals.costUsd / costUsd,
       tokenShare: totalTokens === 0 ? 0 : totals.totalTokens / totalTokens,
+      costReported: !estimatedProviders.has(provider),
     }))
     .sort((a, b) => b.costUsd - a.costUsd);
 
@@ -570,6 +580,7 @@ export function mergeUsage(
       unpricedTokens: totals.unpricedTokens,
       costShare: costUsd === 0 ? 0 : totals.costUsd / costUsd,
       tokenShare: totalTokens === 0 ? 0 : totals.totalTokens / totalTokens,
+      costReported: !estimatedModels.has(key),
     }))
     .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
 

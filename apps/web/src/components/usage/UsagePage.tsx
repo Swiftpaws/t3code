@@ -660,7 +660,7 @@ function UsageOverview({
   // scope.
   const loadingPartial = loading.partial === true;
   const unpricedShare = formatPercent(merged.costQuality.unpricedShare, undefined, locale);
-  const formatCost = useCostFormatter(selectedEnvironments);
+  const formatCost = useCostFormatter();
   const loadingProviders = new Set(
     PROVIDER_ORDER.filter((provider) => loading.everyProvider || loading.providers.has(provider)),
   );
@@ -801,7 +801,7 @@ function UsageOverview({
                     {awaitingData
                       ? "-"
                       : metric === "cost"
-                        ? formatCost(totals?.costUsd ?? 0, provider)
+                        ? formatCost(totals)
                         : formatTokens(totals?.totalTokens ?? 0, locale)}
                   </dd>
                 </dl>
@@ -820,7 +820,7 @@ function UsageOverview({
                           other: "tokens",
                         },
                       )}`
-                    : gt`${{ share: formatPercent(share, undefined, locale) }} of tokens · ${{ cost: formatCost(totals?.costUsd ?? 0, provider) }}`}
+                    : gt`${{ share: formatPercent(share, undefined, locale) }} of tokens · ${{ cost: formatCost(totals) }}`}
                 </p>
               </div>
             );
@@ -1012,7 +1012,7 @@ function UsageOverview({
                             <T>Unpriced</T>
                           </span>
                         ) : (
-                          formatCost(model.costUsd, model.provider, model.model)
+                          formatCost(model)
                         )}
                       </td>
                       <td className={cn("hidden py-2.5 pl-6 sm:table-cell", rowFigures)}>

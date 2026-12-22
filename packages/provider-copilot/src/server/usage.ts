@@ -70,7 +70,8 @@ function parsePerCallRecord(
   const model = nonEmptyString(usage.responseModel) ?? nonEmptyString(usage.model);
   if (model === undefined) return [];
   const totals = totalsFromCopilotUsage(usage);
-  if (totalTokens(totals) === 0) return [];
+  const costUsd = reportedCostUsd(usage);
+  if (totalTokens(totals) === 0 && !costUsd) return [];
   state.hasPerCallRecords = true;
   const entryId = nonEmptyString(entry.id) ?? nonEmptyString(data.interactionId) ?? "";
   return [
@@ -80,7 +81,7 @@ function parsePerCallRecord(
       model,
       sessionId: state.sessionId,
       totals,
-      reportedCostUsd: reportedCostUsd(usage),
+      reportedCostUsd: costUsd,
       speed: "standard",
       dedupeKey: JSON.stringify(["githubCopilot", entryId, entry.timestamp, model]),
     },

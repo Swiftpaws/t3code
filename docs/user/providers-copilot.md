@@ -99,7 +99,8 @@ budget", your instructions and tools no longer fit the window: turn the setting 
 ## Account quota and usage statistics
 
 The Usage page shows what Copilot charged in AI credits, with the amount in dollars beside it.
-Totals across providers are in dollars.
+Totals across providers are in dollars, and so is an amount T3 Code partly had to estimate or that uses
+prices you set.
 
 T3 Code reads your Copilot account quota and reset dates directly from the Copilot SDK
 (`account.getQuota`) and parses local Copilot session transcripts under

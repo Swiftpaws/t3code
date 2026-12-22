@@ -99,6 +99,30 @@ describe("mergeUsage", () => {
     expect(merged.contributingEnvironments).toEqual(["env-a"]);
   });
 
+  it("says whether the provider reported every cost it counted", () => {
+    const shared = { provider: "githubCopilot" as const, hostId: "pc", homePath: "/copilot" };
+    const copilot = (costSource: UsageBucket["costSource"], model = "a") =>
+      bucket({ provider: "githubCopilot", model, costSource });
+    const reported = (...buckets: readonly UsageBucket[]) => {
+      const merged = mergeUsage(
+        [
+          environment("env-a", summary(buckets, [shared])),
+          // An older server's own estimate of the same sessions is not counted.
+          environment("env-b", summary([copilot("modelPriced")], [shared])),
+        ],
+        USAGE_CONTRACT_VERSION,
+      );
+      return [...merged.providers, ...merged.models].map(({ costReported }) => costReported);
+    };
+
+    expect(reported(copilot("providerReported"))).toEqual([true, true]);
+    expect(reported(copilot("providerReported"), copilot("modelPriced", "b"))).toEqual([
+      false,
+      true,
+      false,
+    ]);
+  });
+
   it("drops only the duplicated provider, keeping the environment's other one", () => {
     const sharedClaude = {
       provider: "claude" as const,
