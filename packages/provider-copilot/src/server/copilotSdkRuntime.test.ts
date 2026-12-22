@@ -358,7 +358,11 @@ it.effect("takes no steer until Copilot has the prompt", () =>
       client: fakes.client,
       onSteerable: (_sessionId, next) => steerable.push(next),
     });
-    yield* runtime.start();
+    const first = yield* startPrompt(runtime);
+    fakes.emit(event("session.idle"));
+    yield* Fiber.join(first);
+    assert.deepEqual(steerable, [true, false]);
+    fakes.calls.length = 0;
     const gate = fakes.holdPermissionChecks();
     const prompt = yield* runtime
       .prompt({ prompt: [{ type: "text", text: "go" }] })
@@ -368,7 +372,7 @@ it.effect("takes no steer until Copilot has the prompt", () =>
     const failure = yield* runtime.copilotSdk.steer({ text: "change course" }).pipe(Effect.flip);
 
     assert.include(failure.message, "no running turn");
-    assert.deepEqual([fakes.calls, steerable], [[], []]);
+    assert.deepEqual([fakes.calls, steerable], [[], [true, false]]);
     gate.release();
     yield* runtime.cancel;
     yield* Fiber.join(prompt);
@@ -921,6 +925,58 @@ it.effect("falls back to Manual when Assisted is refused while the CLI is in all
     assert.deepEqual(fakes.calls, ["send:go"]);
     fakes.emit(event("session.idle"));
     yield* Fiber.join(prompt);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("says that Autopilot stays on, also when it starts on a task", () =>
+  Effect.gen(function* () {
+    const fakes = makeFakes();
+    let started = false;
+    const client: CopilotSdkClient = {
+      ...fakes.client,
+      createSession: async (config) => {
+        const session = await fakes.client.createSession(config);
+        return {
+          ...session,
+          commands: async () => [{ name: "autopilot", description: "Autopilot" }],
+          // Copilot says it changed the mode, which is enough when asking for it fails.
+          currentMode: async () => {
+            if (started) throw new Error("mode unavailable");
+            return "interactive";
+          },
+          invokeCommand: async (name, input) => {
+            fakes.emit(event("session.mode_changed", { newMode: "autopilot" }));
+            return session.invokeCommand(name, input);
+          },
+        };
+      },
+    };
+    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client });
+    const shown: Array<string> = [];
+    yield* runtime.handleSessionUpdate(({ update }) =>
+      Effect.sync(() => {
+        if (update.sessionUpdate === "notice") shown.push(update.description ?? "");
+        if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+          shown.push(update.content.text);
+        }
+      }),
+    );
+    yield* runtime.start();
+    started = true;
+    const stays = "It stays on in this thread until you send `/autopilot` again.";
+    fakes.setCommandResult({ kind: "text", text: "Switched." });
+    yield* runtime.prompt({ prompt: [{ type: "text", text: "/autopilot" }] });
+    fakes.setCommandResult({ kind: "agent-prompt", prompt: "Objective", displayPrompt: "fix it" });
+    const dispatched = yield* Deferred.make<void>();
+    const task = yield* runtime
+      .prompt({ prompt: [{ type: "text", text: "/autopilot fix it" }] }, { dispatched })
+      .pipe(Effect.forkChild);
+    yield* Deferred.await(dispatched);
+    fakes.emit(event("session.idle"));
+    yield* Fiber.join(task);
+
+    assert.deepEqual(shown, [`Switched.\n\n${stays}`, stays]);
+    assert.strictEqual((yield* runtime.getModeState)?.currentModeId, `${MODE_URL}autopilot`);
   }).pipe(Effect.scoped),
 );
 
@@ -1556,6 +1612,7 @@ it("answers background text on a utility model and falls back to the chosen mode
     start: async () => undefined,
     createSession: async (config: Parameters<CopilotClient["createSession"]>[0]) => {
       const effort = config.inference?.reasoningEffort;
+      if (effort === "offline") throw new Error("Connection closed.");
       if (effort === "stale") throw new Error("Reasoning effort is not supported.");
       asked.push(config.model);
       efforts.push(effort);
@@ -1606,6 +1663,7 @@ it("answers background text on a utility model and falls back to the chosen mode
   assert.strictEqual(await withEffort("low"), "from m");
   assert.strictEqual(await withEffort("stale"), "from m");
   assert.deepEqual(efforts, [undefined, "low", undefined, undefined]);
+  assert.match(String(await withEffort("offline").catch(String)), /Connection closed/);
 });
 
 it("asks the chosen model when the utility model catalog never answers", async () => {

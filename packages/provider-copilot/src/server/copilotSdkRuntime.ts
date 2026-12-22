@@ -39,6 +39,7 @@ import {
   type CopilotSdkModelCatalog,
   type CopilotSdkSession,
   type CopilotSdkSessionConfig,
+  type SdkMode,
 } from "./copilotSdkClient.ts";
 import {
   COPILOT_META_KEY,
@@ -253,6 +254,7 @@ function openLinkForm(request: { readonly url?: string }) {
 type CopilotSdkSavedSandbox = Awaited<ReturnType<CopilotSdkClient["savedSandbox"]>>;
 
 interface ActivePrompt {
+  readonly sessionId: string;
   readonly done: Deferred.Deferred<AcpSchema.PromptResponse, AcpErrors.AcpError>;
   readonly messageId: Deferred.Deferred<string | undefined>;
   /** Steers run as their own Copilot requests but belong to this turn. */
@@ -347,6 +349,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   let models: ReadonlyArray<Model> = [];
   let auto: CopilotSdkModelCatalog["auto"];
   let modeId: string = DEFAULT_ACP_MODE_ID;
+  /** The mode Copilot last changed to while a command ran. */
+  let reportedMode: SdkMode | undefined;
   let modelId = "";
   let reasoningEffort: string | undefined;
   let autoTier: string | undefined;
@@ -487,6 +491,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const prompt = activePrompt;
     if (prompt === undefined) return Effect.void;
     activePrompt = undefined;
+    options.onSteerable?.(prompt.sessionId, false);
     return Deferred.completeWith(prompt.done, result).pipe(Effect.asVoid);
   };
 
@@ -726,6 +731,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         source.sessionId,
         sessionOverride === null ? undefined : sessionOverride ? "enable" : "disable",
       );
+    }
+    if (event.type === "session.mode_changed" && event.agentId === undefined) {
+      reportedMode = event.data.newMode;
     }
     // Copilot settles some requests itself, as when "Always allow" on one covers another.
     if (
@@ -1624,10 +1632,13 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
 
   /** `/autopilot` changes the mode behind T3 Code, which goes back to the mode it knows after Plan. */
   const followMode = Effect.fnUntraced(function* (active: CopilotSdkSession) {
-    if (active.currentMode === undefined) return undefined;
-    const mode = yield* boundedRpc("session/mode", () => active.currentMode!()).pipe(
-      Effect.orElseSucceed(() => undefined),
-    );
+    const mode =
+      reportedMode ??
+      (active.currentMode === undefined
+        ? undefined
+        : yield* boundedRpc("session/mode", () => active.currentMode!()).pipe(
+            Effect.orElseSucceed(() => undefined),
+          ));
     if (mode !== undefined && session === active) {
       modeId = ACP_MODE_BY_SDK_MODE[mode];
       yield* publishConfig;
@@ -1722,6 +1733,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       ((slash?.name === "skills" && slash.input?.toLowerCase() === "reload") ||
         (slash?.name === "reload-skills" && slash.input === undefined));
     if (slash !== undefined && (reload || command !== undefined)) {
+      reportedMode = undefined;
       // A native command can switch the CLI to allow-all independently of the thread.
       const result = yield* permissionLock.withPermits(1)(
         Effect.gen(function* () {
@@ -1761,6 +1773,14 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
             .join("\n\n") || undefined,
         );
       }
+      if (autopilotNotice !== undefined) {
+        yield* emit(active.sessionId, {
+          sessionUpdate: "notice",
+          severity: "info",
+          title: "Autopilot is on",
+          description: autopilotNotice,
+        });
+      }
       // Copilot's own `displayPrompt` puts the arguments on the command's line.
       const { before, userText, after } = splitT3PromptEnvelope(message.prompt);
       const displayPrompt = userText.trim();
@@ -1770,6 +1790,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const messageId = yield* Deferred.make<string | undefined>();
     if (cancelCount !== cancelsAtStart) return yield* stopped;
     const current: ActivePrompt = {
+      sessionId: active.sessionId,
       done,
       messageId,
       steerIds: new Set(),

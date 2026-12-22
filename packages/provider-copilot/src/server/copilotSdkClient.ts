@@ -514,7 +514,10 @@ export async function generateCopilotText(
       : client
           .createSession({ ...config, inference: { reasoningEffort } })
           // Copilot refuses a level the model does not have, such as one saved for another model.
-          .catch(() => client.createSession(config)));
+          .catch((error: unknown) => {
+            if (!/reasoning effort/i.test(String(error))) throw error;
+            return client.createSession(config);
+          }));
     const abort = () => {
       void session.abort().catch(() => undefined);
     };
