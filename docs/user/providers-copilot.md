@@ -98,6 +98,9 @@ budget", your instructions and tools no longer fit the window: turn the setting 
 
 ## Account quota and usage statistics
 
+The Usage page shows what Copilot charged in AI credits, with the amount in dollars beside it.
+Totals across providers are in dollars.
+
 T3 Code reads your Copilot account quota and reset dates directly from the Copilot SDK
 (`account.getQuota`) and parses local Copilot session transcripts under
 `~/.copilot/session-state/*/events.jsonl` (or under `COPILOT_HOME` when you set it) for the Usage
@@ -131,6 +134,7 @@ calls on its own, including in Supervised mode, so open only projects you trust.
   **Permissions** menu instead of `/allow-all`, Plan mode instead of `/plan`, and scheduled tasks
   instead of `/every` and `/after`. `/fleet` is not available. `/every list` and `/every stop <id>`
   still work, for schedules Copilot already has.
+- `/autopilot` turns Copilot's Autopilot on for the thread. It stays on until you send it again.
 
 ## MCP Apps
 
@@ -144,7 +148,8 @@ Stop a running background agent from **Lineage** without ending the turn.
 
 Copilot can write thread titles, commit messages, branch names, and pull request titles and
 descriptions when you select it for text generation in **Settings**. It is not
-chosen automatically, because generated text uses your Copilot quota.
+chosen automatically, because generated text uses your Copilot quota. The **Reasoning** level you
+choose there applies to every model except **Auto**.
 
 Thread titles can avoid that. Turn on **Free thread titles** in the provider's settings and titles
 are first asked of one of Copilot's free utility models, when your account has one, whichever model

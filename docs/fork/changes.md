@@ -47,7 +47,8 @@ merge conflict in its files, and before porting something that touches it. Paths
   accepts only what it approved; it used to answer every request with yes, like Full access.
   Whether a person must answer is Copilot's call (`hostAutoApprovalAllowed`,
   `canAcceptAssistedApproval`), so managed policy holds in every mode; a CLI before 1.0.129
-  reports only the first, and there the review's own verdict decides.
+  reports only the first, and there the review's own verdict decides. When policy refuses Assisted,
+  "Always allow … this turn" is not offered: Copilot would keep that answer for the whole session.
   Decline lets the turn go on; Cancel stops the whole turn and closes every card. T3 Code answers
   `/allow-all`, `/permissions`, `/plan`, `/fleet` and the schedule commands itself, because they
   change permissions or start work T3 Code cannot follow.
@@ -64,7 +65,17 @@ merge conflict in its files, and before porting something that touches it. Paths
   `investigatesCheckout`, so T3 Code gives review guides to another provider. The rules are written
   for bash and cannot hold for Copilot's PowerShell on Windows.
 - **A steer joins the running turn** (`copilotSdkRuntime.ts`): Copilot's immediate mode, as in
-  VS Code. It used to interrupt the turn, which killed the running tool.
+  VS Code. It used to interrupt the turn, which killed the running tool. A follow-up sent before
+  Copilot has the first message waits in the queue; sent as a steer, Copilot ran it first.
+- **`/autopilot` stays on until it is sent again**, as in Copilot. It is the only way into Autopilot
+  from T3 Code, so it is not blocked like `/plan`; the reply says that it stays on.
+- **Fusion drafts are not shown** (`isProvisionalCopilotText` in `copilotSdkEvents.ts`). A Fusion
+  phase streams text Copilot may throw away; only what it commits to appears, as in VS Code. The
+  tools of such a phase do appear, because they really run.
+- **Copilot's usage is shown in AI credits, with dollars beside them** (`usage.ts`, and in the web
+  app `apps/web/src/components/usage/copilotCredits.ts`). The amount is what Copilot recorded for
+  each call, at GitHub's price of $0.01 per credit. Totals across providers stay in dollars, and so
+  does any Copilot amount that is partly T3 Code's estimate or priced by the user.
 - **A message never joins a turn with looser permissions than chosen**
   (`apps/web/src/components/chat/steerPermissions.ts`). It waits in the composer or queue until the
   turn stops. An automatic restart was tried and dropped: Copilot refused it, and other providers
@@ -72,7 +83,8 @@ merge conflict in its files, and before porting something that touches it. Paths
 - **Shared code we change.** These conflict with upstream releases most, and would suit upstream
   for every ACP provider: `packages/effect-acp` (a request the agent withdraws),
   `packages/provider-acp` (live output, Cancel, withdrawn requests and replies, MCP sign-in, lost
-  runtimes, empty compactions), `ProviderTurnStartService` and `Orchestrator` in `apps/server` (a
+  runtimes, empty compactions), `usageScanCache.ts` in `apps/server` (sessions scanned before
+  charges were read are read again), `ProviderTurnStartService` and `Orchestrator` in `apps/server` (a
   session the provider rewound itself keeps its history instead of starting empty), and in the web
   app, emptied task lists and the **Turn on** button beside a turned-off MCP server.
 - **`README.md` is the fork's own.** Upstream's read as the official app and its downloads, which
@@ -97,6 +109,9 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
 - VS Code's other behaviours: always deferring MCP tools, a built-in tool allow-list, defaulting
   to the long context. No problem seen that they would fix.
 - Keeping one Copilot CLI running for skill reads: a read takes under a second.
+- Checked 2026-12-22 and left out: a warning for an organization's budget, T3 Code's own time
+  limits on Copilot calls, offering Auto when a model is rate limited, password prompts from
+  commands, and session totals for CLIs that recorded no usage per call.
 - From SDK 2.0.16:
   - `acceptAssistedApproval()`: it labels an answer as Assisted's; without it Copilot records the
     answer as the user's. The shared approval path cannot tell an automatic yes from a person's.
@@ -120,9 +135,12 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   - Orca (`stablyai/orca` at `0fbbfbe`), plus Vibe Kanban, KiroCrew, OpenClaw and Emdash;
   - other T3 Code Copilot forks, and the automated review of upstream pull request 58691.
 
+- **Reviewed 2026-12-22:** Orca at `f1c767f`, Pi at `d9f5a45`, and VS Code's handling of Fusion.
+
 ## Known gaps
 
 - A turn shows as running until every background agent and attached shell has ended.
+- Copilot High and Max (Fusion) are covered by tests with recorded event shapes only; no live run.
 - sensslen's provider changes some behaviour shared by all providers without tests (when a
   follow-up steers versus queues, and the status of ACP proposed plans) and turns on Copilot's MCP
   Apps feature with an environment variable.
