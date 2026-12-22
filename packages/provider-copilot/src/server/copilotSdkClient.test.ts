@@ -1,7 +1,7 @@
 import { assert, it } from "@effect/vitest";
 
 import {
-  copilotShellDescendants,
+  copilotShellProcesses,
   importedInstructionSourceIds,
   normalizeMcpAppTool,
 } from "./copilotSdkClient.ts";
@@ -48,7 +48,7 @@ it("drops an instruction source that another one already imports whole", () => {
 });
 
 // regression: Stop could end a program whose dead parent had the number a command's shell got later
-it("ends only what a command's shell started, not an older program with the same parent number", () => {
+it("ends only a command's shell and what it started, not programs that share its number", () => {
   const at = (seconds: number) => Date.parse("2026-01-01T00:00:00Z") + seconds * 1000;
   const processes = [
     { pid: 11, parentPid: 10, createdAtMs: at(1) },
@@ -59,6 +59,10 @@ it("ends only what a command's shell started, not an older program with the same
     { pid: 30, parentPid: 1, createdAtMs: at(1) },
   ];
   const shell = { pid: 10, startedAt: "2026-01-01T00:00:00Z" };
-  assert.deepEqual(copilotShellDescendants(processes, [shell]), [11, 12]);
-  assert.deepEqual(copilotShellDescendants(processes, [{ pid: 10, startedAt: "" }]), []);
+  assert.deepEqual(copilotShellProcesses(processes, [shell]), [11, 12]);
+  assert.deepEqual(copilotShellProcesses(processes, [{ pid: 10, startedAt: "" }]), []);
+  // A shell Copilot could not end goes too, but not a newer program that got its number.
+  const withShell = (createdAtMs: number) => [...processes, { pid: 10, parentPid: 1, createdAtMs }];
+  assert.deepEqual(copilotShellProcesses(withShell(at(0)), [shell]), [10, 11, 12]);
+  assert.deepEqual(copilotShellProcesses(withShell(at(600)), [shell]), []);
 });

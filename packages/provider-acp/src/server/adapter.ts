@@ -392,6 +392,7 @@ class AcpModelSelectionError extends Schema.TaggedError<AcpModelSelectionError>(
 }
 
 const isAcpModelSelectionError = Schema.is(AcpModelSelectionError);
+const isRollbackThreadError = Schema.is(ProviderAdapter.ProviderAdapterRollbackThreadError);
 const isProviderCompactionUnsupportedError = Schema.is(
   ProviderAdapter.ProviderCompactionUnsupportedError,
 );
@@ -768,8 +769,10 @@ export interface AcpAdapterFlavor {
     sessionId: string,
     nativeTurnId: string,
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
-  /** Whether this failure must stop the rewind, before it restores any files. */
-  readonly refusesRollback?: (error: EffectAcpErrors.AcpError) => boolean;
+  /** Ends what the agent still runs before any rewind, which restores files. A failure stops it. */
+  readonly prepareRollback?: (
+    runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   /** Stops one background task while the turn that started it keeps running. */
   readonly stopBackgroundTask?: (
     runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
@@ -14923,6 +14926,20 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       rollbackInput.providerThread.appThreadId,
                     ).pipe(Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))));
                   }
+                  if (flavor.prepareRollback !== undefined) {
+                    yield* flavor.prepareRollback(runtime).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderAdapter.ProviderAdapterRollbackThreadError({
+                            driver,
+                            providerThreadId: rollbackInput.providerThread.id,
+                            checkpointId: rollbackInput.target.checkpointId,
+                            workStillRunning: true,
+                            cause,
+                          }),
+                      ),
+                    );
+                  }
                   itemIdentityVersion = 2;
                   prepareTerminalEnvironment(
                     yield* readSessionTerminalEnvironment(rollbackInput.providerThread.appThreadId),
@@ -14957,18 +14974,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     }).pipe(
                       Effect.as(true),
                       Effect.catch((error) =>
-                        error._tag !== "ProviderAdapterProtocolError" &&
-                        flavor.refusesRollback?.(error) === true
-                          ? Effect.fail(
-                              new ProviderAdapter.ProviderAdapterProtocolError({
-                                driver,
-                                detail: error.message,
-                              }),
-                            )
-                          : Effect.logWarning("ACP session rewind failed; starting afresh", {
-                              driver,
-                              reason: error._tag,
-                            }).pipe(Effect.as(false)),
+                        Effect.logWarning("ACP session rewind failed; starting afresh", {
+                          driver,
+                          reason: error._tag,
+                        }).pipe(Effect.as(false)),
                       ),
                     );
                     if (rewound) {
@@ -15017,14 +15026,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 }),
               )
               .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterRollbackThreadError({
-                      driver,
-                      providerThreadId: rollbackInput.providerThread.id,
-                      checkpointId: rollbackInput.target.checkpointId,
-                      cause,
-                    }),
+                Effect.mapError((cause) =>
+                  isRollbackThreadError(cause)
+                    ? cause
+                    : new ProviderAdapter.ProviderAdapterRollbackThreadError({
+                        driver,
+                        providerThreadId: rollbackInput.providerThread.id,
+                        checkpointId: rollbackInput.target.checkpointId,
+                        cause,
+                      }),
                 ),
               ),
           forkThread: Effect.fn("AcpAdapter.forkThread")(

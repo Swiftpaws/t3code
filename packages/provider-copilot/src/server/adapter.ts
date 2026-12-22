@@ -45,7 +45,7 @@ import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import { GitHubCopilotSettings } from "../settings.ts";
 import {
   copilotLaunchCommand,
-  endCopilotShellChildren,
+  endCopilotShells,
   makeCopilotSdkClient,
 } from "./copilotSdkClient.ts";
 import {
@@ -67,10 +67,10 @@ import {
   copilotSdkMcpAppControls,
   copilotSdkSteering,
   followCopilotSdkReaction,
-  isCopilotRewindBlocked,
   isCopilotSdkDisconnected,
   makeCopilotSdkRuntime,
   type CopilotSdkRuntimeOptions,
+  quietCopilotSdkSession,
   reportCopilotSdkCommands,
   rollbackCopilotSdkSession,
   stopCopilotSdkTask,
@@ -283,7 +283,7 @@ function makeFlavor(
     mcpApps: makeCopilotSdkMcpApps,
     mcpSignIn: { make: makeCopilotMcpSignIn, noticeServer: copilotSdkMcpSignInServer },
     rollbackSession: rollbackCopilotSdkSession,
-    refusesRollback: isCopilotRewindBlocked,
+    prepareRollback: quietCopilotSdkSession,
     sessionCarriesPullRequestLinking: copilotSdkCarriesSystemInstructions,
     sessionCarriesT3Instructions: copilotSdkCarriesSystemInstructions,
     rewriteUserText: (text, turnInput) =>
@@ -327,8 +327,8 @@ function makeDefaultRuntime(options: GitHubCopilotAdapterOptions) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     return yield* makeCopilotSdkRuntime({
       ...runtimeInput,
-      endShellChildren: (shells) =>
-        endCopilotShellChildren(shells).pipe(
+      endShells: (shells) =>
+        endCopilotShells(shells).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         ),
       deferMcpTools: options.settings.deferMcpTools,

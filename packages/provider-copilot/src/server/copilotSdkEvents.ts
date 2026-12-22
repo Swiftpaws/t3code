@@ -636,13 +636,9 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
         // The SDK's types leave this event out. Copilot streams the reply again from its start.
         if (raw?.type === "assistant.turn_retry") {
           // Replayed messages are shown whole as they are.
-          if (
-            options.replay !== true &&
-            isMainAgent(event) &&
-            stringField(unknownRecord(raw.data), "reason") === "streaming_error"
-          ) {
+          if (options.replay !== true && isMainAgent(event)) {
             retried = true;
-            restarting = true;
+            restarting ||= stringField(unknownRecord(raw.data), "reason") === "streaming_error";
           }
           return [];
         }

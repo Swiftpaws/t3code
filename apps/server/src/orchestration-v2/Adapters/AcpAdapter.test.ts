@@ -81,6 +81,11 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import {
+  CheckpointRollbackExecutionError,
+  ROLLBACK_WORK_RUNNING_MESSAGE,
+  rollbackFailureClientMessage,
+} from "../CheckpointRollbackService.ts";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import { makeTurnInput } from "./AcpAdapter.testkit.ts";
@@ -4070,6 +4075,39 @@ describe("AcpAdapter", () => {
         forceNewNativeThread: true,
       });
       assert.equal(acp.closedRuntimes(), 0);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("refuses any rollback, and says why, while the agent cannot stop its own work", () =>
+    Effect.gen(function* () {
+      const acp = yield* openAcpHarness({
+        flavor: {
+          prepareRollback: () =>
+            Effect.fail(EffectAcpErrors.AcpRequestError.internalError("still running")),
+        },
+      });
+      const checkpointId = CheckpointId.make("checkpoint-acp-rollback-refused");
+      const providerThread = acp.thread.currentProviderThread();
+      const cause = yield* acp.harness.session
+        .rollbackThread({
+          providerThread,
+          providerThreadTurns: [],
+          target: { type: "thread_start", checkpointId, appRunOrdinal: 0 },
+        })
+        .pipe(Effect.flip);
+      assert.include(String(cause.cause), "still running");
+      assert.strictEqual(
+        rollbackFailureClientMessage(
+          new CheckpointRollbackExecutionError({
+            reason: "unexpected-failure",
+            threadId: acp.threadId,
+            providerThreadId: providerThread.id,
+            checkpointId,
+            cause,
+          }),
+        ),
+        ROLLBACK_WORK_RUNNING_MESSAGE,
+      );
     }).pipe(Effect.provide(layerTest)),
   );
 

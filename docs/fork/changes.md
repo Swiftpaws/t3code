@@ -76,12 +76,12 @@ merge conflict in its files, and before porting something that touches it. Paths
   has started, and T3 Code never resends it. Turns with background subagents, an unread steer or
   Autopilot end as before. A turn a reaction can follow is named by its last event, because a
   reaction has no user message to rewind to; one that showed a reaction first is named by its own
-  message. A rewind is refused while a command Copilot could not stop still runs, because it
-  restores files.
-- **Stop ends what a command started, on Windows** (`endCopilotShellChildren` in
+  message. Any rewind first ends what still runs, and is refused when that fails, because it
+  restores files (`prepareRollback` in the shared ACP adapter).
+- **Stop ends what a command started, on Windows** (`endCopilotShells` in
   `copilotSdkClient.ts`). Copilot ends only the command's shell there, foreground or background, so a
-  dev server kept its port after Stop. Windows reuses process numbers, so only a process newer than
-  that shell counts as started by it. Other systems are not checked.
+  dev server kept its port after Stop. Windows reuses process numbers, so start times decide which
+  processes belong to that shell. Other systems are not checked.
 - **`/autopilot` stays on until it is sent again**, as in Copilot. It is the only way into Autopilot
   from T3 Code, so it is not blocked like `/plan`; the reply says that it stays on.
 - **Fusion drafts are not shown** (`isProvisionalCopilotText` in `copilotSdkEvents.ts`). A Fusion

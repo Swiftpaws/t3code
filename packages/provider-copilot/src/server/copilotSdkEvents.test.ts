@@ -484,6 +484,10 @@ it("takes a retried message back once its new output arrives", () => {
     ["copilot-reply-6", "Cut"],
     ["copilot-reply-7", "Next"],
   ]);
+  // Nothing was shown before this retry, so only the whole answer brings it.
+  assert.deepEqual(shown(event("abort"), retry("other"), message("Late")), [
+    ["copilot-reply-8", "Late"],
+  ]);
 });
 
 it("shows only the text Copilot keeps of a Fusion phase or a refused attempt", () => {

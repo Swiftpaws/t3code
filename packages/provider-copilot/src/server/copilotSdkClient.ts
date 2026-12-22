@@ -632,10 +632,11 @@ interface WindowsProcess {
 const SHELL_START_TOLERANCE_MS = 2_000;
 
 /**
- * What these shells started, and what that started. Windows gives a dead process's number to a new
- * one, so a process older than its supposed parent belongs to something else.
+ * These shells as far as they still run, what they started, and what that started. Windows gives a
+ * dead process's number to a new one: a process older than its supposed parent belongs to something
+ * else, and so does everything below a process that got a shell's number later.
  */
-export function copilotShellDescendants(
+export function copilotShellProcesses(
   processes: ReadonlyArray<WindowsProcess>,
   shells: ReadonlyArray<CopilotShellProcess>,
 ): ReadonlyArray<number> {
@@ -645,6 +646,12 @@ export function copilotShellDescendants(
     if (Number.isFinite(started)) startedAtMs.set(pid, started - SHELL_START_TOLERANCE_MS);
   }
   const found: Array<number> = [];
+  for (const { pid, createdAtMs } of processes) {
+    const started = startedAtMs.get(pid);
+    if (started === undefined) continue;
+    if (createdAtMs > started + 2 * SHELL_START_TOLERANCE_MS) startedAtMs.delete(pid);
+    else found.push(pid);
+  }
   // Oldest first, so a parent is always known before its children.
   for (const next of processes.toSorted((a, b) => a.createdAtMs - b.createdAtMs)) {
     const parentStarted = startedAtMs.get(next.parentPid);
@@ -660,10 +667,10 @@ const LIST_WINDOWS_PROCESSES =
   'Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | Where-Object CreationDate | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$(([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds())" }';
 
 /**
- * On Windows Copilot ends only a command's shell, so a dev server that shell started runs on. Such a
- * process still names the shell as its parent after the shell has gone.
+ * On Windows Copilot ends at most a command's shell, so a dev server that shell started runs on. Such
+ * a process still names the shell as its parent after the shell has gone.
  */
-export const endCopilotShellChildren = Effect.fnUntraced(
+export const endCopilotShells = Effect.fnUntraced(
   function* (shells: ReadonlyArray<CopilotShellProcess>) {
     if ((yield* HostProcess.Platform) !== "win32") return;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -681,7 +688,7 @@ export const endCopilotShellChildren = Effect.fnUntraced(
         ? []
         : [{ pid, parentPid, createdAtMs }];
     });
-    const left = copilotShellDescendants(processes, shells);
+    const left = copilotShellProcesses(processes, shells);
     if (left.length === 0) return;
     const taskkill = yield* spawner.spawn(
       ChildProcess.make(
@@ -693,7 +700,7 @@ export const endCopilotShellChildren = Effect.fnUntraced(
     yield* taskkill.exitCode;
   },
   // With Copilot's own limits on Stop, this stays inside the 15 seconds the server gives it.
-  (effect) => effect.pipe(Effect.scoped, Effect.timeout("6 seconds"), Effect.ignore),
+  (effect) => effect.pipe(Effect.scoped, Effect.timeout("5 seconds"), Effect.ignore),
 );
 
 export function resolveQuotaResetDate(input: {

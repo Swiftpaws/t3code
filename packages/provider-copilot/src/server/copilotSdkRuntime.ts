@@ -86,6 +86,8 @@ const STOP_TIMEOUT = Duration.seconds(10);
 const TODOS_TIMEOUT = Duration.seconds(5);
 // Stop needs a few of these in a row, and the server waits 15 seconds for all of it.
 const TASKS_TIMEOUT = Duration.seconds(3);
+/** An answered turn stays open without this answer, so it gets longer. */
+const CLOSE_TIMEOUT = Duration.seconds(5);
 /** Copilot reacts to a finished command about a second after listing it as finished. */
 const REACTION_WAIT = Duration.seconds(3);
 
@@ -116,11 +118,6 @@ const requestError = (method: string, cause: unknown, data?: unknown) =>
     method,
     data,
   });
-
-const COMMANDS_BLOCK_REWIND = "commands-still-running";
-/** A rewind restores files, which a command that still runs could write to again. */
-export const isCopilotRewindBlocked = (error: AcpErrors.AcpError) =>
-  error._tag === "AcpRequestError" && error.data === COMMANDS_BLOCK_REWIND;
 
 const NOTHING_TO_COMPACT = "Nothing to compact.";
 const NOTHING_TO_COMPACT_MESSAGE = {
@@ -173,6 +170,7 @@ export interface CopilotSdkControls {
   }) => Effect.Effect<string, AcpErrors.AcpError>;
   readonly disconnected: () => boolean;
   readonly compact: Effect.Effect<"nothing-to-compact" | void, AcpErrors.AcpError>;
+  readonly quiet: Effect.Effect<void, AcpErrors.AcpError>;
   readonly rollback: (turnEventId: string) => Effect.Effect<void, AcpErrors.AcpError>;
   readonly stopTask: (taskId: string) => Effect.Effect<void, AcpErrors.AcpError>;
   readonly reportCommands: (to: CopilotSdkCommandReports) => Effect.Effect<void>;
@@ -253,6 +251,10 @@ export const rollbackCopilotSdkSession = (
   requireControls(runtime, "copilot/rollback").pipe(
     Effect.flatMap((controls) => controls.rollback(turnEventId)),
   );
+
+/** Ends what Copilot still runs. Fails when something could not be stopped. */
+export const quietCopilotSdkSession = (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) =>
+  requireControls(runtime, "copilot/rollback").pipe(Effect.flatMap((controls) => controls.quiet));
 
 export const stopCopilotSdkTask = (
   runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
@@ -420,8 +422,8 @@ export type CopilotSdkRuntimeOptions = Pick<
   /** Whether the session is working on a prompt it has received, which a steer can join. */
   readonly onSteerable?: (sessionId: string, steerable: boolean) => void;
   readonly onTermination?: (error: AcpErrors.AcpError) => Effect.Effect<void>;
-  /** Ends what a stopped command's shell leaves running. */
-  readonly endShellChildren?: (shells: ReadonlyArray<CopilotShellProcess>) => Effect.Effect<void>;
+  /** Ends the shells of stopped commands and what they started, as far as Copilot leaves it. */
+  readonly endShells?: (shells: ReadonlyArray<CopilotShellProcess>) => Effect.Effect<void>;
 };
 
 interface RunningCommand {
@@ -642,6 +644,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       if (dropped.reaction === undefined) continue;
       dropped.reaction.state = "dropped";
       Deferred.doneUnsafe(dropped.reaction.shown, Exit.void);
+      if (dropped.closing !== undefined) Deferred.doneUnsafe(dropped.closing, Exit.void);
       Deferred.doneUnsafe(dropped.done, Exit.succeed({ stopReason: "cancelled" }));
     }
   };
@@ -656,6 +659,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     if (prompt.userCancelled) drop(prompt.successor);
     else if (prompt.successor !== undefined) openReaction(prompt.successor);
     prompt.successor = undefined;
+    // A request held for the turn's end must not wait for a check that no longer comes.
+    if (prompt.closing !== undefined) yield* Deferred.succeed(prompt.closing, undefined);
     yield* Deferred.completeWith(prompt.done, result);
   });
 
@@ -677,8 +682,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     };
   };
 
-  const listTasks = (source: CopilotSdkSession) =>
-    sdk("tasks/list", () => source.tasks()).pipe(Effect.timeout(TASKS_TIMEOUT));
+  const listTasks = (source: CopilotSdkSession, limit = TASKS_TIMEOUT) =>
+    sdk("tasks/list", () => source.tasks()).pipe(Effect.timeout(limit));
 
   const attachedShells = (tasks: ReadonlyArray<CopilotSdkTask>) =>
     tasks.flatMap((task) =>
@@ -716,7 +721,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
             : Effect.void,
         ),
       ),
-      Effect.repeat({ while: () => runningCommands.length > 0 }),
+      Effect.repeat({
+        while: () => runningCommands.length > 0 || activePrompt?.reaction?.state === "held",
+      }),
       Effect.catch((error) => options.onTermination?.(error) ?? Effect.void),
       Effect.ensuring(
         Effect.sync(() => {
@@ -819,8 +826,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     );
     const [left] = yield* Effect.all(
       [
-        listCommands(source).pipe(Effect.orElseSucceed(() => commands)),
-        shells.length === 0 ? Effect.void : (options.endShellChildren?.(shells) ?? Effect.void),
+        listTasks(source).pipe(
+          Effect.map(attachedShells),
+          Effect.orElseSucceed(() => commands),
+        ),
+        shells.length === 0 ? Effect.void : (options.endShells?.(shells) ?? Effect.void),
       ],
       { concurrency: "unbounded" },
     );
@@ -830,18 +840,27 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     );
   });
 
-  /** For a session that is left or rewound: nothing it still runs may speak up later. */
+  const abortReaction = Effect.fnUntraced(function* (source: CopilotSdkSession) {
+    if (activePrompt?.reaction === undefined) return true;
+    const aborted = yield* sdk("session/cancel", () => source.abort()).pipe(
+      Effect.timeout(TASKS_TIMEOUT),
+      Effect.option,
+    );
+    dropReactions();
+    return aborted._tag === "Some";
+  });
+
+  /**
+   * For a session that is left or rewound: nothing it still runs may speak up later. Returns
+   * whether everything stopped.
+   */
   const silence = Effect.fnUntraced(function* (source: CopilotSdkSession) {
     // Asked for first: once an abort has ended the commands, Copilot no longer lists them.
     const running = hasHadTasks ? yield* listShells(source) : [];
-    if (activePrompt?.reaction !== undefined) {
-      yield* sdk("session/cancel", () => source.abort()).pipe(
-        Effect.timeout(TASKS_TIMEOUT),
-        Effect.ignore,
-      );
-    }
-    dropReactions();
+    const aborted = yield* abortReaction(source);
     if (running.length > 0 || runningCommands.length > 0) yield* stopCommands(source, running);
+    // Another command can have ended meanwhile.
+    return (yield* abortReaction(source)) && aborted && runningCommands.length === 0;
   });
 
   const closePrompt = Effect.fnUntraced(function* (
@@ -850,9 +869,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     closing: Deferred.Deferred<void>,
   ) {
     const left = yield* Effect.all({
-      tasks: listTasks(source),
+      tasks: listTasks(source, CLOSE_TIMEOUT),
       mode: sdk("session/mode", async () => source.currentMode?.()).pipe(
-        Effect.timeout(TASKS_TIMEOUT),
+        Effect.timeout(CLOSE_TIMEOUT),
       ),
     }).pipe(Effect.option);
     if (prompt.steerSent !== undefined) yield* Deferred.await(prompt.steerSent);
@@ -893,7 +912,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     prompt: ActivePrompt,
     error: AcpErrors.AcpError,
   ) {
-    if (commandReports !== undefined && hasHadTasks) yield* refreshRunningCommands(source);
+    if (commandReports !== undefined && hasHadTasks) {
+      // A command that ends during this read is answered in a turn of its own.
+      prompt.closing ??= Deferred.makeUnsafe();
+      yield* refreshRunningCommands(source);
+    }
     if (prompt === activePrompt) yield* nameTurnEnd(prompt);
     if (prompt === activePrompt) yield* settlePrompt(Effect.fail(error));
   });
@@ -916,7 +939,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     yield* Effect.sleep(REACTION_WAIT).pipe(
       Effect.andThen(
         Effect.suspend(() => {
-          if (commandEnd !== checked) return Effect.void;
+          if (commandEnd !== checked || session !== source) return Effect.void;
           settleCommandEnd();
           return refreshRunningCommands(source);
         }),
@@ -1151,7 +1174,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         // Autopilot can stop with commands running; an idle session has none.
         const left = commandsWake
           ? []
-          : yield* listCommands(source).pipe(Effect.orElseSucceed(() => []));
+          : yield* listCommands(source).pipe(Effect.orElseSucceed(() => runningCommands));
         yield* showCommands(source, left);
       }
       const summary = autopilotSummary.take();
@@ -1278,7 +1301,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   const whenShown = <A>(
     requestId: string | undefined,
     answer: () => A | Promise<A>,
-    refuse: () => A,
+    refuse: (isSettled: boolean) => A,
   ): A | Promise<A> => {
     if (shownLater() === undefined) return answer();
     if (requestId !== undefined) heldRequests.add(requestId);
@@ -1291,7 +1314,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     ).then(() => {
       // Copilot can settle a request itself in the meantime.
       const isOpen = requestId === undefined || heldRequests.delete(requestId);
-      return isOpen && activePrompt !== undefined ? answer() : refuse();
+      return isOpen && activePrompt !== undefined ? answer() : refuse(!isOpen);
     });
   };
 
@@ -1599,7 +1622,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           whenShown<Awaited<ReturnType<typeof onPermissionRequest>>>(
             invocation.requestId,
             () => onPermissionRequest(request, invocation),
-            () => ({ kind: "reject" }),
+            (isSettled) => ({ kind: isSettled ? "no-result" : "reject" }),
           ),
         ...(sandbox?.enabled === true ? { sandbox } : {}),
       },
@@ -1685,7 +1708,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
 
   const adopt = Effect.fnUntraced(function* (next: CopilotSdkSession) {
     const previousSessionId = session?.sessionId;
-    if (session !== undefined && previousSessionId !== next.sessionId) yield* silence(session);
+    if (session !== undefined && previousSessionId !== next.sessionId) {
+      yield* silence(session);
+      yield* showCommands(session, []);
+      commandsWake = true;
+    }
     dropReactions();
     settleCommandEnd();
     unsubscribe?.();
@@ -1850,25 +1877,33 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         if (activePrompt !== undefined) activePrompt.userCancelled = true;
       }),
     ),
-    Effect.flatMap((active) =>
-      Effect.all(
-        [
-          // Asked for first: once the abort has ended the commands, Copilot no longer lists them.
-          commandReports === undefined ? Effect.succeed([]) : listShells(active),
-          sdk("session/cancel", () => abortOnce(active)).pipe(Effect.exit),
-          sdk("session/cancel", () => active.abortCompaction()).pipe(Effect.ignore),
-        ],
-        { concurrency: "unbounded" },
-      ).pipe(
-        Effect.tap(([running]) =>
-          session === active && (running.length > 0 || runningCommands.length > 0)
-            ? stopCommands(active, running)
-            : Effect.void,
-        ),
-        Effect.flatMap(([, aborted]) => aborted),
-      ),
+    Effect.flatMap(
+      Effect.fnUntraced(function* (active) {
+        const aborted = yield* Deferred.make<void, AcpErrors.AcpError>();
+        const [running] = yield* Effect.all(
+          [
+            // Asked for first: once the abort has ended the commands, Copilot no longer lists them.
+            commandReports === undefined ? Effect.succeed([]) : listShells(active),
+            sdk("session/cancel", () => abortOnce(active)).pipe(
+              Deferred.into(aborted),
+              Effect.forkIn(scope, { startImmediately: true }),
+              // The commands have to end even when Copilot never answers this.
+              Effect.andThen(Deferred.await(aborted).pipe(Effect.timeout(TASKS_TIMEOUT))),
+              Effect.exit,
+            ),
+            sdk("session/cancel", () => active.abortCompaction()).pipe(
+              Effect.timeout(TASKS_TIMEOUT),
+              Effect.ignore,
+            ),
+          ],
+          { concurrency: "unbounded" },
+        );
+        if (session === active && (running.length > 0 || runningCommands.length > 0)) {
+          yield* stopCommands(active, running);
+        }
+        yield* Deferred.await(aborted);
+      }),
     ),
-    Effect.asVoid,
   );
 
   const switchModel = Effect.fnUntraced(function* (
@@ -2093,16 +2128,13 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         );
       }
     }),
+    quiet: Effect.gen(function* () {
+      if (session !== undefined && !(yield* silence(session))) {
+        return yield* requestError("copilot/rollback", "Copilot could not stop what still runs.");
+      }
+    }),
     rollback: Effect.fnUntraced(function* (turnEventId) {
       const active = yield* requireSession;
-      yield* silence(active);
-      if (runningCommands.length > 0) {
-        return yield* requestError(
-          "copilot/rollback",
-          "Copilot could not stop a command that is still running. Stop it, then go back again.",
-          COMMANDS_BLOCK_REWIND,
-        );
-      }
       const history = yield* sdk("copilot/rollback", () => active.history());
       if (!history.some((event) => event.id === turnEventId)) {
         return yield* new AcpErrors.AcpRequestError({
@@ -2497,12 +2529,30 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     Effect.gen(function* () {
       unsubscribe?.();
       // Closing only suspends the session's work, which can leave a command running.
-      if (session !== undefined && commandReports !== undefined) {
-        const running = client.connected() ? yield* listShells(session) : runningCommands;
-        if (running.length > 0) yield* stopCommands(session, running);
+      const closing = commandReports === undefined ? undefined : session;
+      let running: ReadonlyArray<RunningCommand> = [];
+      if (closing !== undefined) {
+        running = runningCommands;
+        if (client.connected()) {
+          [running] = yield* Effect.all(
+            [
+              listShells(closing),
+              // A reply that goes on could start another command.
+              activePrompt === undefined
+                ? Effect.void
+                : sdk("session/cancel", () => abortOnce(closing)).pipe(
+                    Effect.timeout(TASKS_TIMEOUT),
+                    Effect.ignore,
+                  ),
+            ],
+            { concurrency: "unbounded" },
+          );
+        }
+        if (running.length > 0) yield* stopCommands(closing, running);
       }
       yield* sdk("session/close", () => client.stop()).pipe(
-        Effect.timeout(STOP_TIMEOUT),
+        // Stop between turns ends here too, and the server's 15 seconds cover all of it.
+        Effect.timeout(running.length > 0 ? TASKS_TIMEOUT : STOP_TIMEOUT),
         Effect.catch(() => sdk("session/close", () => client.forceStop()).pipe(Effect.ignore)),
       );
     }),
