@@ -140,6 +140,7 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
 ## Known gaps
 
 - A turn shows as running until every background agent and attached shell has ended.
+- When Copilot refuses a Flex attempt and starts over, the refused attempt's thoughts stay visible.
 - Copilot High and Max (Fusion) are covered by tests with recorded event shapes only; no live run.
 - sensslen's provider changes some behaviour shared by all providers without tests (when a
   follow-up steers versus queues, and the status of ACP proposed plans) and turns on Copilot's MCP

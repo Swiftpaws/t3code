@@ -535,6 +535,16 @@ it("shows only the text Copilot keeps of a Fusion phase or a refused attempt", (
       ["copilot-reply-4", "Again"],
     ],
   );
+  // Two messages can stream back to back, and only the refused one goes.
+  assert.deepEqual(
+    shown(
+      event("user.message", {}),
+      live("assistant.message_delta", { messageId: "m7", deltaContent: "One" }),
+      live("assistant.message_delta", { messageId: "m8", deltaContent: "Two" }),
+      live("assistant.service_tier_wait", { discardedMessageIds: ["m8"] }),
+    ),
+    [["copilot-reply-5", "One"], ["copilot-reply-6", "Two"], ["copilot-reply-6"]],
+  );
 });
 
 it("keeps Autopilot's summary only when no reply says what it did", () => {

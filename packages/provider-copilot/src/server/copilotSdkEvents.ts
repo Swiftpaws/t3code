@@ -340,6 +340,7 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
   const streamedReplies = new Map<string, Array<string>>();
   const streamedThoughts = new Set<string>();
   let replyOpen = false;
+  let openMessageId: string | undefined;
   let replies = 0;
   /** A retried message starts over: what it showed so far goes once its new output arrives. */
   let retried = false;
@@ -366,12 +367,14 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
     return withdraw(withdrawn);
   };
   const replyText = (text: string, sdkMessageId: string): AcpSchema.SessionUpdate => {
-    if (!replyOpen) {
+    // Copilot can discard one message and keep the one before it, so each has its own reply.
+    if (!replyOpen || openMessageId !== sdkMessageId) {
       const replyId = `copilot-reply-${replies++}`;
       shownReplies.push(replyId);
       streamedReplies.set(sdkMessageId, [...(streamedReplies.get(sdkMessageId) ?? []), replyId]);
     }
     replyOpen = true;
+    openMessageId = sdkMessageId;
     return {
       sessionUpdate: "agent_message_chunk",
       messageId: shownReplies.at(-1)!,
@@ -409,7 +412,7 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
         if (
           options.replay === true ||
           !isMainAgent(event) ||
-          event.data.fusion === undefined ||
+          event.data.fusion?.commitId === undefined ||
           event.data.content === "" ||
           streamedThoughts.has(event.data.reasoningId)
         ) {
@@ -595,7 +598,9 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
         const unstreamed =
           content.trim() !== "" &&
           ((retried && shownReplies.length === 0) ||
-            (fusion !== undefined && options.replay !== true && !streamedReplies.has(messageId)));
+            (fusion?.commitId !== undefined &&
+              options.replay !== true &&
+              !streamedReplies.has(messageId)));
         const reply = unstreamed ? [replyText(content, messageId)] : [];
         endMessage();
         return [
@@ -608,7 +613,7 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
         ];
       }
       case "assistant.turn_start":
-        if (event.agentId === undefined) endTurn();
+        if (event.agentId === undefined) endMessage();
         return [];
       case "user.message":
         if (event.agentId === undefined) endTurn();
