@@ -90,9 +90,12 @@ interface SerializedFile {
   readonly cs: unknown;
 }
 
+/** Raised when Copilot charges are read differently, so saved ones are read again. */
+const COPILOT_CREDITS_REVISION = 2;
+
 interface SerializedCache {
   readonly grokTurnFallback?: boolean;
-  readonly copilotCredits?: boolean;
+  readonly copilotCredits?: number;
   readonly version: number;
   readonly models: readonly string[];
   readonly sessions: readonly string[];
@@ -179,7 +182,7 @@ export function makeScanCacheWriter(): (
       ...extra,
       version: USAGE_SCAN_CACHE_VERSION,
       grokTurnFallback: true,
-      copilotCredits: true,
+      copilotCredits: COPILOT_CREDITS_REVISION,
       models: tables.models,
       sessions: tables.sessions,
     });
@@ -410,7 +413,7 @@ export function decodeScanCache(
     const legacy =
       (entry.p === "claude" && version < 19) ||
       (entry.p === "grok" && (version < 21 || root.grokTurnFallback !== true)) ||
-      (entry.p === "githubCopilot" && root.copilotCredits !== true) ||
+      (entry.p === "githubCopilot" && root.copilotCredits !== COPILOT_CREDITS_REVISION) ||
       (format.state !== undefined &&
         (version < 6 ||
           (entry.p === "codex" && (version < 14 || (version < 15 && malformedCount > 0)))));
