@@ -348,6 +348,17 @@ export interface AcpAdapterExtensionContext {
     readonly sessionId: string;
     readonly state: "running" | "idle";
   }) => Effect.Effect<void>;
+  /** Starts a run for a reply the agent began by itself; `followContinuation` then follows it. */
+  readonly offerContinuation: (notice: {
+    readonly sessionId: string;
+    readonly taskId: string;
+    readonly report: BackgroundWorkReport;
+  }) => Effect.Effect<void>;
+  /** Every command still running in the agent, for one that reports them outside ACP. */
+  readonly reportBackgroundCommands: (notice: {
+    readonly sessionId: string;
+    readonly commands: ReadonlyArray<{ readonly id: string; readonly command: string }>;
+  }) => Effect.Effect<void>;
   readonly requestUserInput: (
     input: AcpAdapterUserInputRequest,
     requestContext: EffectAcpProtocol.AcpRequestContext,
@@ -811,6 +822,10 @@ export interface AcpAdapterFlavor {
     readonly nativeTurnId: (
       notification: EffectAcpSchema.SessionNotification,
     ) => string | undefined;
+    /** Replaces the id above, for a turn that more than its own prompt can follow. */
+    readonly nativeTurnEndId?: (
+      notification: EffectAcpSchema.SessionNotification,
+    ) => string | undefined;
     readonly forkMeta: (
       nativeTurnId: string,
     ) => NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]>;
@@ -945,6 +960,13 @@ export interface AcpAdapterFlavor {
   readonly terminateRuntimeProcessGroupOnInterrupt?: boolean;
   readonly preserveRuntimeOnSettledInterrupt?: boolean;
   readonly enablePostSettleContinuation?: AcpNegotiatedFlag;
+  /**
+   * Follows the reply behind `offerContinuation` like a prompt, for an agent that holds that
+   * reply's output until its run is there. Output outside a turn then never starts a run.
+   */
+  readonly followContinuation?: (
+    runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
   /** Background commands live in the agent process and die if idle release closes it. */
   readonly backgroundTasksEndWithProcess?: true;
   /** A native request after prompt settlement starts a continuation before it is handled. */
@@ -8080,7 +8102,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const bufferPostSettleWake = Effect.fnUntraced(function* (
           notification: EffectAcpSchema.SessionNotification,
         ) {
-          if (!postSettleContinuationEnabled || continuationRequests === undefined) {
+          if (
+            !postSettleContinuationEnabled ||
+            continuationRequests === undefined ||
+            flavor.followContinuation !== undefined
+          ) {
             return {
               buffered: false,
               offerContinuation: false,
@@ -9897,6 +9923,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   context.nativePromptId ??= nativePromptId;
                 }
               }
+              const nativeTurnEndId = flavor.forkFromTurn?.nativeTurnEndId?.(rawNotification);
+              if (nativeTurnEndId !== undefined) {
+                const context = yield* Ref.get(activeTurn);
+                if (context !== null && context.nativeThreadId === rawNotification.sessionId) {
+                  context.nativePromptId = nativeTurnEndId;
+                }
+              }
               const injectedSteerId = flavor.steering?.injectedSteerId?.(rawNotification);
               if (injectedSteerId !== undefined) {
                 yield* Deferred.succeed(steerInjection(injectedSteerId), undefined);
@@ -10587,6 +10620,42 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       yield* Deferred.succeed(context.foregroundIdle, undefined);
                       yield* finalizeTurn(context, "completed");
                     }
+                  }),
+                ).pipe(Effect.asVoid),
+              offerContinuation: (notice) =>
+                runRuntimeCallbackAtGeneration(
+                  handlerGeneration,
+                  Effect.gen(function* () {
+                    if (yield* Ref.get(stoppedRunQuarantine)) return;
+                    if ((yield* Ref.get(activeSessionId)) !== notice.sessionId) return;
+                    yield* Ref.update(wakeReports, ({ reports, offered }) => ({
+                      reports: new Map(reports).set(notice.taskId, notice.report),
+                      offered,
+                    }));
+                    yield* offerContinuationRun(notice.sessionId);
+                  }),
+                ).pipe(Effect.asVoid),
+              reportBackgroundCommands: ({ sessionId, commands }) =>
+                runRuntimeCallbackAtGeneration(
+                  handlerGeneration,
+                  Effect.gen(function* () {
+                    if (yield* Ref.get(stoppedRunQuarantine)) return;
+                    if ((yield* Ref.get(activeSessionId)) !== sessionId) return;
+                    for (const { id, command } of commands) {
+                      agentTerminalsById.set(
+                        sessionScopedId(sessionId, id),
+                        applyAcpAgentTerminalUpdate(undefined, {
+                          sessionUpdate: "terminal_update",
+                          terminalId: id,
+                          command,
+                        }),
+                      );
+                    }
+                    agentBackgroundWork = commands.map(({ id }) => ({
+                      type: "terminal",
+                      terminalId: id,
+                    }));
+                    yield* refreshSettledBackgroundRoster(sessionId);
                   }),
                 ).pipe(Effect.asVoid),
               applyBackgroundTaskMutation: (incoming) =>
@@ -11769,8 +11838,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           );
           const goalEnded =
             context.input.providerThread.goal != null || previousProviderThread?.goal != null;
+          const commandsOutliveTurn =
+            settledStatus === "completed" ||
+            // The agent survived the failure, and with it the commands it reported.
+            (settledStatus === "failed" &&
+              threadDisposition === "reusable" &&
+              flavor.followContinuation !== undefined);
           const pendingBackgroundTasks =
-            settledStatus === "completed" && !directStopQuarantine
+            commandsOutliveTurn && !directStopQuarantine
               ? [
                   ...(yield* pendingDetachedAwaitedTasks(context.nativeThreadId, context)),
                   ...(context.nativeThreadId === (yield* Ref.get(activeSessionId))
@@ -13346,6 +13421,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 reports: new Map([...reports].filter(([key]) => !offered.has(key))),
                 offered: noWakeReports.offered,
               }));
+              const followContinuation = flavor.followContinuation;
+              if (followContinuation !== undefined) {
+                yield* followPrompt(
+                  context,
+                  () =>
+                    Deferred.succeed(context.promptDispatched, undefined).pipe(
+                      Effect.andThen(followContinuation(runtime)),
+                    ),
+                  {
+                    generation: yield* Ref.get(runtimeCallbackGeneration),
+                    checkPromptOutcome: undefined,
+                    promptParts: null,
+                    compactSession: undefined,
+                  },
+                ).pipe(Effect.forkIn(sessionScope));
+                return;
+              }
               const takeWakeBuffer = Ref.modify(wakeBuffer, (current) => {
                 const next: Array<EffectAcpSchema.SessionNotification> = [];
                 return [
@@ -14875,6 +14967,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       return {
                         providerThread: {
                           ...rollbackInput.providerThread,
+                          ...(flavor.followContinuation === undefined
+                            ? {}
+                            : { pendingBackgroundTasks: [] }),
                           status: "idle" as const,
                           updatedAt: yield* DateTime.now,
                         },
@@ -14890,6 +14985,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   return {
                     providerThread: {
                       ...rollbackInput.providerThread,
+                      ...(flavor.followContinuation === undefined
+                        ? {}
+                        : { pendingBackgroundTasks: [] }),
                       nativeThreadRef: {
                         driver,
                         nativeId: replacement.sessionId,
