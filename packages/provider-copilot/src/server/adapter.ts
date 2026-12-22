@@ -178,7 +178,7 @@ export interface GitHubCopilotAdapterOptions {
 type CopilotRuntimeInput = AcpAdapterRuntimeInput &
   Pick<
     CopilotSdkRuntimeOptions,
-    "onCommands" | "customModels" | "disabledMcpServers" | "mcpSignInDismissed"
+    "onCommands" | "onSteerable" | "customModels" | "disabledMcpServers" | "mcpSignInDismissed"
   >;
 
 const makeMcpPreferences = Effect.gen(function* () {
@@ -206,6 +206,7 @@ function makeFlavor(
 ): AcpAdapterFlavor {
   const routing = makeCopilotSubagentRouting();
   const sessionSkills = new Map<string, ReadonlySet<string>>();
+  const steerableSessions = new Set<string>();
   const skillCommandText = (sessionId: string, text: string) =>
     copilotSkillCommandText(text, (name) => sessionSkills.get(sessionId)?.has(name) === true);
   const customModels = readCustomModelEntries(options.settings.customModels).map(
@@ -231,6 +232,8 @@ function makeFlavor(
       ...copilotSdkSteering,
       // Copilot runs skills only between turns and ignores one sent as a steer.
       declines: (sessionId, text) => {
+        // Sent ahead of the prompt, it would start a turn of its own; declining queues it.
+        if (!steerableSessions.has(sessionId)) return true;
         const command = copilotSlashCommand(skillCommandText(sessionId, text));
         return (
           command !== undefined &&
@@ -285,6 +288,10 @@ function makeFlavor(
         onCommands: (id, commands) => {
           if (commands.length === 0) sessionSkills.delete(id);
           else sessionSkills.set(id, copilotSkillCommandNames(commands));
+        },
+        onSteerable: (id, steerable) => {
+          if (steerable) steerableSessions.add(id);
+          else steerableSessions.delete(id);
         },
       });
     }),

@@ -349,6 +349,32 @@ it.effect("steers a working main agent inside its turn, stopping nothing", () =>
   }).pipe(Effect.scoped),
 );
 
+it.effect("takes no steer until Copilot has the prompt", () =>
+  Effect.gen(function* () {
+    const fakes = makeFakes();
+    const steerable: Array<boolean> = [];
+    const runtime = yield* makeCopilotSdkRuntime({
+      cwd: "/repo",
+      client: fakes.client,
+      onSteerable: (_sessionId, next) => steerable.push(next),
+    });
+    yield* runtime.start();
+    const gate = fakes.holdPermissionChecks();
+    const prompt = yield* runtime
+      .prompt({ prompt: [{ type: "text", text: "go" }] })
+      .pipe(Effect.forkChild);
+    yield* Effect.promise(() => gate.entered);
+
+    const failure = yield* runtime.copilotSdk.steer({ text: "change course" }).pipe(Effect.flip);
+
+    assert.include(failure.message, "no running turn");
+    assert.deepEqual([fakes.calls, steerable], [[], []]);
+    gate.release();
+    yield* runtime.cancel;
+    yield* Fiber.join(prompt);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("reports cancelled when the user cancels while a steer is in flight", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();

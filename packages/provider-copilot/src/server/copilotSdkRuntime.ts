@@ -305,6 +305,8 @@ export type CopilotSdkRuntimeOptions = Pick<
   readonly disabledMcpServers?: Effect.Effect<ReadonlyArray<string>>;
   readonly mcpSignInDismissed?: (server: string) => Effect.Effect<boolean>;
   readonly onCommands?: (sessionId: string, commands: ReadonlyArray<CopilotSdkCommand>) => void;
+  /** Whether the session is working on a prompt it has received, which a steer can join. */
+  readonly onSteerable?: (sessionId: string, steerable: boolean) => void;
   readonly onTermination?: (error: AcpErrors.AcpError) => Effect.Effect<void>;
 };
 
@@ -1434,6 +1436,10 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       }));
       const target = activePrompt;
       const cancelsAtStart = cancelCount;
+      // Copilot starts a turn of its own for a steer that gets there before the prompt.
+      if (target === undefined || (yield* Deferred.await(target.messageId)) === undefined) {
+        return yield* requestError("copilot/steer", "There is no running turn to steer.");
+      }
       const messageId = yield* permissionLock.withPermits(1)(
         Effect.gen(function* () {
           yield* ensurePermissionMode(active);
@@ -1446,7 +1452,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           }
           // Terminal events for the steer can arrive before its id is known.
           const sent = yield* Deferred.make<void>();
-          if (target !== undefined) target.steerSent = sent;
+          target.steerSent = sent;
           // Copilot reads it before its next model request in this turn; nothing running stops.
           return yield* sdk("copilot/steer", () =>
             active.send({
@@ -1456,7 +1462,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
               ...(attachments.length === 0 ? {} : { attachments }),
             }),
           ).pipe(
-            Effect.tap((id) => Effect.sync(() => target?.steerIds.add(id))),
+            Effect.tap((id) => Effect.sync(() => target.steerIds.add(id))),
             Effect.ensuring(Deferred.succeed(sent, undefined)),
           );
         }),
@@ -1746,6 +1752,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     return yield* Effect.gen(function* () {
       const id = yield* boundedRpc("session/prompt", () => active.send(outgoing));
       yield* Deferred.succeed(messageId, id);
+      options.onSteerable?.(active.sessionId, true);
       if (promptOptions?.dispatched !== undefined) {
         yield* Deferred.succeed(promptOptions.dispatched, undefined);
       }
@@ -1759,6 +1766,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
               if (activePrompt === current) {
                 activePrompt = undefined;
                 promptUsage = undefined;
+                options.onSteerable?.(active.sessionId, false);
               }
             }),
           ),
