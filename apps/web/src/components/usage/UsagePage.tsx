@@ -769,7 +769,7 @@ function UsageOverview({
             const awaitingData = providerLoading && !providersWithData.has(provider);
             return (
               <div key={provider} className="flex flex-col gap-1">
-                <dl className="flex items-baseline justify-between gap-4">
+                <dl className="flex flex-wrap items-baseline justify-between gap-x-4">
                   <dt className="flex min-w-0 items-center gap-2 text-sm text-foreground">
                     <span
                       aria-hidden
@@ -794,7 +794,7 @@ function UsageOverview({
                   </dt>
                   <dd
                     className={cn(
-                      "shrink-0 text-sm font-medium text-foreground tabular-nums",
+                      "ml-auto shrink-0 text-sm font-medium text-foreground tabular-nums",
                       figureClass(providerLoading),
                     )}
                   >
