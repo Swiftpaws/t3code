@@ -824,9 +824,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const handler = permissionHandler;
     if (handler === undefined) return { kind: "reject" };
     const asking = activePrompt;
-    const sessionApproval = hostMayApprove
-      ? copilotSessionApproval(request, invocation.promptRequest)
-      : undefined;
+    // A CLI that refused Assisted would keep the answer for the whole session, not for the turn.
+    const sessionApproval =
+      hostMayApprove && cliPermissionMode === permissionMode
+        ? copilotSessionApproval(request, invocation.promptRequest)
+        : undefined;
     // Under Assisted review Copilot drops these answers when the turn ends.
     const approvalLifetime = permissionMode === "assisted" ? "this turn" : "this session";
     const presentation = copilotApprovalPresentation(request, invocation.promptRequest);

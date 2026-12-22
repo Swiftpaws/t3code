@@ -898,6 +898,41 @@ it.effect("falls back to Manual when Assisted is refused while the CLI is in all
   }).pipe(Effect.scoped),
 );
 
+// regression: "Always allow ... this turn" went on approving in later turns
+it.effect("offers no remembered approval when the CLI refused Assisted", () =>
+  Effect.gen(function* () {
+    const optionsOffered = Effect.fnUntraced(function* (refused: boolean) {
+      const fakes = makeFakes();
+      if (refused) fakes.refuseAssisted("manual");
+      const runtime = yield* makeCopilotSdkRuntime({
+        cwd: "/repo",
+        client: fakes.client,
+        runtimePolicy: { cwd: "/repo", interactionMode: "default", runtimeMode: "auto" },
+      });
+      const offered: Array<string> = [];
+      yield* runtime.handleRequestPermission(({ options }) =>
+        Effect.sync(() => {
+          offered.push(...options.map(({ kind }) => kind));
+          return { outcome: { outcome: "selected", optionId: "allow_once" } };
+        }),
+      );
+      yield* runtime.start();
+      const write = { kind: "write", canOfferSessionApproval: true, fileName: "a.txt" };
+      yield* Effect.promise(async () =>
+        fakes.sessionConfig().permissions!.onRequest!(write as unknown as PermissionRequest, {
+          sessionId: "session-1",
+          hostAutoApprovalAllowed: true,
+          promptRequest: write as never,
+        }),
+      );
+      return offered;
+    });
+
+    assert.include(yield* optionsOffered(false), "allow_always");
+    assert.notInclude(yield* optionsOffered(true), "allow_always");
+  }).pipe(Effect.scoped),
+);
+
 it.effect("does not send a steer that Stop overtook during its permission check", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();
