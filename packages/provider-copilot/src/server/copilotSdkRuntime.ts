@@ -1610,6 +1610,19 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     ),
   );
 
+  /** `/autopilot` changes the mode behind T3 Code, which goes back to the mode it knows after Plan. */
+  const followMode = Effect.fnUntraced(function* (active: CopilotSdkSession) {
+    if (active.currentMode === undefined) return undefined;
+    const mode = yield* boundedRpc("session/mode", () => active.currentMode!()).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (mode !== undefined && session === active) {
+      modeId = ACP_MODE_BY_SDK_MODE[mode];
+      yield* publishConfig;
+    }
+    return mode;
+  });
+
   const permissionsLabel = () => {
     if (permissionMode === "assisted") return "Auto";
     return options.runtimePolicy?.runtimeMode === "full-access" ? "Full access" : "Supervised";
@@ -1718,6 +1731,10 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         }),
       );
       if (result === undefined) return yield* stopped;
+      const autopilotNotice =
+        slash.name === "autopilot" && (yield* followMode(active)) === "autopilot"
+          ? "It stays on in this thread until you send `/autopilot` again."
+          : undefined;
       if (result.kind !== "agent-prompt") {
         if (result.kind === "set-model") yield* setConfigOption("model", result.model);
         const sandboxNotice =
@@ -1727,8 +1744,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
             ? yield* applySavedSandbox(active)
             : undefined;
         return yield* answer(
-          [copilotCommandResultText(result), sandboxNotice].filter(Boolean).join("\n\n") ||
-            undefined,
+          [copilotCommandResultText(result), sandboxNotice, autopilotNotice]
+            .filter(Boolean)
+            .join("\n\n") || undefined,
         );
       }
       // Copilot's own `displayPrompt` puts the arguments on the command's line.
