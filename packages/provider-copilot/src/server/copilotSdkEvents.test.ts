@@ -486,6 +486,57 @@ it("takes a retried message back once its new output arrives", () => {
   ]);
 });
 
+it("shows only the text Copilot keeps of a Fusion phase or a refused attempt", () => {
+  const translate = makeCopilotSdkEventTranslator();
+  const shown = (...events: ReadonlyArray<SessionEvent>) =>
+    events.flatMap(translate).flatMap((update): ReadonlyArray<ReadonlyArray<unknown>> => {
+      if (update.sessionUpdate === "agent_message") return [[update.messageId]];
+      if (update.sessionUpdate === "agent_thought_chunk" && update.content.type === "text") {
+        return [["thought", update.content.text]];
+      }
+      return update.sessionUpdate === "agent_message_chunk" && update.content.type === "text"
+        ? [[update.messageId, update.content.text]]
+        : [];
+    });
+  const live = (type: string, data: unknown) =>
+    ({ ...event(type, data), ephemeral: true }) as SessionEvent;
+  const draft = { fusionId: "f", phaseId: "draft" };
+  const kept = { ...draft, commitId: "c" };
+
+  assert.deepEqual(
+    shown(
+      live("assistant.reasoning_delta", { reasoningId: "r1", deltaContent: "Hm", fusion: draft }),
+      live("assistant.message_delta", { messageId: "m1", deltaContent: "Draft", fusion: draft }),
+      live("assistant.message", { messageId: "m1", content: "Draft", fusion: draft }),
+      event("assistant.reasoning", { reasoningId: "r2", content: "Sure", fusion: kept }),
+      event("assistant.message", { messageId: "m2", content: "Final", fusion: kept }),
+      live("assistant.message_delta", { messageId: "m3", deltaContent: "Live", fusion: kept }),
+      event("assistant.message", { messageId: "m3", content: "Live", fusion: kept }),
+    ),
+    [
+      ["thought", "Sure"],
+      ["copilot-reply-0", "Final"],
+      ["copilot-reply-1", "Live"],
+    ],
+  );
+  // The accepted message before the refused one stays.
+  assert.deepEqual(
+    shown(
+      live("assistant.message_delta", { messageId: "m4", deltaContent: "Kept" }),
+      event("assistant.message", { messageId: "m4", content: "Kept" }),
+      live("assistant.message_delta", { messageId: "m5", deltaContent: "Refused" }),
+      live("assistant.service_tier_wait", { discardedMessageIds: ["m5"] }),
+      live("assistant.message_delta", { messageId: "m6", deltaContent: "Again" }),
+    ),
+    [
+      ["copilot-reply-2", "Kept"],
+      ["copilot-reply-3", "Refused"],
+      ["copilot-reply-3"],
+      ["copilot-reply-4", "Again"],
+    ],
+  );
+});
+
 it("keeps Autopilot's summary only when no reply says what it did", () => {
   const text = event("assistant.message", { content: "Text." });
   const silent = event("assistant.message", { content: "" });

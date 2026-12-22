@@ -312,6 +312,20 @@ const isMainAgent = (event: SessionEvent) =>
   event.agentId === undefined &&
   stringField(unknownRecord(event.data), "parentToolCallId") === undefined;
 
+/**
+ * Text a Copilot Fusion phase wrote that Copilot may still throw away. What it keeps arrives again
+ * as an ordinary message.
+ */
+export const isProvisionalCopilotText = (event: SessionEvent) =>
+  (event.type === "assistant.message_delta" ||
+    event.type === "assistant.message" ||
+    event.type === "assistant.reasoning_delta" ||
+    event.type === "assistant.reasoning") &&
+  event.ephemeral === true &&
+  isMainAgent(event) &&
+  event.data.fusion !== undefined &&
+  event.data.fusion.commitId === undefined;
+
 const textBlock = (text: string) => ({ type: "text", text }) as const;
 
 /** Remembers each tool's input so a completed edit can report the same diff ACP does. */
@@ -322,6 +336,9 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
   const toolIdentities = new Map<string, ToolIdentity>();
   /** Where the message the main agent is streaming shows its text; a thought splits it. */
   let shownReplies: Array<string> = [];
+  /** The replies each of the turn's messages was streamed into, by Copilot's message id. */
+  const streamedReplies = new Map<string, Array<string>>();
+  const streamedThoughts = new Set<string>();
   let replyOpen = false;
   let replies = 0;
   /** A retried message starts over: what it showed so far goes once its new output arrives. */
@@ -333,20 +350,27 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
     retried = false;
     restarting = false;
   };
+  const endTurn = () => {
+    endMessage();
+    streamedReplies.clear();
+    streamedThoughts.clear();
+  };
+  const withdraw = (replyIds: ReadonlyArray<string>): ReadonlyArray<AcpSchema.SessionUpdate> =>
+    replyIds.map((messageId) => ({ sessionUpdate: "agent_message", messageId, content: [] }));
   const withdrawRetried = (): ReadonlyArray<AcpSchema.SessionUpdate> => {
     if (!restarting) return [];
     const withdrawn = shownReplies;
     shownReplies = [];
     replyOpen = false;
     restarting = false;
-    return withdrawn.map((messageId) => ({
-      sessionUpdate: "agent_message",
-      messageId,
-      content: [],
-    }));
+    return withdraw(withdrawn);
   };
-  const replyText = (text: string): AcpSchema.SessionUpdate => {
-    if (!replyOpen) shownReplies.push(`copilot-reply-${replies++}`);
+  const replyText = (text: string, sdkMessageId: string): AcpSchema.SessionUpdate => {
+    if (!replyOpen) {
+      const replyId = `copilot-reply-${replies++}`;
+      shownReplies.push(replyId);
+      streamedReplies.set(sdkMessageId, [...(streamedReplies.get(sdkMessageId) ?? []), replyId]);
+    }
     replyOpen = true;
     return {
       sessionUpdate: "agent_message_chunk",
@@ -356,18 +380,22 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
   };
 
   return (event: SessionEvent): ReadonlyArray<AcpSchema.SessionUpdate> => {
+    if (isProvisionalCopilotText(event)) return [];
     switch (event.type) {
       case "assistant.message_delta": {
         const content = textBlock(event.data.deltaContent);
         if (!isMainAgent(event)) return [{ sessionUpdate: "agent_message_chunk", content }];
         if (content.text === "") return [];
-        return [...withdrawRetried(), replyText(content.text)];
+        return [...withdrawRetried(), replyText(content.text, event.data.messageId)];
       }
       case "assistant.reasoning_delta": {
         const main = isMainAgent(event);
         const withdrawn = main ? withdrawRetried() : [];
         // Text after this thought is shown below it, not added to the text above.
-        if (main) replyOpen = false;
+        if (main) {
+          replyOpen = false;
+          streamedThoughts.add(event.data.reasoningId);
+        }
         return [
           ...withdrawn,
           {
@@ -375,6 +403,33 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
             content: { type: "text", text: event.data.deltaContent },
           },
         ];
+      }
+      case "assistant.reasoning":
+        // A Fusion phase's thought was withheld while it streamed. History brings its own copy.
+        if (
+          options.replay === true ||
+          !isMainAgent(event) ||
+          event.data.fusion === undefined ||
+          event.data.content === "" ||
+          streamedThoughts.has(event.data.reasoningId)
+        ) {
+          return [];
+        }
+        replyOpen = false;
+        return [{ sessionUpdate: "agent_thought_chunk", content: textBlock(event.data.content) }];
+      // Copilot had no capacity on the chosen service tier, and asks again after this wait.
+      case "assistant.service_tier_wait": {
+        if (!isMainAgent(event)) return [];
+        const discarded = (event.data.discardedMessageIds ?? []).flatMap((id) => {
+          const replyIds = streamedReplies.get(id) ?? [];
+          streamedReplies.delete(id);
+          return replyIds;
+        });
+        if (discarded.length === 0) return [];
+        shownReplies = shownReplies.filter((id) => !discarded.includes(id));
+        replyOpen = false;
+        retried = true;
+        return withdraw(discarded);
       }
       case "tool.execution_start": {
         const input = unknownRecord(event.data.arguments) ?? {};
@@ -501,7 +556,7 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
       case "abort": {
         // One subagent stopping leaves the main agent's tools running.
         if (event.agentId !== undefined) return [];
-        endMessage();
+        endTurn();
         if (event.type === "assistant.idle" && event.data.aborted !== true) return [];
         // Copilot kills the main agent's running tools here and never reports them again.
         const interrupted = [...openMainTools.keys()];
@@ -533,11 +588,15 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
         return [{ sessionUpdate: "session_info_update", title: event.data.title }];
       case "assistant.message": {
         if (!isMainAgent(event)) return [];
-        const { content } = event.data;
+        const { content, messageId, fusion } = event.data;
         const withdrawn = withdrawRetried();
-        // A retry can answer without streaming its text.
-        const unstreamed = retried && shownReplies.length === 0 && content.trim() !== "";
-        const reply = unstreamed ? [replyText(content)] : [];
+        // A retry can answer without streaming its text, and a Fusion phase streams only text that
+        // is withheld. History brings its own copy.
+        const unstreamed =
+          content.trim() !== "" &&
+          ((retried && shownReplies.length === 0) ||
+            (fusion !== undefined && options.replay !== true && !streamedReplies.has(messageId)));
+        const reply = unstreamed ? [replyText(content, messageId)] : [];
         endMessage();
         return [
           ...withdrawn,
@@ -549,10 +608,10 @@ export function makeCopilotSdkEventTranslator(options: { readonly replay?: boole
         ];
       }
       case "assistant.turn_start":
-        if (event.agentId === undefined) endMessage();
+        if (event.agentId === undefined) endTurn();
         return [];
       case "user.message":
-        if (event.agentId === undefined) endMessage();
+        if (event.agentId === undefined) endTurn();
         return event.data.messageId === undefined
           ? []
           : [
@@ -609,7 +668,7 @@ export function makeCopilotAutopilotSummary() {
   let summary: string | undefined;
   return {
     observe: (event: SessionEvent) => {
-      if (!isMainAgent(event)) return;
+      if (!isMainAgent(event) || isProvisionalCopilotText(event)) return;
       switch (event.type) {
         case "assistant.message":
           if (event.data.content.trim() !== "") {
