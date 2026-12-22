@@ -34,14 +34,36 @@ import {
   type CopilotSdkSession,
   type SdkMode,
 } from "./copilotSdkClient.ts";
-import { copilotSdkCarriesSystemInstructions, copilotSdkForkFromTurn } from "./copilotSdkEvents.ts";
-import { makeCopilotSdkRuntime } from "./copilotSdkRuntime.ts";
+import {
+  COPILOT_SESSION_EVENT,
+  copilotSdkCarriesSystemInstructions,
+  copilotSdkForkFromTurn,
+} from "./copilotSdkEvents.ts";
+import {
+  copilotSdkSteering,
+  followCopilotSdkReaction,
+  makeCopilotSdkRuntime,
+  reportCopilotSdkCommands,
+  rollbackCopilotSdkSession,
+} from "./copilotSdkRuntime.ts";
 import { makeCopilotMcpSignIn } from "./mcpSignIn.ts";
 
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 
 const event = (type: string, data: unknown = {}, agentId?: string) =>
   ({ type, data, ...(agentId === undefined ? {} : { agentId }) }) as unknown as SessionEvent;
+
+const runningShell = (id: string) =>
+  ({
+    type: "shell",
+    id,
+    description: id,
+    command: `run ${id}`,
+    status: "running",
+    attachmentMode: "attached",
+    pid: id.charCodeAt(0),
+    startedAt: "2026-01-01T00:00:00Z",
+  }) satisfies Awaited<ReturnType<CopilotSdkSession["tasks"]>>[number];
 
 function makeFakes() {
   const calls: Array<string> = [];
@@ -74,6 +96,10 @@ function makeFakes() {
   let todos: Awaited<ReturnType<CopilotSdkSession["todos"]>> = [];
   let savedSandbox: Awaited<ReturnType<CopilotSdkClient["savedSandbox"]>>;
   let sandbox = { enabled: false, sessionChoice: false };
+  let tasks: Awaited<ReturnType<CopilotSdkSession["tasks"]>> = [];
+  let tasksGate: { entered: () => void; released: Promise<void> } | undefined;
+  let tasksFail = false;
+  let unreadPrompt: string | undefined;
   const makeSession = (sessionId: string): CopilotSdkSession => ({
     sessionId,
     on: (handler) => {
@@ -87,7 +113,9 @@ function makeFakes() {
         throw error;
       }
       calls.push(mode === undefined ? `send:${prompt}` : `send:${prompt}:${mode}`);
-      listener(event("user.message", { messageId: `message:${prompt}` }));
+      if (prompt !== unreadPrompt) {
+        listener(event("user.message", { messageId: `message:${prompt}` }));
+      }
       if (attachments !== undefined) sent.push(attachments);
       return `message:${prompt}`;
     },
@@ -180,6 +208,16 @@ function makeFakes() {
       calls.push(`cancel:${toolCallId}`);
       return toolCallId === "task-1";
     },
+    tasks: async () => {
+      tasksGate?.entered();
+      await tasksGate?.released;
+      if (tasksFail) throw new Error("no tasks");
+      return tasks;
+    },
+    cancelTaskById: async (id) => {
+      calls.push(`cancel-task:${id}`);
+      tasks = tasks.filter((task) => task.id !== id);
+    },
   });
   const client: CopilotSdkClient = {
     connected: () => true,
@@ -247,6 +285,22 @@ function makeFakes() {
     },
     setTodos: (next: typeof todos) => {
       todos = next;
+    },
+    runShells: (...ids: ReadonlyArray<string>) => {
+      tasks = ids.map(runningShell);
+      listener(event("session.background_tasks_changed"));
+    },
+    failTasks: () => {
+      tasksFail = true;
+    },
+    holdTasks: () => {
+      const entered = Promise.withResolvers<void>();
+      const released = Promise.withResolvers<void>();
+      tasksGate = { entered: entered.resolve, released: released.promise };
+      return { entered: entered.promise, release: released.resolve };
+    },
+    leaveUnread: (prompt: string) => {
+      unreadPrompt = prompt;
     },
     setSessionId: (id: string) => {
       currentSessionId = id;
@@ -1133,6 +1187,309 @@ it.effect("reports a real cancel after an earlier steer finished", () =>
     fakes.emit(event("session.idle", { aborted: true }));
 
     assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "cancelled");
+  }).pipe(Effect.scoped),
+);
+
+const commandEnded = (shellId: string, exitCode = 0) =>
+  event("system.notification", {
+    content: "",
+    kind: { type: "shell_completed", shellId, exitCode, description: `Run ${shellId}` },
+  });
+const turnEnd = (id: string) => ({ ...event("assistant.turn_end"), id }) as SessionEvent;
+
+const ReplyDelta = Schema.Struct({ data: Schema.Struct({ deltaContent: Schema.String }) });
+
+/** A runtime whose turns can end with commands running, and what it showed and reported. */
+const openWithCommands = Effect.fn("openWithCommands")(function* (
+  options: Partial<Parameters<typeof makeCopilotSdkRuntime>[0]> = {},
+) {
+  const fakes = makeFakes();
+  const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client, ...options });
+  const shown: Array<string> = [];
+  const offers: Array<string> = [];
+  let running: ReadonlyArray<string> = [];
+  yield* runtime.handleSessionUpdate(({ update }) =>
+    Effect.sync(() => {
+      if (update.sessionUpdate === "notice") shown.push(`notice: ${update.title}`);
+      const end = copilotSdkForkFromTurn.nativeTurnEndId({ sessionId: "session-1", update });
+      if (end !== undefined) shown.push(end);
+    }),
+  );
+  yield* runtime.handleExtNotification(COPILOT_SESSION_EVENT, ReplyDelta, ({ data }) =>
+    Effect.sync(() => void shown.push(data.deltaContent)),
+  );
+  yield* reportCopilotSdkCommands({
+    runtime,
+    offerContinuation: ({ report }) =>
+      Effect.sync(() => void offers.push(`${report.label}: ${report.outcome}`)),
+    reportBackgroundCommands: ({ commands }) =>
+      Effect.sync(() => void (running = commands.map(({ command }) => command))),
+  });
+  const say = (text: string) => {
+    fakes.emit(event("assistant.message_delta", { messageId: text, deltaContent: text }));
+    fakes.emit(event("assistant.message", { messageId: text, content: text }));
+    fakes.emit(turnEnd(`end:${text}`));
+    fakes.emit(event("assistant.idle"));
+  };
+  /** Runs the first turn, which leaves these commands behind. */
+  const leaveRunning = Effect.fn("leaveRunning")(function* (...ids: ReadonlyArray<string>) {
+    const prompt = yield* startPrompt(runtime);
+    fakes.runShells(...ids);
+    say("STARTED");
+    return yield* Fiber.join(prompt);
+  });
+  const prompt = (text: string) => runtime.prompt({ prompt: [{ type: "text", text }] });
+  return {
+    fakes,
+    runtime,
+    shown,
+    offers,
+    running: () => running,
+    say,
+    leaveRunning,
+    prompt,
+    follow: followCopilotSdkReaction(runtime),
+  };
+});
+
+it.effect("ends a turn while its command runs, and follows Copilot's reaction to its end", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    assert.strictEqual((yield* t.leaveRunning("a", "b")).stopReason, "end_turn");
+    assert.deepEqual(t.running(), ["run a", "run b"]);
+
+    t.fakes.runShells("b");
+    t.fakes.emit(commandEnded("a", 1));
+    t.fakes.emit(event("assistant.usage", { inputTokens: 5, outputTokens: 2 }));
+    t.say("A FAILED");
+    // Held until a turn is there to show it, approvals included.
+    const approval = t.fakes.sessionConfig().permissions!.onRequest!(
+      { kind: "shell", toolCallId: "tool-1" } as PermissionRequest,
+      { sessionId: "session-1" },
+    );
+    yield* t.runtime.handleRequestPermission(() =>
+      Effect.succeed({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+    );
+    yield* Effect.yieldNow;
+    assert.deepEqual(t.offers, ["Run a: failed"]);
+    assert.deepEqual(t.shown, ["STARTED", "end:STARTED"]);
+
+    const followed = yield* t.follow;
+    assert.strictEqual(followed.stopReason, "end_turn");
+    assert.strictEqual(followed.usage?.totalTokens, 7);
+    assert.deepEqual(t.shown.slice(2), ["A FAILED", "end:A FAILED"]);
+    assert.deepEqual(t.running(), ["run b"]);
+    assert.strictEqual((yield* Effect.promise(async () => approval)).kind, "reject");
+
+    // The last command: Copilot goes fully idle after reacting to it.
+    t.fakes.runShells();
+    t.fakes.emit(commandEnded("b"));
+    t.say("B DONE");
+    t.fakes.emit(event("session.idle"));
+    assert.strictEqual((yield* t.follow).stopReason, "end_turn");
+    assert.deepEqual(t.running(), []);
+    assert.deepEqual(t.shown.slice(4), ["B DONE", "end:B DONE"]);
+    assert.strictEqual((yield* t.follow).stopReason, "end_turn");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("asks for approval in the follow-up turn that shows the reaction", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    let asked = 0;
+    yield* t.runtime.handleRequestPermission(() =>
+      Effect.sync(() => {
+        asked += 1;
+        return { outcome: { outcome: "selected" as const, optionId: "allow_once" } };
+      }),
+    );
+    yield* t.leaveRunning("a");
+    t.fakes.runShells();
+    t.fakes.emit(commandEnded("a"));
+    const approval = t.fakes.sessionConfig().permissions!.onRequest!(
+      { kind: "shell", toolCallId: "tool-1" } as PermissionRequest,
+      { sessionId: "session-1" },
+    );
+    yield* Effect.yieldNow;
+    assert.strictEqual(asked, 0);
+    const followed = yield* t.follow.pipe(Effect.forkChild);
+    assert.strictEqual((yield* Effect.promise(async () => approval)).kind, "approve-once");
+    t.say("DONE");
+    t.fakes.emit(event("session.idle"));
+    yield* Fiber.join(followed);
+  }).pipe(Effect.scoped),
+);
+
+// regression: Copilot reads a message and a command's end together and answers only the command
+it.effect("shows a reaction before sending a message written as the command ended", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    yield* t.leaveRunning("a", "b");
+    t.fakes.runShells("b");
+    const blue = yield* t.prompt("BLUE").pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    assert.notInclude(t.fakes.calls, "send:BLUE");
+
+    t.fakes.emit(commandEnded("a"));
+    t.fakes.emit(event("assistant.usage", { inputTokens: 5, outputTokens: 2 }));
+    yield* TestClock.adjust("1 minute");
+    assert.notInclude(t.fakes.calls, "send:BLUE");
+    t.say("A DONE");
+    yield* Effect.promise(() => vi.waitFor(() => assert.include(t.fakes.calls, "send:BLUE")));
+    t.fakes.emit(event("assistant.usage", { inputTokens: 10, outputTokens: 1 }));
+    t.say("BLUE");
+    assert.strictEqual((yield* Fiber.join(blue)).usage?.totalTokens, 18);
+    assert.deepEqual(t.offers, []);
+    assert.deepEqual(
+      t.shown.filter((text) => !text.startsWith("end:")),
+      ["STARTED", "A DONE", "BLUE"],
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("sends a waiting message after three seconds and says when a command overtook it", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    yield* t.leaveRunning("a");
+    t.fakes.runShells();
+    const blue = yield* t.prompt("BLUE").pipe(Effect.forkChild);
+    yield* TestClock.adjust("2 seconds");
+    assert.notInclude(t.fakes.calls, "send:BLUE");
+    yield* TestClock.adjust("1 second");
+    yield* Effect.promise(() => vi.waitFor(() => assert.include(t.fakes.calls, "send:BLUE")));
+
+    t.fakes.emit(commandEnded("a"));
+    t.say("DONE");
+    t.fakes.emit(event("session.idle"));
+    yield* Fiber.join(blue);
+    assert.include(t.shown, "notice: A command finished as you sent this");
+    assert.deepEqual(t.offers, []);
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each(["agent", "autopilot", "unread steer", "no task list"] as const)(
+  "keeps a turn open past its reply: %s",
+  (reason) =>
+    Effect.gen(function* () {
+      const t = yield* openWithCommands();
+      const prompt = yield* startPrompt(t.runtime);
+      t.fakes.runShells("a");
+      if (reason === "agent") t.fakes.emit(event("subagent.started", { toolCallId: "agent-1" }));
+      if (reason === "autopilot") t.fakes.setMode("autopilot");
+      if (reason === "unread steer") {
+        t.fakes.leaveUnread("also");
+        yield* copilotSdkSteering.send(t.runtime, "session-1", "also", []);
+      }
+      if (reason === "no task list") t.fakes.failTasks();
+      t.say("STARTED");
+      yield* TestClock.adjust("1 second");
+      yield* Effect.promise(() => vi.waitFor(() => assert.include(t.shown, "STARTED")));
+      assert.isUndefined(prompt.pollUnsafe());
+      t.fakes.emit(event("session.idle"));
+      assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
+    }).pipe(Effect.scoped),
+);
+
+it.effect("gives a command that ends as the turn closes a turn of its own", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    const prompt = yield* startPrompt(t.runtime);
+    t.fakes.runShells("a", "b");
+    const list = t.fakes.holdTasks();
+    t.say("STARTED");
+    yield* Effect.promise(() => list.entered);
+    t.fakes.emit(commandEnded("a"));
+    t.say("A DONE");
+    list.release();
+    yield* Fiber.join(prompt);
+    assert.deepEqual(t.shown, ["STARTED", "end:STARTED"]);
+    yield* t.follow;
+    assert.deepEqual(t.shown.slice(2), ["A DONE", "end:A DONE"]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("Stop ends the wait, the reaction and every command", () =>
+  Effect.gen(function* () {
+    const ended: Array<ReadonlyArray<number>> = [];
+    const t = yield* openWithCommands({
+      endShellChildren: (shells) => Effect.sync(() => void ended.push(shells)),
+    });
+    yield* t.leaveRunning("a", "b");
+    t.fakes.runShells("b");
+    const waiting = yield* t.prompt("BLUE").pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+    yield* t.runtime.cancel;
+    assert.strictEqual((yield* Fiber.join(waiting)).stopReason, "cancelled");
+    assert.notInclude(t.fakes.calls, "send:BLUE");
+    assert.include(t.fakes.calls, "cancel-task:b");
+    assert.deepEqual(t.running(), []);
+
+    yield* t.leaveRunning("c", "d");
+    t.fakes.runShells("d");
+    t.fakes.emit(commandEnded("c"));
+    const followed = yield* t.follow.pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+    yield* t.runtime.cancel;
+    t.fakes.emit(event("assistant.idle", { aborted: true }));
+    t.fakes.emit(event("session.idle", { aborted: true }));
+    assert.strictEqual((yield* Fiber.join(followed)).stopReason, "cancelled");
+    assert.include(t.fakes.calls, "cancel-task:d");
+    assert.deepEqual(ended, [["b".charCodeAt(0)], ["d".charCodeAt(0)]]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("fails a follow-up on Copilot's error, but not the message that waited for it", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    const failed = event("session.error", { errorType: "query", message: "Rate limited" });
+    yield* t.leaveRunning("a", "b", "c");
+    t.fakes.runShells("b", "c");
+    t.fakes.emit(commandEnded("a"));
+    t.fakes.emit(failed);
+    assert.include(String(yield* Effect.flip(t.follow)), "Rate limited");
+
+    t.fakes.runShells("c");
+    t.fakes.emit(commandEnded("b"));
+    t.fakes.emit(failed);
+    const blue = yield* t.prompt("BLUE").pipe(Effect.forkChild);
+    yield* Effect.promise(() => vi.waitFor(() => assert.include(t.fakes.calls, "send:BLUE")));
+    t.say("BLUE");
+    assert.strictEqual((yield* Fiber.join(blue)).stopReason, "end_turn");
+    assert.include(t.shown, "notice: Copilot could not respond to a finished command");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("notices a lost connection while only commands run", () =>
+  Effect.gen(function* () {
+    const lost = yield* Deferred.make<string>();
+    const t = yield* openWithCommands({
+      onTermination: (error) => Deferred.succeed(lost, error.message).pipe(Effect.asVoid),
+    });
+    yield* t.leaveRunning("a");
+    t.fakes.failPing(new Error("connection closed"));
+    yield* TestClock.adjust("10 seconds");
+    assert.include(yield* Deferred.await(lost), "connection closed");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("rewinds to before a reaction, after stopping what still runs", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    yield* t.leaveRunning("a", "b");
+    const history = [
+      { ...event("user.message", { messageId: "message:go" }), id: "asked" },
+      turnEnd("end:STARTED"),
+      { ...commandEnded("a"), id: "a-ended" },
+      turnEnd("end:A DONE"),
+    ] as ReadonlyArray<SessionEvent>;
+    t.fakes.setHistory(history);
+    yield* rollbackCopilotSdkSession(t.runtime, "session-1", "end:STARTED");
+    assert.deepEqual(t.fakes.calls.slice(-3), [
+      "cancel-task:a",
+      "cancel-task:b",
+      "truncate:a-ended",
+    ]);
+    assert.deepEqual(t.running(), []);
   }).pipe(Effect.scoped),
 );
 

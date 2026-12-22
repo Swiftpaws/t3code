@@ -1,7 +1,7 @@
 import type { Model, PermissionRequest, SessionEvent } from "@microsoft/copilot-sdk";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
   MessageId,
@@ -20,6 +20,7 @@ import { noCompatibilityPolicy } from "@t3tools/provider-core/server/compatibili
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as DateTime from "effect/DateTime";
@@ -116,6 +117,7 @@ function makeFakeSdkClient() {
   let todos: Awaited<ReturnType<CopilotSdkSession["todos"]>> = [];
   let compaction = async () => ({ success: true });
   let abortCompaction = () => undefined;
+  let tasks: Awaited<ReturnType<CopilotSdkSession["tasks"]>> = [];
   let commandsGate: { entered: () => void; released: Promise<void> } | undefined;
   const session: CopilotSdkSession = {
     sessionId: "copilot-session-1",
@@ -188,6 +190,11 @@ function makeFakeSdkClient() {
       calls.push(`cancel:${toolCallId}`);
       return true;
     },
+    tasks: async () => tasks,
+    cancelTaskById: async (id) => {
+      calls.push(`cancel-task:${id}`);
+      tasks = tasks.filter((task) => task.id !== id);
+    },
   };
 
   const client: CopilotSdkClient = {
@@ -256,6 +263,18 @@ function makeFakeSdkClient() {
       return entered.promise;
     },
     emit: (next: SessionEvent) => listener(next),
+    runShells: (...ids: ReadonlyArray<string>) => {
+      tasks = ids.map((id) => ({
+        type: "shell",
+        id,
+        description: id,
+        command: `run ${id}`,
+        status: "running",
+        attachmentMode: "attached",
+        startedAt: "2026-01-01T00:00:00Z",
+      }));
+      listener(event("session.background_tasks_changed"));
+    },
     sessionConfig: () => sessionConfig!,
   };
 }
@@ -828,6 +847,164 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
 
           yield* Fiber.interrupt(drain);
         }).pipe(Effect.scoped),
+    );
+
+    it.effect("follows up on commands that outlive their turn, and stops them", () =>
+      Effect.gen(function* () {
+        const fake = makeFakeSdkClient();
+        const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+        const adapter = yield* makeGitHubCopilotAdapter({
+          instanceId: INSTANCE_ID,
+          settings: SETTINGS,
+          environment: {},
+          fileSystem: yield* FileSystem.FileSystem,
+          path: yield* Path.Path,
+          selfInvocation: yield* resolveSelfInvocation(),
+          continuationRequests: {
+            offer: (request) => Effect.sync(() => void offers.push(request)),
+          },
+          makeRuntime: (input) => makeCopilotSdkRuntime({ ...input, client: fake.client }),
+        });
+        const threadId = ThreadId.make("thread-commands");
+        const open = {
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-commands"),
+          modelSelection: MODEL_SELECTION,
+          runtimePolicy: RUNTIME_POLICY,
+        };
+        const session = yield* adapter.openSession(open);
+        const received = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+        yield* Stream.runForEach(session.events, (next) => Queue.offer(received, next)).pipe(
+          Effect.forkScoped,
+        );
+        const providerThread = yield* session.ensureThread(open);
+
+        let ordinal = 0;
+        let listed: ReadonlyArray<string | undefined> = [];
+        const start = Effect.fn("start")(function* (text: string, followUp = false) {
+          ordinal += 1;
+          const input = makeTurnInput(
+            threadId,
+            providerThread,
+            RunId.make(`run-c${ordinal}`),
+            ordinal,
+            text,
+          );
+          yield* session.startTurn(
+            followUp
+              ? {
+                  ...input,
+                  message: { ...input.message, createdBy: "agent", creationSource: "provider" },
+                }
+              : input,
+          );
+          while (true) {
+            const next = yield* Queue.take(received);
+            if (next.type === "provider_turn.updated" && next.providerTurn.status === "running") {
+              return next.providerTurn.id;
+            }
+          }
+        });
+        const finish = Effect.gen(function* () {
+          let rewindsTo: string | null | undefined;
+          while (true) {
+            const next = yield* Queue.take(received);
+            if (next.type === "provider_turn.updated") {
+              rewindsTo = next.providerTurn.nativeTurnRef?.nativeId;
+            }
+            if (next.type === "provider_thread.updated") {
+              listed = (next.providerThread.pendingBackgroundTasks ?? []).map(
+                ({ description }) => description,
+              );
+            }
+            if (next.type === "turn.terminal") return { status: next.status, rewindsTo };
+          }
+        });
+        const say = (text: string) => {
+          fake.emit(event("assistant.message_delta", { messageId: text, deltaContent: text }));
+          fake.emit({ ...event("assistant.turn_end"), id: `end:${text}` } as SessionEvent);
+          fake.emit(event("assistant.idle"));
+        };
+        const ended = (shellId: string) =>
+          event("system.notification", {
+            content: "",
+            kind: { type: "shell_completed", shellId, exitCode: 0, description: "Build" },
+          });
+        const isPending = session.hasPendingBackgroundWork!;
+        const awaitSent = (text: string) =>
+          Effect.promise(() =>
+            vi.waitFor(() =>
+              assert.isTrue(
+                fake.calls.some((call) => call.startsWith("send:") && call.includes(text)),
+              ),
+            ),
+          );
+        const read = () =>
+          fake.emit(
+            event("user.message", {
+              messageId: fake.calls
+                .findLast((call) => call.startsWith("send:"))!
+                .replace("send:", "msg:"),
+            }),
+          );
+
+        yield* start("start two");
+        yield* awaitSent("start two");
+        read();
+        fake.runShells("a", "b", "c");
+        say("STARTED");
+        assert.deepEqual(yield* finish, { status: "completed", rewindsTo: "end:STARTED" });
+        assert.deepEqual(listed, ["run a", "run b", "run c"]);
+        assert.isTrue(yield* isPending);
+
+        // A failed follow-up keeps the commands that still run.
+        fake.runShells("b", "c");
+        fake.emit(ended("a"));
+        fake.emit(event("session.error", { errorType: "query", message: "Rate limited" }));
+        yield* Effect.promise(() => vi.waitFor(() => assert.lengthOf(offers, 1)));
+        assert.strictEqual(offers[0]?.notification?.summary, 'Command "Build" finished (exit 0)');
+        yield* start("", true);
+        assert.strictEqual((yield* finish).status, "failed");
+        assert.include(listed, "run b");
+
+        fake.runShells("c");
+        fake.emit(ended("b"));
+        const followUp = yield* start("", true);
+        const stop = yield* session
+          .interruptTurn({ providerThread, providerTurnId: followUp })
+          .pipe(Effect.forkScoped);
+        yield* Effect.promise(() => vi.waitFor(() => assert.include(fake.calls, "abort")));
+        fake.emit(event("assistant.idle", { aborted: true }));
+        fake.emit(event("session.idle", { aborted: true }));
+        assert.strictEqual((yield* finish).status, "interrupted");
+        yield* Fiber.join(stop);
+        assert.include(fake.calls, "cancel-task:c");
+        assert.isFalse(yield* isPending);
+
+        // Stop between turns has no turn to abort, only the command.
+        const last = yield* start("start one");
+        yield* awaitSent("start one");
+        read();
+        fake.runShells("d");
+        say("AGAIN");
+        assert.strictEqual((yield* finish).status, "completed");
+        assert.deepEqual(listed, ["run d"]);
+        yield* session.interruptTurn({
+          providerThread,
+          providerTurnId: last,
+          requestRuntimeRestart: true,
+        });
+        assert.include(fake.calls, "cancel-task:d");
+        assert.isFalse(yield* isPending);
+
+        yield* start(AFTER_RESTART);
+        yield* Deferred.await(fake.sendAfterRestart);
+        read();
+        say("HERE");
+        fake.emit(event("session.idle"));
+        assert.strictEqual((yield* finish).status, "completed");
+        assert.deepEqual(listed, []);
+      }).pipe(Effect.scoped),
     );
   },
 );

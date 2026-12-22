@@ -12,8 +12,11 @@ import * as NodeFS from "node:fs";
 import { unknownRecord } from "@t3tools/provider-acp/server/clientPolicy";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { windowsPowerShellPath, windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import {
   INVESTIGATION_TOOLS,
@@ -113,6 +116,10 @@ export type CopilotSdkTodo = Awaited<
   ReturnType<CopilotSession["rpc"]["plan"]["readSqlTodos"]>
 >["rows"][number];
 
+export type CopilotSdkTask = Awaited<
+  ReturnType<CopilotSession["rpc"]["tasks"]["list"]>
+>["tasks"][number];
+
 export interface CopilotSdkSandboxState {
   readonly enabled: boolean;
   /** Set while a `/sandbox … session` choice is in force. */
@@ -177,6 +184,9 @@ export interface CopilotSdkSession {
   ) => Promise<CopilotSdkCommandResult>;
   /** Copilot cancels by agent id, while T3 holds the id of the tool call that started the agent. */
   readonly cancelTask: (toolCallId: string) => Promise<boolean>;
+  /** The session's commands and agents, finished ones included. */
+  readonly tasks: () => Promise<ReadonlyArray<CopilotSdkTask>>;
+  readonly cancelTaskById: (id: string) => Promise<unknown>;
   /** Absent when the session has no server of this name. */
   readonly mcpServerStatus: (server: string) => Promise<string | undefined>;
   /** The page to approve on; absent when saved credentials already connected the server. */
@@ -418,6 +428,8 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
       if (task === undefined) return false;
       return (await session.rpc.tasks.cancel({ id: task.id })).cancelled;
     },
+    tasks: async () => (await session.rpc.tasks.list()).tasks,
+    cancelTaskById: (id) => session.rpc.tasks.cancel({ id }),
   } satisfies CopilotSdkSession;
 }
 
@@ -602,6 +614,34 @@ export const copilotLaunchCommand = Effect.fnUntraced(function* (command: string
     ? copilotWindowsExecutable(command, yield* HostProcess.Architecture)
     : command;
 });
+
+/**
+ * On Windows Copilot ends only a command's shell, so a dev server that shell started runs on. Such a
+ * process still names the shell as its parent after the shell has gone.
+ */
+export const endCopilotShellChildren = Effect.fnUntraced(
+  function* (shells: ReadonlyArray<number>) {
+    if ((yield* HostProcess.Platform) !== "win32") return;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const env = yield* HostProcess.Environment;
+    const children = shells.map((pid) => `ParentProcessId=${pid}`).join(" OR ");
+    const taskkill = windowsSystem32Path(env, "taskkill.exe");
+    const child = yield* spawner.spawn(
+      ChildProcess.make(
+        windowsPowerShellPath(env),
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `Get-CimInstance Win32_Process -Filter '${children}' | ForEach-Object { & '${taskkill}' /PID $_.ProcessId /T /F }`,
+        ],
+        { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+      ),
+    );
+    yield* child.exitCode;
+  },
+  (effect) => effect.pipe(Effect.scoped, Effect.timeout("10 seconds"), Effect.ignore),
+);
 
 export function resolveQuotaResetDate(input: {
   readonly entryResetDate: string | undefined;

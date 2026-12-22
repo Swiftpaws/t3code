@@ -791,6 +791,17 @@ const decodeUserMessageEventMeta = Schema.decodeUnknownOption(
   Schema.Struct({ [COPILOT_META_KEY]: Schema.Struct({ eventId: Schema.String }) }),
 );
 
+const decodeTurnEndMeta = Schema.decodeUnknownOption(
+  Schema.Struct({ [COPILOT_META_KEY]: Schema.Struct({ turnEndId: Schema.String }) }),
+);
+
+/** Names where a turn ended, for one that Copilot can follow with a reply no message asked for. */
+export const copilotSdkTurnEnd = (turnEndId: string) =>
+  ({
+    sessionUpdate: "session_info_update",
+    _meta: { [COPILOT_META_KEY]: { turnEndId } },
+  }) satisfies AcpSchema.SessionUpdate;
+
 /**
  * The SDK's exclusive boundary must keep messages sent into the retained turn. Copilot names the
  * `source` of the ones it injects; `parentAgentTaskId` is no sign, every user message carries it.
@@ -801,6 +812,7 @@ export function copilotSdkForkBoundary(
 ): string | undefined {
   const start = history.findIndex((event) => event.id === turnEventId);
   if (start < 0) return undefined;
+  if (history[start]?.type === "assistant.turn_end") return history[start + 1]?.id;
   return history
     .slice(start + 1)
     .find(
@@ -820,6 +832,11 @@ export const copilotSdkForkFromTurn = {
     if (notification.update.sessionUpdate !== "session_info_update") return undefined;
     const decoded = decodeUserMessageEventMeta(notification.update._meta);
     return decoded._tag === "Some" ? decoded.value[COPILOT_META_KEY].eventId : undefined;
+  },
+  nativeTurnEndId: (notification: AcpSchema.SessionNotification) => {
+    if (notification.update.sessionUpdate !== "session_info_update") return undefined;
+    const decoded = decodeTurnEndMeta(notification.update._meta);
+    return decoded._tag === "Some" ? decoded.value[COPILOT_META_KEY].turnEndId : undefined;
   },
   forkMeta: (eventId: string) => ({ [FORK_EVENT_META_KEY]: eventId }),
 };

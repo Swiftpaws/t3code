@@ -43,7 +43,11 @@ import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 
 import { GitHubCopilotSettings } from "../settings.ts";
-import { copilotLaunchCommand, makeCopilotSdkClient } from "./copilotSdkClient.ts";
+import {
+  copilotLaunchCommand,
+  endCopilotShellChildren,
+  makeCopilotSdkClient,
+} from "./copilotSdkClient.ts";
 import {
   COPILOT_META_KEY,
   copilotSdkApprovalPresentation,
@@ -62,9 +66,11 @@ import {
   compactCopilotSdkSession,
   copilotSdkMcpAppControls,
   copilotSdkSteering,
+  followCopilotSdkReaction,
   isCopilotSdkDisconnected,
   makeCopilotSdkRuntime,
   type CopilotSdkRuntimeOptions,
+  reportCopilotSdkCommands,
   rollbackCopilotSdkSession,
   stopCopilotSdkTask,
 } from "./copilotSdkRuntime.ts";
@@ -222,7 +228,12 @@ function makeFlavor(
     mcpOverHttp: true,
     deferMcpTools: options.settings.deferMcpTools,
     promptFailure: gitHubCopilotPromptFailure,
-    registerExtensions: routing.registerExtensions,
+    registerExtensions: (context) =>
+      routing.registerExtensions(context).pipe(Effect.andThen(reportCopilotSdkCommands(context))),
+    // A command can outlive the turn that started it, and Copilot replies once more when it ends.
+    enablePostSettleContinuation: true,
+    followContinuation: followCopilotSdkReaction,
+    backgroundTasksEndWithProcess: true,
     normalizeSessionUpdate: routing.normalizeSessionUpdate,
     extractSubagentUpdate: extractCopilotSubagentUpdate,
     restartRuntimeAfterPromptError: isCopilotLostSessionError,
@@ -311,8 +322,13 @@ function makeDefaultRuntime(options: GitHubCopilotAdapterOptions) {
     if (command === null) {
       return yield* new AcpErrors.AcpSpawnError({ command: binary, cause: undefined });
     }
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     return yield* makeCopilotSdkRuntime({
       ...runtimeInput,
+      endShellChildren: (shells) =>
+        endCopilotShellChildren(shells).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        ),
       deferMcpTools: options.settings.deferMcpTools,
       client: makeCopilotSdkClient({
         command: yield* copilotLaunchCommand(command),
