@@ -25,6 +25,19 @@ choose looser **Permissions** while Copilot works, they apply from your next mes
 If you choose stricter ones, T3 Code does not steer and keeps your message: stop the turn, then send
 it again.
 
+## Commands that keep running
+
+A turn ends when Copilot has answered, even if a command it started, such as a dev server, is still
+running. The thread lists those commands. When one ends, Copilot's reaction appears as a follow-up.
+**Stop** ends all of them, and so do going back to an earlier message, forking the thread and closing
+T3 Code.
+
+If a command ends just as you send a message, Copilot can answer the command instead. T3 Code tells
+you when that may have happened, so you can send the message again.
+
+After Autopilot there is no follow-up: Copilot gets the result with your next message. A turn that
+used subagents still lasts until everything it started has ended.
+
 ## Questions
 
 When Copilot offers choices, you can pick one or type your own answer, unless Copilot requires one

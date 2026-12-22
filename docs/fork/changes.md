@@ -67,6 +67,18 @@ merge conflict in its files, and before porting something that touches it. Paths
 - **A steer joins the running turn** (`copilotSdkRuntime.ts`): Copilot's immediate mode, as in
   VS Code. It used to interrupt the turn, which killed the running tool. A follow-up sent before
   Copilot has the first message waits in the queue; sent as a steer, Copilot ran it first.
+- **A turn ends while its commands run** (`closePrompt` and `showReactions` in
+  `copilotSdkRuntime.ts`). `session.idle` waits for every command, so a dev server kept a thread
+  running for good; `assistant.idle` marks the end of the answer. Copilot replies once more when a
+  command ends. That reply is held until a turn shows it: a follow-up run, or the user's own turn
+  when a message is already waiting. Copilot reads a message and a finished command together and
+  can answer only the command, so a message waits for the reaction, up to three seconds when none
+  has started, and T3 Code never resends it. Turns with subagents, an unread steer or Autopilot
+  end as before. A turn a reaction can follow is named by its last event, because a reaction has no
+  user message to rewind to.
+- **Stop ends what a command started, on Windows** (`endCopilotShellChildren` in
+  `copilotSdkClient.ts`). Copilot ends only the command's shell there, foreground or background, so a
+  dev server kept its port after Stop. Other systems are not checked.
 - **`/autopilot` stays on until it is sent again**, as in Copilot. It is the only way into Autopilot
   from T3 Code, so it is not blocked like `/plan`; the reply says that it stays on.
 - **Fusion drafts are not shown** (`isProvisionalCopilotText` in `copilotSdkEvents.ts`). A Fusion
@@ -83,7 +95,7 @@ merge conflict in its files, and before porting something that touches it. Paths
 - **Shared code we change.** These conflict with upstream releases most, and would suit upstream
   for every ACP provider: `packages/effect-acp` (a request the agent withdraws),
   `packages/provider-acp` (live output, Cancel, withdrawn requests and replies, MCP sign-in, lost
-  runtimes, empty compactions), `usageScanCache.ts` in `apps/server` (sessions scanned before
+  runtimes, empty compactions, follow-up runs the provider holds itself), `usageScanCache.ts` in `apps/server` (sessions scanned before
   charges were read are read again), `ProviderTurnStartService` and `Orchestrator` in `apps/server` (a
   session the provider rewound itself keeps its history instead of starting empty), and in the web
   app, emptied task lists and the **Turn on** button beside a turned-off MCP server.
@@ -139,7 +151,11 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
 
 ## Known gaps
 
-- A turn shows as running until every background agent and attached shell has ended.
+- A turn that started a subagent shows as running until all its agents and commands have ended.
+- When a follow-up is already queued as the user's turn shows its reaction, it stays as a run
+  without a reply.
+- Forking a thread stops its running commands: both would share one Copilot process, and the
+  original's reactions would go unseen.
 - When Copilot refuses a Flex attempt and starts over, the refused attempt's thoughts stay visible.
 - Copilot High and Max (Fusion) are covered by tests with recorded event shapes only; no live run.
 - sensslen's provider changes some behaviour shared by all providers without tests (when a
