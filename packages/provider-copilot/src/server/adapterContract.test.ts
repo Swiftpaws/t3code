@@ -20,7 +20,8 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import { GitHubCopilotSettings } from "../settings.ts";
-import { GITHUB_COPILOT_PROVIDER, makeGitHubCopilotAdapter } from "./adapter.ts";
+import { makeGitHubCopilotAdapter } from "./adapter.ts";
+import { GITHUB_COPILOT_PROVIDER } from "./capabilities.ts";
 import { makeCopilotSdkRuntime } from "./copilotSdkRuntime.ts";
 import {
   fakeSdkEvent,

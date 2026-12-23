@@ -1,10 +1,9 @@
-import {
+import type {
   CopilotClient,
-  RuntimeConnection,
-  type CopilotSession,
-  type SandboxConfig,
-  type SessionEvent,
-  type SessionOptionsBase,
+  CopilotSession,
+  SandboxConfig,
+  SessionEvent,
+  SessionOptionsBase,
 } from "@microsoft/copilot-sdk";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- The SDK client is built synchronously, outside any Effect runtime.
 import * as NodeFS from "node:fs";
@@ -735,16 +734,24 @@ export function makeCopilotSdkClient(input: {
   readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv | undefined;
 }): CopilotSdkClient {
-  const client = new CopilotClient({
-    mode: "coding-agent",
-    runtime: RuntimeConnection.forSpawnedStdio({
-      path: input.command,
-      // The SDK starts the runtime in its own mode; `--acp` would select the wrong protocol.
-      args: input.args.filter((arg) => arg !== "--acp"),
-      // Copilot drops `enableMcpApps` unless this override or its own rollout flag is on.
-      env: { ...definedEnvironment(input.env ?? {}), COPILOT_MCP_APPS: "true" },
-    }),
-  });
+  let loaded: CopilotClient | undefined;
+  let isStopped = false;
+  // Loading the SDK takes a while, so it waits until Copilot is used.
+  const load = async () => {
+    const { CopilotClient, RuntimeConnection } = await import("@microsoft/copilot-sdk");
+    // Started now, the CLI would have nobody left to stop it.
+    if (isStopped) throw new Error("Copilot was stopped.");
+    return (loaded ??= new CopilotClient({
+      mode: "coding-agent",
+      runtime: RuntimeConnection.forSpawnedStdio({
+        path: input.command,
+        // The SDK starts the runtime in its own mode; `--acp` would select the wrong protocol.
+        args: input.args.filter((arg) => arg !== "--acp"),
+        // Copilot drops `enableMcpApps` unless this override or its own rollout flag is on.
+        env: { ...definedEnvironment(input.env ?? {}), COPILOT_MCP_APPS: "true" },
+      }),
+    }));
+  };
   // Copilot expands `~`, but would look for a relative path inside the project.
   const copilotHome = input.env?.COPILOT_HOME
     ? NodePath.resolve(input.env.COPILOT_HOME)
@@ -752,6 +759,7 @@ export function makeCopilotSdkClient(input: {
   /** Only a session can ask, so this opens a bare one. A check that fails counts as not trusted. */
   const trusts = async (folder: string) => {
     try {
+      const client = await load();
       const probe = await client.createSession({
         workingDirectory: folder,
         hooks: { enableRepositoryHooks: false, enableHostHooks: false },
@@ -789,24 +797,26 @@ export function makeCopilotSdkClient(input: {
           github: { mcp: {} },
         }
       : config;
+    const client = await load();
     const session = await (sessionId === undefined
       ? client.createSession(options)
       : client.resumeSession(sessionId, options));
     return { ...wrapSession(await withoutImportedInstructions(session)), untrusted };
   };
   return {
-    start: () => client.start(),
+    start: async () => (await load()).start(),
     connected: () => {
       try {
         // The getter throws without a connection; the SDK offers no other public way to ask.
-        return client.rpc !== undefined;
+        return loaded?.rpc !== undefined;
       } catch {
         return false;
       }
     },
-    ping: () => client.ping(),
-    authStatus: () => client.getAuthStatus(),
+    ping: async () => (await load()).ping(),
+    authStatus: async () => (await load()).getAuthStatus(),
     getQuota: async () => {
+      const client = await load();
       const [quota, currentAuth] = await Promise.all([
         client.rpc.account.getQuota({}),
         client.rpc.account.getCurrentAuth().catch(() => undefined),
@@ -830,17 +840,21 @@ export function makeCopilotSdkClient(input: {
       );
       return { ...quota, quotaSnapshots };
     },
-    serverCommands: async (all) =>
-      (await client.rpc.commands.list(all === true ? { includeUnavailable: true } : undefined))
-        .commands,
+    serverCommands: async (all) => {
+      const { rpc } = await load();
+      return (await rpc.commands.list(all === true ? { includeUnavailable: true } : undefined))
+        .commands;
+    },
     discoverSkills: async (cwd) => {
       const trusted = await trusts(cwd);
-      const { skills } = await client.rpc.skills.discover({ projectPaths: trusted ? [cwd] : [] });
+      const { rpc } = await load();
+      const { skills } = await rpc.skills.discover({ projectPaths: trusted ? [cwd] : [] });
       return trusted ? skills : skills.filter((skill) => skill.source !== "plugin");
     },
-    listModels: () => client.rpc.models.list({}),
+    listModels: async () => (await load()).rpc.models.list({}),
     savedSandbox: async () => {
-      const saved = (await client.rpc.user.settings.get()).settings.sandbox;
+      const { rpc } = await load();
+      const saved = (await rpc.user.settings.get()).settings.sandbox;
       if (saved === undefined || saved.isDefault) return undefined;
       const policy = unknownRecord(saved.value);
       if (policy === undefined || !["boolean", "undefined"].includes(typeof policy.enabled)) {
@@ -848,7 +862,7 @@ export function makeCopilotSdkClient(input: {
       }
       const enabled = policy.enabled === true;
       if (enabled) {
-        const { supported, reason } = await client.rpc.sandbox.getHostSupport();
+        const { supported, reason } = await rpc.sandbox.getHostSupport();
         if (!supported) {
           throw new Error(
             `Copilot's sandbox is on in your Copilot settings but cannot run on this computer${reason === undefined ? "" : `: ${reason}`}. Fix that, or run \`copilot\` in a terminal and send \`/sandbox disable\`.`,
@@ -861,16 +875,19 @@ export function makeCopilotSdkClient(input: {
     resumeSession: (sessionId, config) => openSession(config, sessionId),
     fork: async (sessionId, toEventId) =>
       (
-        await client.rpc.sessions.fork({
+        await (
+          await load()
+        ).rpc.sessions.fork({
           sessionId,
           ...(toEventId === undefined ? {} : { toEventId }),
         })
       ).sessionId,
     sessionHistory: async (sessionId) => {
+      const { rpc } = await load();
       const events: Array<SessionEvent> = [];
       let cursor: string | undefined;
       do {
-        const page = await client.rpc.sessions.readPersistedEvents({
+        const page = await rpc.sessions.readPersistedEvents({
           sessionId,
           direction: "forward",
           max: 1000,
@@ -883,8 +900,9 @@ export function makeCopilotSdkClient(input: {
       } while (cursor !== undefined);
       return events;
     },
-    generateText: ({ utility, utilityTimeoutMs, ...generateInput }) =>
-      generateCopilotText(
+    generateText: async ({ utility, utilityTimeoutMs, ...generateInput }) => {
+      const client = await load();
+      return generateCopilotText(
         client,
         {
           ...generateInput,
@@ -900,8 +918,15 @@ export function makeCopilotSdkClient(input: {
               accept: utility,
               timeoutMs: utilityTimeoutMs,
             },
-      ),
-    stop: () => client.stop(),
-    forceStop: () => client.forceStop(),
+      );
+    },
+    stop: async () => {
+      isStopped = true;
+      await loaded?.stop();
+    },
+    forceStop: async () => {
+      isStopped = true;
+      await loaded?.forceStop();
+    },
   };
 }

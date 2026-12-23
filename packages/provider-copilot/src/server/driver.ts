@@ -1,4 +1,3 @@
-import { ProviderDriverKind } from "@t3tools/contracts";
 import { GitHubCopilotSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -8,6 +7,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as HttpClient from "effect/http/HttpClient";
@@ -20,6 +20,10 @@ import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import {
+  makeLazyProviderAdapter,
+  makeLazyProviderTextGeneration,
+} from "@t3tools/provider-core/server/lazyAdapter";
+import {
   makeCachedProviderMaintenanceResolution,
   makePackageManagedProviderMaintenanceResolver,
   resolveProviderMaintenanceCapabilitiesEffect,
@@ -31,7 +35,8 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
-import { GitHubCopilotAdapterDriver, type GitHubCopilotAdapterDriverEnv } from "./adapter.ts";
+import type { GitHubCopilotAdapterDriverEnv } from "./adapter.ts";
+import { GITHUB_COPILOT_PROVIDER, GitHubCopilotProviderCapabilities } from "./capabilities.ts";
 import {
   buildInitialGitHubCopilotProviderSnapshot,
   checkGitHubCopilotProviderStatus,
@@ -39,10 +44,9 @@ import {
   checkGitHubCopilotUsageLimits,
   enrichGitHubCopilotSnapshot,
 } from "./status.ts";
-import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 import { gitHubCopilotUsageReader } from "./usage.ts";
 
-const DRIVER_KIND = ProviderDriverKind.make("githubCopilot");
+const DRIVER_KIND = GITHUB_COPILOT_PROVIDER;
 const decodeSettings = Schema.decodeSync(GitHubCopilotSettings);
 // SDK sessions never update the CLI, and `copilot update` only updates the copy the interactive CLI
 // downloads for itself, so the update goes through the package manager that installed Copilot.
@@ -175,24 +179,35 @@ export const GitHubCopilotDriver: ProviderDriver<
       ),
     );
 
-    const orchestrationAdapter = yield* GitHubCopilotAdapterDriver.create({
+    const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
-      displayName,
-      accentColor,
-      environment,
-      enabled,
-      config: effectiveConfig,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: "Failed to build GitHub Copilot orchestration adapter.",
-            cause,
+      driver: DRIVER_KIND,
+      getCapabilities: () => Effect.succeed(GitHubCopilotProviderCapabilities),
+      planSelectionTransition: (transition) => Effect.succeed(acpSelectionTransition(transition)),
+      loadModule: () => import("./adapter.ts"),
+      create: ({ GitHubCopilotAdapterDriver }) =>
+        GitHubCopilotAdapterDriver.create({
+          instanceId,
+          displayName,
+          accentColor,
+          environment,
+          enabled,
+          config: effectiveConfig,
+        }),
+    });
+    const textGeneration = yield* makeLazyProviderTextGeneration({
+      driver: DRIVER_KIND,
+      load: Effect.promise(() => import("./textGeneration.ts")).pipe(
+        Effect.map(({ makeGitHubCopilotTextGeneration }) =>
+          makeGitHubCopilotTextGeneration({
+            settings: effectiveConfig,
+            environment: processEnv,
+            fileSystem,
+            path,
           }),
+        ),
       ),
-    );
+    });
 
     return {
       instanceId,
@@ -232,12 +247,7 @@ export const GitHubCopilotDriver: ProviderDriver<
               return { ...machineSnapshot, skills };
             }),
       orchestrationAdapter,
-      textGeneration: makeGitHubCopilotTextGeneration({
-        settings: effectiveConfig,
-        environment: processEnv,
-        fileSystem,
-        path,
-      }),
+      textGeneration,
     } satisfies ProviderInstance;
   }),
 };

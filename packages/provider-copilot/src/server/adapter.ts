@@ -6,9 +6,8 @@ import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
 
-import { ProviderDriverKind, type ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { type ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import {
-  AcpProviderCapabilities,
   makeAcpAdapter,
   type AcpAdapterFlavor,
   type AcpAdapterRuntimeInput,
@@ -42,7 +41,8 @@ import { resolveCommandPath } from "@t3tools/shared/shell";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 
-import { GitHubCopilotSettings } from "../settings.ts";
+import type { GitHubCopilotSettings } from "../settings.ts";
+import { GITHUB_COPILOT_PROVIDER, GitHubCopilotProviderCapabilities } from "./capabilities.ts";
 import {
   copilotLaunchCommand,
   endCopilotShells,
@@ -77,36 +77,7 @@ import {
 } from "./copilotSdkRuntime.ts";
 import { makeCopilotMcpSignIn } from "./mcpSignIn.ts";
 
-export const GITHUB_COPILOT_PROVIDER = ProviderDriverKind.make("githubCopilot");
-
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
-
-const GitHubCopilotProviderCapabilities = {
-  ...AcpProviderCapabilities,
-  sessions: { ...AcpProviderCapabilities.sessions, supportsModelSwitchInSession: true },
-  // Read while no session is open, where nothing has been negotiated yet.
-  threads: {
-    ...AcpProviderCapabilities.threads,
-    canReadThreadSnapshot: true,
-    canForkThread: true,
-    canForkFromTurn: true,
-  },
-  planning: { ...AcpProviderCapabilities.planning, emitsProposedPlan: true },
-  subagents: {
-    ...AcpProviderCapabilities.subagents,
-    supportsSubagents: true,
-    emitsSubagentLifecycle: true,
-  },
-  tools: { ...AcpProviderCapabilities.tools, supportsMcpTools: true },
-  turns: {
-    ...AcpProviderCapabilities.turns,
-    supportsActiveSteering: true,
-    activeSteeringAcceptsAttachments: true,
-    // A steer joins the turn and stops nothing, so automatic messages may steer too.
-    activeSteeringInterruptsTools: false,
-    supportsSteeringByInterruptRestart: false,
-  },
-};
 
 function makeCopilotSdkMcpApps(
   runtime: () => AcpSessionRuntime.AcpSessionRuntime["Service"],
