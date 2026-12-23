@@ -350,6 +350,7 @@ const ACP_CONNECTION_LOST_TAGS = [
 const nativeSessionLoadFailed = (error: unknown): boolean =>
   (isAcpRequestError(error) && NATIVE_SESSION_LOAD_METHODS.has(error.method)) ||
   ACP_CONNECTION_LOST_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
+  (isProviderAdapterTurnStartError(error) && error.nativeSessionLost === true) ||
   (Predicate.hasProperty(error, "cause") && nativeSessionLoadFailed(error.cause));
 
 /**

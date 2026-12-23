@@ -39,6 +39,28 @@ describe("Spec: Provider turn startup", () => {
     },
   );
 
+  it.effect("continues with the conversation when the start finds the native session gone", () => {
+    const thread = Thread.ref("native-session-lost");
+    return Story.make({
+      name: "native-session-lost",
+      providers: { codex: { replacesNativeThread: true } },
+    })(
+      Story.runningTurn(thread, "Original request"),
+      Story.emit(Provider.assistantMessage(thread, "Original answer")),
+      Story.emit(Provider.turnCompleted(thread)),
+
+      Story.when(Thread.send(thread, "Follow-up")),
+      Story.call(Provider.startTurn, { threadId: thread, text: "Follow-up" }),
+      Story.fail(
+        Provider.startTurn,
+        Provider.startError("session not found", { nativeSessionLost: true }),
+      ),
+      Story.turnStarts(thread, /Original answer[\s\S]*Follow-up$/),
+      Story.emit(Provider.turnCompleted(thread)),
+      Story.runs(thread, ["completed", "completed"]),
+    );
+  });
+
   it.effect("gives actionable guidance when native resume needs a new message", () => {
     const thread = Thread.ref("resume-unsupported");
     return Story.make({ name: "resume-unsupported" })(

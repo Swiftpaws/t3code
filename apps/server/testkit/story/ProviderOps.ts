@@ -217,7 +217,13 @@ export const steerDeclined =
 
 /** `cause` may be the native error, such as a request the provider rejected. */
 export const startError =
-  (cause: unknown, options: { readonly refusedBeforePrompt?: boolean } = {}) =>
+  (
+    cause: unknown,
+    options: Pick<
+      ProviderAdapter.ProviderAdapterTurnStartError,
+      "refusedBeforePrompt" | "nativeSessionLost"
+    > = {},
+  ) =>
   (call: StartTurnCallView): ProviderAdapter.ProviderAdapterTurnStartError =>
     new ProviderAdapter.ProviderAdapterTurnStartError({
       driver: call.driver,
@@ -225,9 +231,7 @@ export const startError =
       providerThreadId: call.providerThreadId,
       runId: call.runId,
       cause,
-      ...(options.refusedBeforePrompt === undefined
-        ? {}
-        : { refusedBeforePrompt: options.refusedBeforePrompt }),
+      ...options,
     });
 
 export const interruptError =

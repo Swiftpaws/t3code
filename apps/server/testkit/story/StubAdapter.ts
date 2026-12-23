@@ -32,6 +32,8 @@ export interface StoryProviderConfig {
   };
   readonly scriptOpenSession?: boolean;
   readonly scriptEnsureThread?: boolean;
+  /** `forceNewNativeThread` opens a native thread of its own; otherwise it returns the old one. */
+  readonly replacesNativeThread?: boolean;
   readonly scriptResumeThread?: boolean;
   readonly supportsResumeTurn?: boolean;
   readonly prefersMessageReferences?: boolean;
@@ -200,11 +202,24 @@ export const make = (input: {
           ? { prepareCompaction: () => Effect.die("unexpected prepareCompaction") }
           : {}),
         events: Stream.fromQueue(events),
-        ensureThread: Effect.fn("Story.StubAdapter.ensureThread")(function* ({ threadId }) {
+        ensureThread: Effect.fn("Story.StubAdapter.ensureThread")(function* ({
+          threadId,
+          forceNewNativeThread,
+        }) {
           if (input.config.scriptEnsureThread) {
             yield* calls.suspend("ensureThread", { ...base, threadId });
           }
-          return newProviderThread(threadId, now, null);
+          const thread = newProviderThread(threadId, now, null);
+          return forceNewNativeThread === true && input.config.replacesNativeThread === true
+            ? {
+                ...thread,
+                nativeThreadRef: {
+                  driver,
+                  nativeId: `native:fresh:${instanceId}:${threadId}`,
+                  strength: "strong" as const,
+                },
+              }
+            : thread;
         }),
         resumeThread: Effect.fn("Story.StubAdapter.resumeThread")(function* ({ providerThread }) {
           if (input.config.scriptResumeThread) {
