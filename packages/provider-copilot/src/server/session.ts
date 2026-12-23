@@ -515,11 +515,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
     const isWanted = (stillWanted: () => boolean) => !isClosing && !inbox.isLeft() && stillWanted();
     const catalogModel = () => catalog.models.find(({ id }) => id === model.modelId);
 
-    const mode = request(
-      "say which mode it is in",
-      async () => (await sdk.currentMode?.()) ?? "interactive",
-      { limit: READ_LIMIT },
-    );
+    const mode = request("say which mode it is in", () => sdk.currentMode(), { limit: READ_LIMIT });
     const history = request("read the conversation", () => sdk.history(), { namesSession: true });
     const commands = request("list its commands", () => sdk.commands());
     const setMode = (next: SdkMode) => request("change the mode", () => sdk.setMode(next));

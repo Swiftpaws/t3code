@@ -10,12 +10,12 @@ import * as NodeFS from "node:fs";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- As above.
 import * as NodePath from "node:path";
 
-import { unknownRecord } from "@t3tools/provider-acp/server/clientPolicy";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsPowerShellPath, windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -33,41 +33,7 @@ export function copilotProtocolMismatchMessage(cause: unknown): string | undefin
     : "This GitHub Copilot CLI is too old for T3 Code. Update the GitHub Copilot CLI, then retry.";
 }
 
-export const MODE_URL = "https://agentclientprotocol.com/protocol/session-modes#";
-export const SDK_MODE_BY_ACP_MODE = {
-  [`${MODE_URL}agent`]: "interactive",
-  [`${MODE_URL}plan`]: "plan",
-  [`${MODE_URL}autopilot`]: "autopilot",
-} as const;
-export type AcpModeId = keyof typeof SDK_MODE_BY_ACP_MODE;
-export type SdkMode = (typeof SDK_MODE_BY_ACP_MODE)[AcpModeId];
-const SDK_MODE_MAP: ReadonlyMap<string, SdkMode> = new Map(Object.entries(SDK_MODE_BY_ACP_MODE));
-export const sdkModeForAcpMode = (modeId: string): SdkMode | undefined => SDK_MODE_MAP.get(modeId);
-export const DEFAULT_ACP_MODE_ID: AcpModeId = `${MODE_URL}agent`;
-export const ACP_MODE_BY_SDK_MODE: Readonly<Record<SdkMode, AcpModeId>> = {
-  interactive: `${MODE_URL}agent`,
-  plan: `${MODE_URL}plan`,
-  autopilot: `${MODE_URL}autopilot`,
-};
-
-export const ACP_MODES = [
-  {
-    id: `${MODE_URL}agent`,
-    name: "Agent",
-    description: "Default agent mode for conversational interactions",
-  },
-  {
-    id: `${MODE_URL}plan`,
-    name: "Plan",
-    description: "Plan mode for creating and executing multi-step plans",
-  },
-  {
-    id: `${MODE_URL}autopilot`,
-    name: "Autopilot",
-    description:
-      "Autonomous mode that enables allow-all and runs until task completion without user interaction (experimental)",
-  },
-] as const;
+export type SdkMode = "interactive" | "plan" | "autopilot";
 
 export interface CopilotSdkCommand {
   readonly name: string;
@@ -146,7 +112,7 @@ export interface CopilotSdkSession {
     readonly pendingAutoTier?: string | null;
     readonly contextTier?: string;
   }>;
-  readonly currentMode?: () => Promise<SdkMode>;
+  readonly currentMode: () => Promise<SdkMode>;
   readonly switchModel: CopilotSession["rpc"]["model"]["switchTo"];
   readonly setReasoningEffort: (effort: string) => Promise<void>;
   readonly setAutoTier: (autoTier: string) => Promise<void>;
@@ -250,19 +216,14 @@ export interface CopilotSdkClient {
 export function normalizeMcpAppTool(
   raw: unknown,
 ): ProviderAdapter.ProviderAdapterMcpTool | undefined {
-  const entry = unknownRecord(raw);
-  if (entry === undefined || typeof entry.name !== "string") return undefined;
-  return {
-    ...entry,
-    name: entry.name,
-    inputSchema: entry.inputSchema ?? {},
-  };
+  if (!Predicate.isObject(raw) || typeof raw.name !== "string") return undefined;
+  return { ...raw, name: raw.name, inputSchema: raw.inputSchema ?? {} };
 }
 
 function normalizeMcpAppCallToolResult(
   raw: unknown,
 ): ProviderAdapter.ProviderAdapterMcpCallToolResult {
-  const entry = unknownRecord(raw);
+  const entry = Predicate.isObject(raw) ? raw : undefined;
   return {
     content: Array.isArray(entry?.content) ? entry.content : [],
     ...(entry?.structuredContent === undefined
@@ -278,7 +239,8 @@ const sandboxState = (state: {
   readonly disabledForSession: boolean;
   readonly sessionOverride: boolean | null;
 }): CopilotSdkSandboxState => ({
-  enabled: unknownRecord(state.config)?.enabled === true && !state.disabledForSession,
+  enabled:
+    Predicate.isObject(state.config) && state.config.enabled === true && !state.disabledForSession,
   sessionChoice: state.sessionOverride !== null || state.disabledForSession,
 });
 
@@ -749,8 +711,7 @@ export function makeCopilotSdkClient(input: {
       mode: "coding-agent",
       runtime: RuntimeConnection.forSpawnedStdio({
         path: input.command,
-        // The SDK starts the runtime in its own mode; `--acp` would select the wrong protocol.
-        args: input.args.filter((arg) => arg !== "--acp"),
+        args: [...input.args],
         // Copilot drops `enableMcpApps` unless this override or its own rollout flag is on.
         env: { ...definedEnvironment(input.env ?? {}), COPILOT_MCP_APPS: "true" },
       }),
@@ -860,8 +821,11 @@ export function makeCopilotSdkClient(input: {
       const { rpc } = await load();
       const saved = (await rpc.user.settings.get()).settings.sandbox;
       if (saved === undefined || saved.isDefault) return undefined;
-      const policy = unknownRecord(saved.value);
-      if (policy === undefined || !["boolean", "undefined"].includes(typeof policy.enabled)) {
+      const policy = saved.value;
+      if (
+        !Predicate.isObject(policy) ||
+        !["boolean", "undefined"].includes(typeof policy.enabled)
+      ) {
         throw new Error("Copilot's saved sandbox setting is not valid.");
       }
       const enabled = policy.enabled === true;

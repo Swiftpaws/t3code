@@ -5,19 +5,21 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
 import { ProviderMcpSignInError } from "@t3tools/contracts";
-import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 
-import { copilotSdkMcpServerControls } from "./copilotSdkRuntime.ts";
+import type { CopilotSession } from "./session.ts";
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 /** Copilot's listener is gone by then, and another program may hold its port. */
 const SIGN_IN_LIFETIME_MS = 10 * 60_000;
 
+type SignInSession = Pick<CopilotSession, "sessionId"> & {
+  readonly mcp: Pick<CopilotSession["mcp"], "status" | "signIn">;
+};
+
 interface PendingSignIn {
-  readonly runtime: AcpSessionRuntime.AcpSessionRuntime["Service"];
-  readonly sessionId: string;
+  readonly session: SignInSession;
   readonly redirectUri: string;
   readonly state: string;
   readonly expiresAt: number;
@@ -69,21 +71,21 @@ const deliver = (callback: URL) =>
  * reconnects the server; its listener may sit on another machine than the user's browser.
  */
 export function makeCopilotMcpSignIn(
-  currentRuntime: () => AcpSessionRuntime.AcpSessionRuntime["Service"],
+  currentSession: () => SignInSession | undefined,
 ): ProviderAdapter.ProviderAdapterMcpSignIn {
   const pending = new Map<string, PendingSignIn>();
 
-  const controlsFor = Effect.fnUntraced(function* (
+  const serverOf = Effect.fnUntraced(function* (
     server: string,
     sessionId: string | null | undefined,
   ) {
     const fail = (detail: string) => new ProviderMcpSignInError({ server, detail });
-    const runtime = currentRuntime();
-    const controls = yield* copilotSdkMcpServerControls(runtime).pipe(
-      Effect.mapError(() => fail("Send a message in this thread, then sign in again.")),
-    );
+    const session = currentSession();
+    if (session === undefined) {
+      return yield* fail("Send a message in this thread, then sign in again.");
+    }
     const sameSession = Effect.suspend(() =>
-      sessionId != null && currentRuntime() === runtime && controls.sessionId() === sessionId
+      currentSession() === session && session.sessionId === sessionId
         ? Effect.void
         : Effect.fail(
             fail("This thread's Copilot session has changed. Send a message, then sign in again."),
@@ -91,22 +93,19 @@ export function makeCopilotMcpSignIn(
     );
     const status = sameSession.pipe(
       Effect.andThen(
-        controls
+        session.mcp
           .status(server)
           .pipe(Effect.mapError(() => fail(`Copilot didn't say whether ${server} is connected.`))),
       ),
       Effect.tap(() => sameSession),
     );
-    return { fail, runtime, controls, sameSession, status };
+    return { fail, session, sameSession, status };
   });
 
   return {
     start: Effect.fn("CopilotMcpSignIn.start")(function* ({ providerThread, server }) {
       const sessionId = providerThread.nativeThreadRef?.nativeId;
-      const { fail, runtime, controls, sameSession, status } = yield* controlsFor(
-        server,
-        sessionId,
-      );
+      const { fail, session, sameSession, status } = yield* serverOf(server, sessionId);
       pending.delete(server);
       const before = yield* status;
       // A notice can outlive its problem, as when the user signed in from a terminal.
@@ -114,7 +113,7 @@ export function makeCopilotMcpSignIn(
       if (before === undefined || before === "disabled") {
         return yield* fail(`Copilot does not load ${server} in this thread.`);
       }
-      const authorizationUrl = yield* controls
+      const authorizationUrl = yield* session.mcp
         .signIn(server)
         .pipe(Effect.mapError(() => fail(`Copilot couldn't start the sign-in to ${server}.`)));
       if (authorizationUrl === undefined) {
@@ -123,15 +122,14 @@ export function makeCopilotMcpSignIn(
       }
       yield* sameSession;
       const target = callbackTarget(authorizationUrl);
-      if (target === undefined || sessionId == null) {
+      if (target === undefined) {
         return yield* fail(
           `T3 Code can't finish this sign-in. Run \`copilot\` in a terminal and use \`/mcp auth\`.`,
         );
       }
       pending.set(server, {
         ...target,
-        runtime,
-        sessionId,
+        session,
         expiresAt: (yield* Clock.currentTimeMillis) + SIGN_IN_LIFETIME_MS,
       });
       return { authorizationUrl };
@@ -142,12 +140,11 @@ export function makeCopilotMcpSignIn(
       callbackUrl,
     }) {
       const sessionId = providerThread.nativeThreadRef?.nativeId;
-      const { fail, runtime, status } = yield* controlsFor(server, sessionId);
+      const { fail, session, status } = yield* serverOf(server, sessionId);
       const signIn = pending.get(server);
       if (
         signIn === undefined ||
-        signIn.runtime !== runtime ||
-        signIn.sessionId !== sessionId ||
+        signIn.session !== session ||
         signIn.expiresAt <= (yield* Clock.currentTimeMillis)
       ) {
         pending.delete(server);

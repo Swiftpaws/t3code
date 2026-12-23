@@ -7,7 +7,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
+import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as HttpClient from "effect/http/HttpClient";
@@ -183,7 +183,7 @@ export const GitHubCopilotDriver: ProviderDriver<
       instanceId,
       driver: DRIVER_KIND,
       getCapabilities: () => Effect.succeed(GitHubCopilotProviderCapabilities),
-      planSelectionTransition: (transition) => Effect.succeed(acpSelectionTransition(transition)),
+      planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
       loadModule: () => import("./adapter.ts"),
       create: ({ GitHubCopilotAdapterDriver }) =>
         GitHubCopilotAdapterDriver.create({

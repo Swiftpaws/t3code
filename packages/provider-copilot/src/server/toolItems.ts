@@ -82,7 +82,7 @@ const limitedOutput = (output: Record<string, unknown>) =>
   );
 
 const stringOf = (value: unknown) => (typeof value === "string" ? value : undefined);
-const nonBlank = (value: unknown) => stringOf(value)?.trim() || undefined;
+export const nonBlank = (value: unknown) => stringOf(value)?.trim() || undefined;
 
 /** Copilot's searches take `paths`, one or a list, where T3 Code's clients read `path`. */
 const withSearchedPath = (name: string, input: Record<string, unknown>) => {

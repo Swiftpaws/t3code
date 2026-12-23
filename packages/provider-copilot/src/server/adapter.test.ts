@@ -25,7 +25,6 @@ import * as TestClock from "effect/testing/TestClock";
 
 import {
   INSTANCE_ID,
-  IS_BRIDGE,
   MODEL,
   openCopilot,
   settle,
@@ -133,7 +132,7 @@ describe("GitHubCopilotAdapter messages", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("takes back a thought Copilot discards", () =>
+  it.effect("takes back a thought Copilot discards", () =>
     Effect.gen(function* () {
       const { fake, harness, begin, say } = yield* openCopilot();
       const turn = yield* begin("go");
@@ -282,7 +281,6 @@ describe("GitHubCopilotAdapter prompts", () => {
         yield* send("seven", { appContext: note("B") }),
         `<external_note>B</external_note>\n\n${inMode("Default", "seven")}\n\n[GitHub Copilot, model-a]`,
       );
-      if (IS_BRIDGE) return;
       // Copilot also makes room by itself, in a long turn.
       fake.emit(event("session.compaction_complete", { success: true }));
       assert.strictEqual(
@@ -324,7 +322,7 @@ describe("GitHubCopilotAdapter prompts", () => {
   );
 
   // After a provider switch the server puts the conversation so far in front of the user's words.
-  it.effect.skipIf(IS_BRIDGE)("runs a picked skill also behind a conversation handed over", () =>
+  it.effect("runs a picked skill also behind a conversation handed over", () =>
     Effect.gen(function* () {
       const { fake, thread } = yield* openCopilot({ answer: "Done." });
       const context = "Conversation so far: hello.\n\nUser message:\n";
@@ -397,15 +395,14 @@ describe("GitHubCopilotAdapter settings", () => {
       yield* thread.turn("seven", { modelSelection: auto });
 
       const chosen = { modelId: "model-b", reasoningEffort: "high" };
-      const mode = IS_BRIDGE ? "interactive" : "autopilot";
-      const last = { modelId: "auto", autoTier: "max", contextTier: "default", mode };
+      const last = { modelId: "auto", autoTier: "max", contextTier: "default", mode: "autopilot" };
       assert.deepEqual(seen, [
         { ...chosen, contextTier: "default", mode: "interactive" },
         { ...chosen, contextTier: "default", mode: "interactive" },
         { ...chosen, contextTier: "long_context", mode: "interactive" },
         { ...chosen, contextTier: "long_context", mode: "plan" },
-        { ...chosen, contextTier: "default", mode },
-        { ...chosen, modelId: "model-c", contextTier: "default", mode },
+        { ...chosen, contextTier: "default", mode: "autopilot" },
+        { ...chosen, modelId: "model-c", contextTier: "default", mode: "autopilot" },
         last,
       ]);
 
@@ -420,7 +417,6 @@ describe("GitHubCopilotAdapter settings", () => {
       // Only an error T3 Code knows by name shows its own text.
       assert.include(yield* refuse({ modelSelection: select("gone") }), "Choose another model");
       assert.lengthOf(fake.sent, 7);
-      if (IS_BRIDGE) return;
       // Copilot has the model by then, and not the mode.
       fake.override.setMode = async () => {
         throw new Error("Request session.mode.set failed with message: busy");
@@ -488,7 +484,6 @@ describe("GitHubCopilotAdapter settings", () => {
       assert.deepEqual(filesystem?.additionalDirectories, ["/shared"]);
       assert.include(systemMessage?.content, T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim());
       assert.include(systemMessage?.content, T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim());
-      if (IS_BRIDGE) return;
       assert.isTrue(tools?.search?.enabled);
       assert.deepInclude(environments[0], { GH_TOKEN: "gh", T3CODE_THREAD_ID: threadId });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
@@ -569,7 +564,7 @@ describe("GitHubCopilotAdapter events Copilot repeats or sends late", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("goes on after an error Copilot recovers from", () =>
+  it.effect("goes on after an error Copilot recovers from", () =>
     Effect.gen(function* () {
       const { fake, harness, begin, say } = yield* openCopilot();
       const turn = yield* begin("one");
@@ -582,7 +577,7 @@ describe("GitHubCopilotAdapter events Copilot repeats or sends late", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("shows no tool of a failed turn in the next one", () =>
+  it.effect("shows no tool of a failed turn in the next one", () =>
     Effect.gen(function* () {
       const { fake, harness, begin, say } = yield* openCopilot();
       const first = yield* begin("one");
@@ -659,7 +654,7 @@ describe("GitHubCopilotAdapter steering", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("keeps its answer when another one follows it", () =>
+  it.effect("keeps its answer when another one follows it", () =>
     Effect.gen(function* () {
       const { fake, harness, begin, say } = yield* openCopilot();
       const turn = yield* begin("go");
@@ -684,7 +679,7 @@ describe("GitHubCopilotAdapter steering", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("does not keep the turn open for a command when it is unread", () =>
+  it.effect("does not keep the turn open for a command when it is unread", () =>
     Effect.gen(function* () {
       const { fake, harness, begin, say } = yield* openCopilot();
       const turn = yield* begin("start the server");
@@ -785,62 +780,60 @@ describe("GitHubCopilotAdapter steering", () => {
   );
 
   // The server sends one that failed or stays pending again, and one that was read never.
-  describe.skipIf(IS_BRIDGE)("native only", () => {
-    it.effect.each([
-      {
-        name: "is confirmed also when Copilot reads it late, as after a long command",
-        reads: true,
-        ends: "well",
-        outcome: ["Success", "completed"],
-      },
-      {
-        name: "goes back to the server when Copilot never reads it",
-        reads: false,
-        ends: "well",
-        outcome: ["Success", "pending"],
-      },
-      {
-        name: "goes back to the server when Copilot never reads it and a command still runs",
-        reads: false,
-        ends: "over a command",
-        outcome: ["Success", "pending"],
-      },
-      {
-        name: "goes back to the server when the turn fails before Copilot reads it",
-        reads: false,
-        ends: "at once",
-        outcome: ["Failure", undefined],
-      },
-    ])("$name", ({ reads, ends, outcome }) =>
-      Effect.gen(function* () {
-        const { fake, harness, begin, say, caughtUp } = yield* openCopilot();
-        const turn = yield* begin("go");
-        const steer = yield* turn.steer("pivot now").pipe(Effect.exit, Effect.forkChild);
-        const { messageId } = yield* fake.message(2);
-        yield* settle;
-        if (ends === "at once") {
-          fake.emit(event("session.error", { errorType: "query", message: "No model" }));
-        } else {
-          // Longer than the steer waits for Copilot to read it.
-          yield* TestClock.adjust("5 seconds");
-          if (reads) {
-            // While a command runs, a turn ends as soon as Copilot has nothing more to say.
-            fake.runShells("server");
-            say("Working.");
-            yield* caughtUp;
-            fake.read(messageId, "steering");
-          }
-          if (ends === "over a command") fake.runShells("server");
-          say("Done.", { idle: !reads && ends === "well" });
+  it.effect.each([
+    {
+      name: "is confirmed also when Copilot reads it late, as after a long command",
+      reads: true,
+      ends: "well",
+      outcome: ["Success", "completed"],
+    },
+    {
+      name: "goes back to the server when Copilot never reads it",
+      reads: false,
+      ends: "well",
+      outcome: ["Success", "pending"],
+    },
+    {
+      name: "goes back to the server when Copilot never reads it and a command still runs",
+      reads: false,
+      ends: "over a command",
+      outcome: ["Success", "pending"],
+    },
+    {
+      name: "goes back to the server when the turn fails before Copilot reads it",
+      reads: false,
+      ends: "at once",
+      outcome: ["Failure", undefined],
+    },
+  ])("$name", ({ reads, ends, outcome }) =>
+    Effect.gen(function* () {
+      const { fake, harness, begin, say, caughtUp } = yield* openCopilot();
+      const turn = yield* begin("go");
+      const steer = yield* turn.steer("pivot now").pipe(Effect.exit, Effect.forkChild);
+      const { messageId } = yield* fake.message(2);
+      yield* settle;
+      if (ends === "at once") {
+        fake.emit(event("session.error", { errorType: "query", message: "No model" }));
+      } else {
+        // Longer than the steer waits for Copilot to read it.
+        yield* TestClock.adjust("5 seconds");
+        if (reads) {
+          // While a command runs, a turn ends as soon as Copilot has nothing more to say.
+          fake.runShells("server");
+          say("Working.");
           yield* caughtUp;
-          yield* TestClock.adjust("5 seconds");
+          fake.read(messageId, "steering");
         }
-        yield* turn.awaitTerminal();
-        const { _tag } = yield* Fiber.join(steer);
-        assert.deepEqual([_tag, harness.eventsOf("steer.updated").at(-1)?.status], outcome);
-      }).pipe(Effect.scoped, Effect.provide(testLayer)),
-    );
-  });
+        if (ends === "over a command") fake.runShells("server");
+        say("Done.", { idle: !reads && ends === "well" });
+        yield* caughtUp;
+        yield* TestClock.adjust("5 seconds");
+      }
+      yield* turn.awaitTerminal();
+      const { _tag } = yield* Fiber.join(steer);
+      assert.deepEqual([_tag, harness.eventsOf("steer.updated").at(-1)?.status], outcome);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });
 
 describe("GitHubCopilotAdapter end of a turn", () => {

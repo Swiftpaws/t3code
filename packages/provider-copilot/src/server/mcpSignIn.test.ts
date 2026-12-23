@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 
-import { makeCopilotMcpSignIn } from "./nativeMcpSignIn.ts";
+import { makeCopilotMcpSignIn } from "./mcpSignIn.ts";
 
 const page = (redirect: string) =>
   `https://auth.test/authorize?state=s1&redirect_uri=${encodeURIComponent(redirect)}`;

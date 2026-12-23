@@ -43,7 +43,7 @@ import {
   type CopilotSdkSession,
 } from "./copilotSdkClient.ts";
 import { contextTiers, isAutoModel, visibleAutoTiers } from "./models.ts";
-import { makeGitHubCopilotAdapter } from "./nativeAdapter.ts";
+import { makeGitHubCopilotAdapter } from "./adapter.ts";
 import { checkGitHubCopilotProviderStatus } from "./status.ts";
 import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 
@@ -620,7 +620,7 @@ const checkAutopilotSteers = Effect.fn("forkLive.checkAutopilotSteers")(function
     decision: "accept",
   });
   yield* ask("/autopilot");
-  const mode = yield* Effect.promise(async () => copilot.currentMode?.());
+  const mode = yield* Effect.promise(async () => copilot.currentMode());
   if (mode !== "autopilot") {
     return report("FAIL", name, `\`/autopilot\` left the thread in ${mode} mode`);
   }

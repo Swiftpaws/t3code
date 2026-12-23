@@ -2,15 +2,10 @@ import type { PermissionRequest } from "@microsoft/copilot-sdk";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
-import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
-import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { GitHubCopilotSettings } from "../settings.ts";
-import { makeGitHubCopilotAdapter as makeBridgeAdapter } from "./adapter.ts";
-import { makeCopilotSdkRuntime } from "./copilotSdkRuntime.ts";
 import {
   type FakeCopilotVoice,
   fakeSdkEvent,
@@ -18,12 +13,10 @@ import {
   makeFakeSdkClient,
   withEventId,
 } from "./fakeCopilotSdkClient.ts";
-import { makeGitHubCopilotAdapter } from "./nativeAdapter.ts";
+import { makeGitHubCopilotAdapter } from "./adapter.ts";
 
 export const MODEL = "model-a";
 export const INSTANCE_ID = ProviderInstanceId.make("copilot-test");
-/** The ACP bridge. Skips the tests of what only the native adapter gets right; goes with it. */
-export const IS_BRIDGE = process.env.T3_COPILOT_ADAPTER !== "native";
 const SETTINGS = Schema.decodeSync(GitHubCopilotSettings)({});
 
 export interface CopilotFixtureOptions extends FakeSdkClientOptions {
@@ -55,30 +48,18 @@ export const makeCopilotFixture = Effect.fnUntraced(function* (
   });
   const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
   const environments: Array<NodeJS.ProcessEnv> = [];
-  const common = {
+  const adapter = yield* makeGitHubCopilotAdapter({
     instanceId: INSTANCE_ID,
     settings: SETTINGS,
     environment: {},
     continuationRequests: {
-      offer: (request: ProviderContinuationRequests.ProviderContinuationRequest) =>
-        Effect.sync(() => void offers.push(request)),
+      offer: (request) => Effect.sync(() => void offers.push(request)),
     },
-  };
-  const adapter = yield* IS_BRIDGE
-    ? makeBridgeAdapter({
-        ...common,
-        fileSystem: yield* FileSystem.FileSystem,
-        path: yield* Path.Path,
-        selfInvocation: yield* resolveSelfInvocation(),
-        makeRuntime: (input) => makeCopilotSdkRuntime({ ...input, client: fake.client }),
-      })
-    : makeGitHubCopilotAdapter({
-        ...common,
-        makeClient: (environment) => {
-          environments.push(environment);
-          return fake.client;
-        },
-      });
+    makeClient: (environment) => {
+      environments.push(environment);
+      return fake.client;
+    },
+  });
   return { fake, adapter, offers, environments };
 });
 

@@ -13,7 +13,6 @@ import * as TestClock from "effect/testing/TestClock";
 
 import {
   INSTANCE_ID,
-  IS_BRIDGE,
   MODEL,
   openCopilot,
   settle,
@@ -270,7 +269,6 @@ describe("GitHubCopilotAdapter thread contents", () => {
         ["dynamic_tool", "show", "weather", { content: "Sunny" }],
         ["subagent", "completed", "Look it up", "Find X", "Found X."],
         ["proposed_plan", "# Plan"],
-        ...(IS_BRIDGE ? [["dynamic_tool", "Plan", undefined, undefined]] : []),
         ["assistant_message", "Done."],
       ]);
       assert.deepEqual(rows(subagent!.childThreadId!), [
@@ -336,7 +334,7 @@ describe("GitHubCopilotAdapter thread contents", () => {
       const [command] = harness.turnItems().filter(({ type }) => type === "command_execution");
       assert.strictEqual(command?.status, row.status);
       assert.isNotNull(command?.completedAt);
-      if (!IS_BRIDGE) assert.strictEqual(agentOf("a")?.status, row.status);
+      assert.strictEqual(agentOf("a")?.status, row.status);
     }).pipe(Effect.scoped, Effect.provide(testLayer));
 
   it.effect.each([
@@ -348,11 +346,11 @@ describe("GitHubCopilotAdapter thread contents", () => {
     endsOpenTool,
   );
 
-  it.effect.skipIf(IS_BRIDGE)("ends both as interrupted on Cancel", () =>
+  it.effect("ends both as interrupted on Cancel", () =>
     endsOpenTool({ ends: "is stopped from a card", status: "interrupted" }),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("shows why an edit failed, and no change", () =>
+  it.effect("shows why an edit failed, and no change", () =>
     Effect.gen(function* () {
       const { turn, emit, harness, say } = yield* openTurn();
       emit(
@@ -375,7 +373,7 @@ describe("GitHubCopilotAdapter thread contents", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("stores only the end of a huge result", () =>
+  it.effect("stores only the end of a huge result", () =>
     Effect.gen(function* () {
       const { turn, emit, harness, say } = yield* openTurn();
       const content = "x".repeat(50_000);
@@ -421,7 +419,7 @@ describe("GitHubCopilotAdapter thread contents", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("counts the tokens of a turn that failed", () =>
+  it.effect("counts the tokens of a turn that failed", () =>
     Effect.gen(function* () {
       const { turn, emit, harness } = yield* openTurn();
       emit(
@@ -592,8 +590,6 @@ describe("GitHubCopilotAdapter subagents", () => {
       assert.isFalse(yield* isPending);
       assert.lengthOf(rows(), before);
       assert.lengthOf(harness.terminals(), 1);
-      if (IS_BRIDGE)
-        return { status: agentOf("a")?.status, said: agentItems("a").map(rowOf).at(-1) };
       assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, []);
       // The server drops a row that is no newer than the last.
       const times = harness
@@ -610,22 +606,20 @@ describe("GitHubCopilotAdapter subagents", () => {
     ),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("leaves no agent of a failed turn running for good", () =>
+  it.effect("leaves no agent of a failed turn running for good", () =>
     outlivesTurn("the turn fails"),
   );
 
-  describe.skipIf(IS_BRIDGE)("native only", () => {
-    it.effect.each([
-      { ending: "the user stops it", status: "interrupted" },
-      { ending: "Copilot exits", status: "failed" },
-    ] as const)("ends an agent that outlived its turn when $ending", ({ ending, status }) =>
-      Effect.map(outlivesTurn("Autopilot stops", ending), (agent) =>
-        assert.strictEqual(agent.status, status),
-      ),
-    );
-  });
+  it.effect.each([
+    { ending: "the user stops it", status: "interrupted" },
+    { ending: "Copilot exits", status: "failed" },
+  ] as const)("ends an agent that outlived its turn when $ending", ({ ending, status }) =>
+    Effect.map(outlivesTurn("Autopilot stops", ending), (agent) =>
+      assert.strictEqual(agent.status, status),
+    ),
+  );
 
-  it.effect.skipIf(IS_BRIDGE)("shows an agent's messages and tools in the order they came", () =>
+  it.effect("shows an agent's messages and tools in the order they came", () =>
     Effect.gen(function* () {
       const { turn, emit, say, agentItems } = yield* openTurn();
       const a = subagent("a");
@@ -640,7 +634,7 @@ describe("GitHubCopilotAdapter subagents", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("shows an agent's result also when it comes after its end", () =>
+  it.effect("shows an agent's result also when it comes after its end", () =>
     Effect.gen(function* () {
       const { turn, emit, say, agentOf } = yield* openTurn();
       const a = subagent("a");
@@ -651,7 +645,7 @@ describe("GitHubCopilotAdapter subagents", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("keeps what an agent reports after its end in its own thread", () =>
+  it.effect("keeps what an agent reports after its end in its own thread", () =>
     Effect.gen(function* () {
       const { turn, emit, say, rows, agentItems } = yield* openTurn();
       const a = subagent("a");
@@ -668,7 +662,7 @@ describe("GitHubCopilotAdapter subagents", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("shows an agent that another agent started under that agent", () =>
+  it.effect("shows an agent that another agent started under that agent", () =>
     Effect.gen(function* () {
       const { turn, emit, say, rows, agentItems } = yield* openTurn();
       const outer = subagent("outer");
@@ -689,7 +683,7 @@ describe("GitHubCopilotAdapter subagents", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("says a subagent can be stopped for as long as it runs", () =>
+  it.effect("says a subagent can be stopped for as long as it runs", () =>
     Effect.gen(function* () {
       const { turn, emit, harness, say } = yield* openTurn();
       const a = subagent("a");

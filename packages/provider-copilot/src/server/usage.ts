@@ -1,8 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import { unknownRecord } from "@t3tools/provider-acp/server/clientPolicy";
 import {
   parseTimestampMs,
   tokenCount,
@@ -32,6 +32,8 @@ const CopilotScanState = Schema.Struct({
 
 type CopilotScanStateType = typeof CopilotScanState.Type;
 
+const recordOf = (value: unknown) => (Predicate.isObject(value) ? value : undefined);
+
 const nonEmptyString = (value: unknown) =>
   typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 
@@ -39,7 +41,7 @@ const nonEmptyString = (value: unknown) =>
 function reportedCostUsd(usage: Record<string, unknown>): number | null {
   // Otherwise the number is a subtotal, or a zero that does not mean free. Older CLIs say nothing.
   if ((usage.aiCreditsStatus ?? "complete") !== "complete") return null;
-  const nanoCredits = unknownRecord(usage.copilotUsage)?.totalNanoAiu;
+  const nanoCredits = recordOf(usage.copilotUsage)?.totalNanoAiu;
   return typeof nanoCredits === "number" && Number.isFinite(nanoCredits) && nanoCredits >= 0
     ? nanoCredits / 1e11
     : null;
@@ -99,18 +101,17 @@ function parseShutdownRecord(
   // Sessions that already wrote per-call usage records do not need cumulative shutdown summaries.
   if (state.hasPerCallRecords) return [];
   const metrics =
-    unknownRecord(data.modelMetrics) ??
-    unknownRecord(unknownRecord(data.accountingSnapshot)?.modelMetrics);
+    recordOf(data.modelMetrics) ?? recordOf(recordOf(data.accountingSnapshot)?.modelMetrics);
   if (metrics === undefined) return [];
   const records: Array<UsageRecord> = [];
   const entryId = nonEmptyString(entry.id) ?? "";
   const nextShutdownTotals = { ...state.shutdownTotals };
   for (const [model, rawMetric] of Object.entries(metrics)) {
-    const metric = unknownRecord(rawMetric);
-    const usage = unknownRecord(metric?.usage);
+    const metric = recordOf(rawMetric);
+    const usage = recordOf(metric?.usage);
     if (usage === undefined) continue;
     const cumulative = totalsFromCopilotUsage(usage);
-    const calls = tokenCount(unknownRecord(metric?.requests)?.count);
+    const calls = tokenCount(recordOf(metric?.requests)?.count);
     const previous = state.shutdownTotals[model];
     nextShutdownTotals[model] = { ...cumulative, calls };
     // A resumed session's shutdown totals grow monotonically across restarts; emit only the delta.
@@ -149,10 +150,10 @@ function parseShutdownRecord(
 }
 
 function parseRecord(parsed: unknown, state: CopilotScanStateType): readonly UsageRecord[] {
-  const entry = unknownRecord(parsed);
+  const entry = recordOf(parsed);
   if (entry === undefined) return [];
   const type = entry.type;
-  const data = unknownRecord(entry.data);
+  const data = recordOf(entry.data);
   if (data === undefined) return [];
   if (type === "session.start") {
     const sessionId = nonEmptyString(data.sessionId);
@@ -162,7 +163,7 @@ function parseRecord(parsed: unknown, state: CopilotScanStateType): readonly Usa
   const timestampMs = parseTimestampMs(entry.timestamp);
   if (timestampMs === null) return [];
   if (type === "session.usage_record") {
-    const usage = unknownRecord(data.usage);
+    const usage = recordOf(data.usage);
     return usage === undefined ? [] : parsePerCallRecord(entry, data, state, timestampMs, usage);
   }
   if (type === "assistant.usage") {

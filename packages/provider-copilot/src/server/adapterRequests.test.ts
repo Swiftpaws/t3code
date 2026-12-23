@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
-import { IS_BRIDGE, openCopilot, settle, stopsAtOnce, testLayer } from "./adapterFixture.ts";
+import { openCopilot, settle, stopsAtOnce, testLayer } from "./adapterFixture.ts";
 import { type FakeCopilotVoice, fakeSdkEvent as event } from "./fakeCopilotSdkClient.ts";
 
 type Invocation = Partial<Parameters<PermissionHandler>[1]>;
@@ -570,7 +570,7 @@ describe("GitHubCopilotAdapter Stop", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("keeps the last words of a stopped turn out of the next one", () =>
+  it.effect("keeps the last words of a stopped turn out of the next one", () =>
     Effect.gen(function* () {
       const { fake, harness, thread, begin, say } = yield* openCopilot({ onAbort: stopsAtOnce });
       const turn = yield* begin("go");
@@ -587,29 +587,27 @@ describe("GitHubCopilotAdapter Stop", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  describe.skipIf(IS_BRIDGE)("native only", () => {
-    // The server offers Force stop on this error, and only then.
-    it.effect.each([
-      { name: "goes on after the abort", answersAbort: true },
-      { name: "never answers the abort", answersAbort: false },
-    ])("says so when Copilot $name", ({ answersAbort }) =>
-      Effect.gen(function* () {
-        const { fake, harness, begin } = yield* openCopilot();
-        const turn = yield* begin("go");
-        if (!answersAbort) fake.hold("abort");
-        const stop = yield* turn.interrupt(USER_STOP).pipe(Effect.flip, Effect.forkChild);
-        yield* settle;
-        yield* TestClock.adjust("1 second").pipe(Effect.repeat({ times: 14 }));
-        const error = yield* Fiber.join(stop);
-        assert.strictEqual(error._tag, "ProviderAdapterInterruptTimeoutError");
-        assert.deepEqual(harness.terminals(), []);
-        stopsAtOnce(fake);
-        assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
-      }).pipe(Effect.scoped, Effect.provide(testLayer)),
-    );
-  });
+  // The server offers Force stop on this error, and only then.
+  it.effect.each([
+    { name: "goes on after the abort", answersAbort: true },
+    { name: "never answers the abort", answersAbort: false },
+  ])("says so when Copilot $name", ({ answersAbort }) =>
+    Effect.gen(function* () {
+      const { fake, harness, begin } = yield* openCopilot();
+      const turn = yield* begin("go");
+      if (!answersAbort) fake.hold("abort");
+      const stop = yield* turn.interrupt(USER_STOP).pipe(Effect.flip, Effect.forkChild);
+      yield* settle;
+      yield* TestClock.adjust("1 second").pipe(Effect.repeat({ times: 14 }));
+      const error = yield* Fiber.join(stop);
+      assert.strictEqual(error._tag, "ProviderAdapterInterruptTimeoutError");
+      assert.deepEqual(harness.terminals(), []);
+      stopsAtOnce(fake);
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 
-  describe.skipIf(IS_BRIDGE)("while Copilot does not answer", () => {
+  describe("while Copilot does not answer", () => {
     it.effect.each([
       { name: "the message", text: "go", held: "send" },
       { name: "a slash command", text: "/grilling", held: "invokeCommand" },
@@ -643,7 +641,7 @@ describe("GitHubCopilotAdapter Stop", () => {
     );
   });
 
-  it.effect.skipIf(IS_BRIDGE)("ends a turn whose reply had already stopped", () =>
+  it.effect("ends a turn whose reply had already stopped", () =>
     Effect.gen(function* () {
       const { fake, begin } = yield* openCopilot();
       const turn = yield* begin("go");
@@ -683,7 +681,7 @@ describe("GitHubCopilotAdapter Stop", () => {
       const terminal = yield* harness.awaitEventOf("turn.terminal");
       assert.strictEqual(terminal.status, "interrupted");
       // The server then sends it along with the next message.
-      if (!IS_BRIDGE) assert.isTrue(terminal.promptDropped);
+      assert.isTrue(terminal.promptDropped);
       assert.lengthOf(fake.sent, 0);
 
       const next = yield* begin("next");
@@ -694,7 +692,7 @@ describe("GitHubCopilotAdapter Stop", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("stops a message on its way only once Copilot has it", () =>
+  it.effect("stops a message on its way only once Copilot has it", () =>
     Effect.gen(function* () {
       const { fake, harness, thread } = yield* openCopilot({ onAbort: stopsAtOnce });
       const sending = fake.hold("send");
@@ -718,7 +716,7 @@ describe("GitHubCopilotAdapter Stop", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("ends a turn stopped just as Copilot had finished", () =>
+  it.effect("ends a turn stopped just as Copilot had finished", () =>
     Effect.gen(function* () {
       // Copilot has nothing left to stop, so it says nothing.
       const { fake, begin, say } = yield* openCopilot();

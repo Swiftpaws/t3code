@@ -19,7 +19,6 @@ import {
   type CopilotFixtureOptions,
   FORK_THREAD_ID,
   INSTANCE_ID,
-  IS_BRIDGE,
   makeCopilotFixture,
   MODEL,
   openCopilot,
@@ -176,7 +175,7 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("keeps the message of a turn that failed", () =>
+  it.effect("keeps the message of a turn that failed", () =>
     Effect.gen(function* () {
       const { fake, thread, begin, say, turnOf, rewindTo } = yield* openThread({});
       const first = yield* begin("start the server");
@@ -201,7 +200,7 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("forks the last turn without what Copilot said by itself", () =>
+  it.effect("forks the last turn without what Copilot said by itself", () =>
     Effect.gen(function* () {
       const { fake, thread, begin, say, turnOf } = yield* openThread({});
       const turn = yield* begin("build it");
