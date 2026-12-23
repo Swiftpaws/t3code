@@ -13,6 +13,11 @@ What the fork carries and why, the SDK policy, sources reviewed and known gaps a
 
 These override `AGENTS.md` where they differ.
 
+- **Upstream could take the provider over at any time.** It is a surgical addition at upstream's
+  quality, built like any other first-party provider.
+- **Copilot comes first.** What Copilot needs or benefits from is reason enough to change shared
+  code. Keep each such edit small, keep every other provider working, and give its reason in
+  `docs/fork/changes.md`.
 - **The working branch only moves forward.** New releases are merged in. Never rebase, rebuild or
   force-push it: rebuilding replayed every commit, so the same conflicts came back each release.
 - **The fork maintains its own provider.** sensslen's branch and other Copilot integrations are
@@ -45,6 +50,7 @@ Order when several are: release, then SDK, then verification.
 | Branch                                | What it is                                          |
 | ------------------------------------- | --------------------------------------------------- |
 | `feat/github-copilot-provider-stable` | Working branch and GitHub's default branch.         |
+| `feat/copilot-native-adapter`         | Rebuilds the provider on its own adapter, not ACP.  |
 | `feat/github-copilot-provider`        | Reference copy of sensslen's branch. Never edit it. |
 | `main`                                | Copy of upstream `main`. Not used for work.         |
 
