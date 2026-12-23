@@ -2,10 +2,21 @@ import type { Model, SessionEvent } from "@microsoft/copilot-sdk";
 import * as Deferred from "effect/Deferred";
 import * as Exit from "effect/Exit";
 
-import type { CopilotSdkClient, CopilotSdkSession } from "./copilotSdkClient.ts";
+import type {
+  CopilotSdkClient,
+  CopilotSdkCommand,
+  CopilotSdkModelCatalog,
+  CopilotSdkSession,
+  CopilotSdkTask,
+  CopilotSdkTodo,
+  SdkMode,
+} from "./copilotSdkClient.ts";
 
 type SessionConfig = Parameters<CopilotSdkClient["createSession"]>[0];
-type SentMessage = Parameters<CopilotSdkSession["send"]>[0];
+
+export type FakeSentMessage = Parameters<CopilotSdkSession["send"]>[0] & {
+  readonly messageId: string;
+};
 
 export const fakeSdkEvent = (type: string, data: unknown = {}, agentId?: string) =>
   ({ type, data, ...(agentId === undefined ? {} : { agentId }) }) as unknown as SessionEvent;
@@ -17,39 +28,56 @@ export const sdkEvent = <Type extends SessionEvent["type"]>(
   agentId?: string,
 ) => fakeSdkEvent(type, data, agentId);
 
-export interface FakeSdkClientOptions {
-  /** Runs as Copilot takes a message. Without it a turn stays open until the test emits. */
-  readonly onSend?: (message: SentMessage & { readonly messageId: string }) => void;
-  readonly onAbort?: () => void;
-  readonly onCreate?: () => Promise<void>;
-  /** The message the test waits for after it had Copilot exit. */
-  readonly afterRestart?: string;
+/** The same event under an id, which puts it in the session's history. */
+export const withEventId = (id: string, event: SessionEvent) => ({ ...event, id }) as SessionEvent;
+
+/** What a test has Copilot say. */
+export interface FakeCopilotVoice {
+  readonly emit: (next: SessionEvent, sessionId?: string) => void;
+  /** Copilot reads a message, which is where its turn begins. */
+  readonly read: (messageId: string, delivery?: "idle" | "steering") => void;
+  /** Answers a message the way Copilot does, with ids a rewind or fork can find. */
+  readonly answer: (messageId: string, text: string, work?: ReadonlyArray<SessionEvent>) => void;
+  readonly sessionConfig: () => SessionConfig;
 }
 
-/** Copilot's SDK in memory. Each session keeps the events that carry an id as its history. */
+export interface FakeSdkClientOptions {
+  /** Runs as Copilot takes a message. Without it a turn stays open until the test emits. */
+  readonly onSend?: (message: FakeSentMessage, copilot: FakeCopilotVoice) => void;
+  readonly onAbort?: (copilot: FakeCopilotVoice) => void;
+  readonly onCreate?: () => Promise<void>;
+  readonly models?: ReadonlyArray<Model>;
+  readonly auto?: CopilotSdkModelCatalog["auto"];
+  readonly commands?: ReadonlyArray<CopilotSdkCommand>;
+  readonly savedSandbox?: Awaited<ReturnType<CopilotSdkClient["savedSandbox"]>>;
+}
+
+/**
+ * Copilot's SDK in memory. Each session keeps the events that carry an id as its history, and
+ * `calls` lists what was asked of Copilot. A test replaces a single call through `override`.
+ */
 export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
   const calls: Array<string> = [];
-  const firstSend = Deferred.makeUnsafe<void>();
-  const sendAfterRestart = Deferred.makeUnsafe<void>();
-  const steerSent = Deferred.makeUnsafe<void>();
+  const sent: Array<FakeSentMessage> = [];
+  const sentGates: Array<Deferred.Deferred<FakeSentMessage>> = [];
   const histories = new Map<string, Array<SessionEvent>>();
+  const listeners = new Map<string, Set<(next: SessionEvent) => void>>();
+  const override: { -readonly [Name in keyof CopilotSdkSession]?: CopilotSdkSession[Name] } = {};
+  const holds = new Map<string, { entered: () => void; released: Promise<void> }>();
   let current = "copilot-session-1";
   let nextSession = 1;
-  let listener: (next: SessionEvent) => void = () => undefined;
   let sessionConfig: SessionConfig | undefined;
+  let starts = 0;
   let connected = true;
-  let todos: Awaited<ReturnType<CopilotSdkSession["todos"]>> = [];
-  let compaction = async () => ({ success: true });
-  let abortCompaction = () => undefined;
-  let tasks: Awaited<ReturnType<CopilotSdkSession["tasks"]>> = [];
-  let canStopTasks = true;
-  let commandsGate: { entered: () => void; released: Promise<void> } | undefined;
+  let sandbox = { enabled: false, sessionChoice: false };
+  let model: Awaited<ReturnType<CopilotSdkSession["currentModel"]>> = { modelId: "model-a" };
+  let mode: SdkMode = "interactive";
+  let todos: ReadonlyArray<CopilotSdkTodo> = [];
+  let tasks: ReadonlyArray<CopilotSdkTask> = [];
 
   const newSessionId = () => {
     const sessionId = `copilot-session-${nextSession++}`;
-    histories.set(sessionId, [
-      { ...fakeSdkEvent("session.start"), id: `${sessionId}:start` } as SessionEvent,
-    ]);
+    histories.set(sessionId, [withEventId(`${sessionId}:start`, fakeSdkEvent("session.start"))]);
     return sessionId;
   };
   const historyOf = (sessionId: string) => {
@@ -57,108 +85,164 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
     if (history === undefined) throw new Error(`Copilot has no session ${sessionId}.`);
     return history;
   };
-  const emit = (next: SessionEvent) => {
-    if (next.id !== undefined) histories.get(current)?.push(next);
-    listener(next);
+  const emit: FakeCopilotVoice["emit"] = (next, sessionId = current) => {
+    if (next.id !== undefined) histories.get(sessionId)?.push(next);
+    listeners.get(sessionId)?.forEach((listener) => listener(next));
   };
+  const voice: FakeCopilotVoice = {
+    emit,
+    read: (messageId, delivery = "idle") =>
+      emit(
+        withEventId(
+          `${current}:${messageId}:user`,
+          fakeSdkEvent("user.message", { messageId, content: messageId, delivery }),
+        ),
+      ),
+    answer: (messageId, text, work = []) => {
+      const part = (name: string, type: string, data: unknown = {}) =>
+        emit(withEventId(`${current}:${messageId}:${name}`, fakeSdkEvent(type, data)));
+      const answer = { messageId: `answer:${messageId}` };
+      voice.read(messageId);
+      part("start", "assistant.turn_start");
+      for (const next of work) emit(next);
+      emit(fakeSdkEvent("assistant.message_delta", { ...answer, deltaContent: text }));
+      part("message", "assistant.message", {
+        ...answer,
+        content: text,
+        originatingMessageId: messageId,
+      });
+      part("end", "assistant.turn_end");
+      emit(fakeSdkEvent("assistant.idle"));
+      emit(fakeSdkEvent("session.idle"));
+    },
+    sessionConfig: () => sessionConfig!,
+  };
+  const sentGate = (index: number) => (sentGates[index] ??= Deferred.makeUnsafe());
 
-  const openSession = (sessionId: string): CopilotSdkSession => ({
-    sessionId,
-    on: (handler) => {
-      current = sessionId;
-      listener = handler;
-      return () => {
-        if (listener === handler) listener = () => undefined;
-      };
-    },
-    send: async (message) => {
-      const { prompt, mode } = message;
-      calls.push(`send:${prompt}`);
-      if (mode === "immediate") Deferred.doneUnsafe(steerSent, Exit.void);
-      const isAfterRestart =
-        options.afterRestart !== undefined && prompt.includes(options.afterRestart);
-      Deferred.doneUnsafe(isAfterRestart ? sendAfterRestart : firstSend, Exit.void);
-      const messageId = `msg:${prompt}`;
-      options.onSend?.({ ...message, messageId });
-      return messageId;
-    },
-    abort: async () => {
-      calls.push("abort");
-      options.onAbort?.();
-    },
-    currentModel: async () => ({ modelId: "model-a" }),
-    currentMode: async () => "interactive",
-    switchModel: async ({ modelId }) => {
-      calls.push(`model:${modelId}`);
-      return { modelId };
-    },
-    setReasoningEffort: async () => undefined,
-    setAutoTier: async () => undefined,
-    setMode: async (mode) => {
-      calls.push(`mode:${mode}`);
-    },
-    permissionMode: async () => sessionConfig?.permissions?.mode ?? "manual",
-    setPermissionMode: async (mode) => {
-      calls.push(`permissions:${mode}`);
-      return { mode, success: true };
-    },
-    history: async () => [...historyOf(sessionId)],
-    disconnect: async () => undefined,
-    truncate: async (eventId) => {
-      calls.push(`truncate:${eventId}`);
-      const history = historyOf(sessionId);
-      history.splice(history.findIndex((next) => next.id === eventId));
-    },
-    compact: () => {
-      calls.push("compact");
-      return compaction();
-    },
-    abortCompaction: async () => abortCompaction(),
-    reloadSkills: async () => ({ errors: [], warnings: [] }),
-    commands: async () => {
-      commandsGate?.entered();
-      await commandsGate?.released;
-      return [{ name: "grilling", kind: "skill", description: "" }];
-    },
-    resetSessionApprovals: async () => {
-      calls.push("reset-approvals");
-      return { success: true };
-    },
-    sandboxState: async () => ({ enabled: false, sessionChoice: false }),
-    applySandbox: async ({ enabled }) => ({ enabled, sessionChoice: false }),
-    schedules: async () => [{ id: 3, prompt: "say hi", nextRunAt: "2026-01-01T00:00:00Z" }],
-    stopSchedule: async (id) => {
-      calls.push(`stop-schedule:${id}`);
-      return id === 3;
-    },
-    invokeCommand: async (name, input) => {
-      calls.push(`invoke:${name}:${input ?? ""}`);
-      return { kind: "agent-prompt", prompt: "skill prompt", displayPrompt: `/${name}` };
-    },
-    mcpServerStatus: async () => undefined,
-    signInToMcpServer: async () => undefined,
-    todos: async () => todos,
-    mcpAppTools: async (server) => [{ name: `${server}:weather`, inputSchema: { type: "object" } }],
-    callMcpAppTool: async ({ server, tool, arguments: toolArguments }) => ({
-      content: [{ type: "text", text: `${server}:${tool}:${JSON.stringify(toolArguments)}` }],
-    }),
-    readMcpAppResource: async (server, uri) => ({
-      contents: [{ uri, text: `resource:${server}` }],
-    }),
-    cancelTask: async (toolCallId) => {
-      calls.push(`cancel:${toolCallId}`);
-      return true;
-    },
-    tasks: async () => tasks,
-    cancelTaskById: async (id) => {
-      calls.push(`cancel-task:${id}`);
-      if (canStopTasks) tasks = tasks.filter((task) => task.id !== id);
-      return canStopTasks;
-    },
-  });
+  const openSession = (sessionId: string): CopilotSdkSession => {
+    const session: CopilotSdkSession = {
+      sessionId,
+      on: (handler) => {
+        current = sessionId;
+        const handlers = listeners.get(sessionId) ?? new Set();
+        listeners.set(sessionId, handlers.add(handler));
+        return () => void handlers.delete(handler);
+      },
+      send: async (options_) => {
+        const message = { ...options_, messageId: `message-${sent.length + 1}` };
+        calls.push(`${message.mode === "immediate" ? "steer" : "send"}:${message.prompt}`);
+        sent.push(message);
+        options.onSend?.(message, voice);
+        Deferred.doneUnsafe(sentGate(sent.length - 1), Exit.succeed(message));
+        return message.messageId;
+      },
+      abort: async () => {
+        calls.push("abort");
+        options.onAbort?.(voice);
+      },
+      currentModel: async () => model,
+      currentMode: async () => mode,
+      switchModel: async ({ modelId, contextTier, reasoningEffort }) => {
+        calls.push([`model:${modelId}`, contextTier, reasoningEffort].filter(Boolean).join(":"));
+        model = {
+          modelId,
+          ...(contextTier === undefined ? {} : { contextTier }),
+          ...(reasoningEffort == null ? {} : { reasoningEffort }),
+        };
+        return { modelId };
+      },
+      setReasoningEffort: async (reasoningEffort) => {
+        calls.push(`effort:${reasoningEffort}`);
+        model = { ...model, reasoningEffort };
+      },
+      setAutoTier: async (autoTier) => {
+        calls.push(`auto-tier:${autoTier}`);
+        model = { ...model, autoTier };
+      },
+      setMode: async (next) => {
+        calls.push(`mode:${next}`);
+        mode = next;
+      },
+      permissionMode: async () => sessionConfig?.permissions?.mode ?? "manual",
+      setPermissionMode: async (next) => {
+        calls.push(`permissions:${next}`);
+        return { mode: next, success: true };
+      },
+      history: async () => [...historyOf(sessionId)],
+      disconnect: async () => undefined,
+      truncate: async (eventId) => {
+        calls.push(`truncate:${eventId}`);
+        const history = historyOf(sessionId);
+        history.splice(history.findIndex((next) => next.id === eventId));
+      },
+      compact: async () => {
+        calls.push("compact");
+        return { success: true };
+      },
+      abortCompaction: async () => undefined,
+      reloadSkills: async () => ({ errors: [], warnings: [] }),
+      commands: async () =>
+        options.commands ?? [{ name: "grilling", kind: "skill", description: "" }],
+      resetSessionApprovals: async () => {
+        calls.push("reset-approvals");
+        return { success: true };
+      },
+      sandboxState: async () => sandbox,
+      applySandbox: async ({ enabled }) => {
+        calls.push(`sandbox:${enabled}`);
+        sandbox = { enabled, sessionChoice: false };
+        return sandbox;
+      },
+      schedules: async () => [{ id: 3, prompt: "say hi", nextRunAt: "2026-01-01T00:00:00Z" }],
+      stopSchedule: async (id) => {
+        calls.push(`stop-schedule:${id}`);
+        return id === 3;
+      },
+      invokeCommand: async (name, input) => {
+        calls.push(`invoke:${name}:${input ?? ""}`);
+        return { kind: "agent-prompt", prompt: "skill prompt", displayPrompt: `/${name}` };
+      },
+      mcpServerStatus: async () => undefined,
+      signInToMcpServer: async () => undefined,
+      todos: async () => todos,
+      mcpAppTools: async (server) => [
+        { name: `${server}:weather`, inputSchema: { type: "object" } },
+      ],
+      callMcpAppTool: async ({ server, tool, arguments: toolArguments }) => ({
+        content: [{ type: "text", text: `${server}:${tool}:${JSON.stringify(toolArguments)}` }],
+      }),
+      readMcpAppResource: async (server, uri) => ({
+        contents: [{ uri, text: `resource:${server}` }],
+      }),
+      cancelTask: async (toolCallId) => {
+        calls.push(`cancel:${toolCallId}`);
+        return true;
+      },
+      tasks: async () => tasks,
+      cancelTaskById: async (id) => {
+        calls.push(`cancel-task:${id}`);
+        tasks = tasks.filter((task) => task.id !== id);
+        return true;
+      },
+    };
+    return new Proxy(session, {
+      get: (target, key: keyof CopilotSdkSession) => {
+        const call = override[key] ?? target[key];
+        const hold = holds.get(key);
+        if (hold === undefined || typeof call !== "function") return call;
+        return async (...args: ReadonlyArray<never>) => {
+          holds.delete(key);
+          hold.entered();
+          await hold.released;
+          return (call as (...args: ReadonlyArray<never>) => unknown)(...args);
+        };
+      },
+    });
+  };
 
   const client: CopilotSdkClient = {
     start: async () => {
+      starts += 1;
       connected = true;
     },
     connected: () => connected,
@@ -169,8 +253,11 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
     getQuota: async () => ({ quotaSnapshots: {} }),
     serverCommands: async () => [],
     discoverSkills: async () => [],
-    savedSandbox: async () => undefined,
-    listModels: async () => ({ models: [{ id: "model-a", name: "Model A" } as Model] }),
+    savedSandbox: async () => options.savedSandbox,
+    listModels: async () => ({
+      models: [...(options.models ?? [{ id: "model-a", name: "Model A" } as Model])],
+      ...(options.auto === undefined ? {} : { auto: options.auto }),
+    }),
     createSession: async (config) => {
       await options.onCreate?.();
       sessionConfig = config;
@@ -179,9 +266,9 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
       return openSession(sessionId);
     },
     resumeSession: async (sessionId, config) => {
-      sessionConfig = config;
       calls.push(`resume:${sessionId}`);
       historyOf(sessionId);
+      sessionConfig = config;
       return openSession(sessionId);
     },
     fork: async (sessionId, toEventId) => {
@@ -198,80 +285,70 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
     forceStop: async () => undefined,
   };
 
+  const task = (id: string) => ({
+    id,
+    description: id,
+    status: "running" as const,
+    startedAt: "2026-01-01T00:00:00Z",
+  });
+  const setTasks = (next: ReadonlyArray<CopilotSdkTask>) => {
+    tasks = next;
+    emit(fakeSdkEvent("session.background_tasks_changed"));
+  };
+
   return {
+    ...voice,
     calls,
     client,
-    firstSend,
-    sendAfterRestart,
-    steerSent,
+    sent,
+    override,
     historyOf,
+    /** Waits for the message with this number, counting from 1. */
+    message: (number: number) => Deferred.await(sentGate(number - 1)),
+    /** How many Copilot processes were started. */
+    starts: () => starts,
     disconnect: () => {
       connected = false;
+    },
+    /** Copilot no longer knows this session. */
+    forget: (sessionId: string) => void histories.delete(sessionId),
+    /** The next call of this name waits until it is released. */
+    hold: (name: keyof CopilotSdkSession) => {
+      const entered = Promise.withResolvers<void>();
+      const released = Promise.withResolvers<void>();
+      holds.set(name, { entered: entered.resolve, released: released.promise });
+      return { entered: entered.promise, release: released.resolve };
+    },
+    setMode: (next: SdkMode) => {
+      mode = next;
     },
     setTodos: (next: typeof todos) => {
       todos = next;
     },
-    holdCommands: () => {
-      const entered = Promise.withResolvers<void>();
-      const released = Promise.withResolvers<void>();
-      commandsGate = { entered: entered.resolve, released: released.promise };
-      return { entered: entered.promise, release: released.resolve };
-    },
-    refuseCompaction: () => {
-      compaction = async () => {
-        throw new Error("Request session.history.compact failed with message: Nothing to compact.");
-      };
-    },
-    holdCompaction: () => {
-      const entered = Promise.withResolvers<void>();
-      const aborted = Promise.withResolvers<never>();
-      compaction = () => {
-        entered.resolve();
-        return aborted.promise;
-      };
-      abortCompaction = () => {
-        aborted.reject(
-          new Error("Request session.history.compact failed with message: Compaction Cancelled"),
-        );
-        return undefined;
-      };
-      return entered.promise;
-    },
-    emit,
-    /** Answers a message the way Copilot does, with ids a rewind or fork can find. */
-    answer: (messageId: string, text: string, work: ReadonlyArray<SessionEvent> = []) => {
-      const id = (name: string) => `${current}:${messageId}:${name}`;
-      const part = (name: string, type: string, data: unknown = {}) =>
-        emit({ ...fakeSdkEvent(type, data), id: id(name) } as SessionEvent);
-      const answer = { messageId: `answer:${messageId}` };
-      part("user", "user.message", { messageId, content: messageId, delivery: "idle" });
-      part("start", "assistant.turn_start");
-      for (const next of work) emit(next);
-      emit(fakeSdkEvent("assistant.message_delta", { ...answer, deltaContent: text }));
-      part("message", "assistant.message", {
-        ...answer,
-        content: text,
-        originatingMessageId: messageId,
-      });
-      part("end", "assistant.turn_end");
-      emit(fakeSdkEvent("assistant.idle"));
-      emit(fakeSdkEvent("session.idle"));
-    },
-    refuseToStopTasks: (refuse: boolean) => {
-      canStopTasks = !refuse;
-    },
-    runShells: (...ids: ReadonlyArray<string>) => {
-      tasks = ids.map((id) => ({
-        type: "shell",
-        id,
-        description: id,
-        command: `run ${id}`,
-        status: "running",
-        attachmentMode: "attached",
-        startedAt: "2026-01-01T00:00:00Z",
-      }));
-      listener(fakeSdkEvent("session.background_tasks_changed"));
-    },
-    sessionConfig: () => sessionConfig!,
+    runShells: (...ids: ReadonlyArray<string>) =>
+      setTasks(
+        ids.map((id) => ({
+          ...task(id),
+          type: "shell",
+          command: `run ${id}`,
+          attachmentMode: "attached",
+        })),
+      ),
+    runDetachedShell: (id: string) =>
+      setTasks([
+        ...tasks,
+        { ...task(id), type: "shell", command: `run ${id}`, attachmentMode: "detached" },
+      ]),
+    runAgent: (toolCallId: string) =>
+      setTasks([
+        ...tasks,
+        {
+          ...task(`agent:${toolCallId}`),
+          type: "agent",
+          toolCallId,
+          agentType: "explore",
+          prompt: "Explore",
+        },
+      ]),
   };
 }

@@ -5,79 +5,43 @@ import {
   CheckpointId,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2TurnItem,
-  ProviderInstanceId,
-  ThreadId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterContract from "@t3tools/provider-testing/adapterContract";
-import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
-import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
-import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { GitHubCopilotSettings } from "../settings.ts";
-import { makeGitHubCopilotAdapter } from "./adapter.ts";
-import { GITHUB_COPILOT_PROVIDER } from "./capabilities.ts";
-import { makeCopilotSdkRuntime } from "./copilotSdkRuntime.ts";
 import {
-  fakeSdkEvent,
-  type FakeSdkClientOptions,
-  makeFakeSdkClient,
-  sdkEvent,
-} from "./fakeCopilotSdkClient.ts";
-
-const MODEL = "model-a";
-const SETTINGS = Schema.decodeSync(GitHubCopilotSettings)({});
-
-const makeFixture = Effect.fnUntraced(function* (options: FakeSdkClientOptions = {}) {
-  const fake = makeFakeSdkClient(options);
-  /** Open once the turn runs and a steer can join it. */
-  const steerable = Deferred.makeUnsafe<void>();
-  const adapter = yield* makeGitHubCopilotAdapter({
-    instanceId: ProviderInstanceId.make("copilot-contract"),
-    settings: SETTINGS,
-    environment: {},
-    fileSystem: yield* FileSystem.FileSystem,
-    path: yield* Path.Path,
-    selfInvocation: yield* resolveSelfInvocation(),
-    makeRuntime: (input) =>
-      makeCopilotSdkRuntime({
-        ...input,
-        onSteerable: (sessionId, isSteerable) => {
-          input.onSteerable?.(sessionId, isSteerable);
-          if (isSteerable) Deferred.doneUnsafe(steerable, Exit.void);
-        },
-        client: fake.client,
-      }),
-  });
-  return { fake, adapter, awaitTurnStarted: Deferred.await(steerable) };
-});
-
-type Fixture = Effect.Success<ReturnType<typeof makeFixture>>;
+  type CopilotFixtureOptions,
+  FORK_THREAD_ID,
+  makeCopilotFixture,
+  MODEL,
+  openCopilot,
+  settle,
+  testLayer,
+} from "./adapterFixture.ts";
+import { GITHUB_COPILOT_PROVIDER } from "./capabilities.ts";
+import { fakeSdkEvent, sdkEvent } from "./fakeCopilotSdkClient.ts";
 
 /** Copilot answers each message as soon as it takes it. */
-const makeAnswering = Effect.fnUntraced(function* () {
-  let fixture: Fixture | undefined;
-  fixture = yield* makeFixture({
-    onSend: ({ messageId }) => fixture!.fake.answer(messageId, "Done."),
-  });
-  return fixture;
-});
+const makeAnswering = () => makeCopilotFixture({ answer: "Done." });
+
+/** Copilot takes the message and leaves the turn open. */
+const makeRunning = (options?: CopilotFixtureOptions) =>
+  Effect.map(makeCopilotFixture(options), (fixture) => ({
+    ...fixture,
+    awaitTurnStarted: fixture.fake.message(1).pipe(Effect.andThen(settle)),
+  }));
 
 const makeFailing = (error: Record<string, unknown>) => () =>
-  Effect.gen(function* () {
-    let fixture: Fixture | undefined;
-    fixture = yield* makeFixture({
-      onSend: () => fixture!.fake.emit(fakeSdkEvent("session.error", error)),
-    });
-    return fixture;
+  makeCopilotFixture({
+    onSend: (_message, copilot) => copilot.emit(fakeSdkEvent("session.error", error)),
   });
 
 AdapterContract.suite("GitHubCopilotAdapter", {
@@ -88,30 +52,25 @@ AdapterContract.suite("GitHubCopilotAdapter", {
   multiTurn: makeAnswering,
   forkThread: makeAnswering,
   rollbackThread: makeAnswering,
-  interruptTurn: Effect.fnUntraced(function* () {
-    let fixture: Fixture | undefined;
-    fixture = yield* makeFixture({
-      onAbort: () => {
-        fixture!.fake.emit(fakeSdkEvent("assistant.idle", { aborted: true }));
-        fixture!.fake.emit(fakeSdkEvent("session.idle", { aborted: true }));
+  interruptTurn: () =>
+    makeRunning({
+      onAbort: (copilot) => {
+        copilot.emit(fakeSdkEvent("assistant.idle", { aborted: true }));
+        copilot.emit(fakeSdkEvent("session.idle", { aborted: true }));
       },
-    });
-    return fixture;
-  }),
+    }),
   runtimeRequest: Effect.fnUntraced(function* () {
     let answer: unknown;
-    let fixture: Fixture | undefined;
-    fixture = yield* makeFixture({
-      onSend: ({ messageId }) => {
-        const { fake } = fixture!;
+    const fixture = yield* makeCopilotFixture({
+      onSend: ({ messageId }, copilot) => {
         void Promise.resolve(
-          fake.sessionConfig().permissions!.onRequest!(
+          copilot.sessionConfig().permissions!.onRequest!(
             { kind: "shell", toolCallId: "tool-1", fullCommandText: "make" } as PermissionRequest,
             { sessionId: "copilot-session-1", requestId: "request-1" },
           ),
         ).then((response) => {
           answer = response;
-          fake.answer(messageId, "Done.");
+          copilot.answer(messageId, "Done.");
         });
       },
     });
@@ -123,7 +82,7 @@ AdapterContract.suite("GitHubCopilotAdapter", {
   turnFailure: makeFailing({ errorType: "query", message: "The model is not available." }),
   usageLimitFailure: makeFailing({ errorType: "query", statusCode: 402, message: "No credits" }),
   transportCrashMidTurn: Effect.fnUntraced(function* () {
-    const fixture = yield* makeFixture();
+    const fixture = yield* makeRunning();
     return {
       ...fixture,
       triggerCrash: Effect.sync(() => fixture.fake.disconnect()).pipe(
@@ -133,7 +92,7 @@ AdapterContract.suite("GitHubCopilotAdapter", {
   }),
   hungOpen: Effect.fnUntraced(function* () {
     const hanging = yield* Deferred.make<void>();
-    const { adapter } = yield* makeFixture({
+    const { adapter } = yield* makeCopilotFixture({
       onCreate: () => {
         Deferred.doneUnsafe(hanging, Exit.void);
         return new Promise(() => undefined);
@@ -145,28 +104,20 @@ AdapterContract.suite("GitHubCopilotAdapter", {
       timeoutAdvance: "60 seconds",
     };
   }),
-  steerTurn: Effect.fnUntraced(function* () {
-    let first: string | undefined;
-    let fixture: Fixture | undefined;
-    fixture = yield* makeFixture({
-      onSend: ({ messageId, mode }) => {
-        if (mode !== "immediate") {
-          first = messageId;
-          return;
-        }
-        fixture!.fake.emit(fakeSdkEvent("user.message", { messageId, delivery: "steering" }));
-        fixture!.fake.answer(first!, "Done.");
+  steerTurn: () =>
+    makeRunning({
+      onSend: ({ messageId, mode }, copilot) => {
+        if (mode !== "immediate") return;
+        copilot.read(messageId, "steering");
+        copilot.answer("message-1", "Done.");
       },
-    });
-    return fixture;
-  }),
+    }),
 });
 
 /** An open thread whose turns are answered at once, with what a rewind needs to name one. */
 const openThread = Effect.fnUntraced(function* () {
-  const { fake, adapter } = yield* makeAnswering();
-  const harness = yield* AdapterHarness.open(adapter, { cwd: "/repo", model: MODEL });
-  const thread = yield* harness.ensureThread();
+  const opened = yield* openCopilot({ answer: "Done." });
+  const { fake, harness, thread } = opened;
   const turnOf = (runOrdinal: number) =>
     harness.providerTurns().find((turn) => turn.ordinal === runOrdinal)!;
   const rewindTo = (providerTurn: OrchestrationV2ProviderTurn) =>
@@ -183,10 +134,9 @@ const openThread = Effect.fnUntraced(function* () {
         fake.calls.slice(start).filter((call) => !call.startsWith("model:")),
       );
     });
-  return { fake, harness, thread, turnOf, rewindTo, since };
+  return { ...opened, turnOf, rewindTo, since };
 });
 
-const layer = AdapterHarness.testLayer();
 const lastSent = (calls: ReadonlyArray<string>) =>
   calls.findLast((call) => call.startsWith("send:")) ?? "";
 
@@ -222,7 +172,7 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
         thread.currentProviderThread().nativeThreadRef?.nativeId,
         "copilot-session-2",
       );
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("refuses to rewind while a command it cannot stop still runs", () =>
@@ -231,7 +181,7 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
       yield* thread.turn("one");
       yield* thread.turn("two");
       fake.runShells("dev-server");
-      fake.refuseToStopTasks(true);
+      fake.override.cancelTaskById = async () => false;
       const before = [...fake.historyOf("copilot-session-1")];
       for (const rollback of [rewindTo(turnOf(1)), thread.rollback()]) {
         const refused = yield* Effect.flip(rollback).pipe(Effect.forkChild);
@@ -245,11 +195,11 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
       assert.deepEqual(fake.historyOf("copilot-session-1"), before);
       assert.isFalse(fake.calls.some((call) => /^(create:.*2|truncate)/.test(call)));
 
-      fake.refuseToStopTasks(false);
+      delete fake.override.cancelTaskById;
       yield* rewindTo(turnOf(1));
       assert.include(fake.calls, "cancel-task:dev-server");
       assert.isTrue(fake.calls.some((call) => call.startsWith("truncate:")));
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("rewinds the same session after Copilot has exited", () =>
@@ -266,7 +216,7 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
         "copilot-session-1",
       );
       assert.strictEqual((yield* thread.turn("again")).terminal.status, "completed");
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("starts a new session where the old one no longer has the turn", () =>
@@ -285,7 +235,7 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
       );
       yield* thread.turn("again");
       assert.include(lastSent(fake.calls), "<runtime_info>");
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("forks at a turn, and rewinds either thread without touching the other", () =>
@@ -293,9 +243,8 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
       const { fake, harness, thread, turnOf, rewindTo } = yield* openThread();
       yield* thread.turn("one");
       yield* thread.turn("two");
-      const targetThreadId = ThreadId.make("thread:fork");
       const forkedThread = yield* thread.fork({
-        targetThreadId,
+        targetThreadId: FORK_THREAD_ID,
         providerTurnId: turnOf(1).id,
       });
       assert.strictEqual(forkedThread.nativeThreadRef?.nativeId, "copilot-session-2");
@@ -304,7 +253,7 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
       assert.strictEqual(texts("copilot-session-2"), 1);
 
       const forked = yield* harness.ensureThread({
-        threadId: targetThreadId,
+        threadId: FORK_THREAD_ID,
         existingProviderThread: forkedThread,
       });
       assert.strictEqual((yield* forked.turn("in the fork")).terminal.status, "completed");
@@ -316,7 +265,7 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
       );
       assert.strictEqual(texts("copilot-session-1"), 1);
       assert.strictEqual(texts("copilot-session-2"), 2);
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
 
@@ -451,12 +400,9 @@ describe("GitHubCopilotAdapter thread contents", () => {
           recommendedAction: "interactive",
         }),
       ];
-      let fixture: Fixture | undefined;
-      fixture = yield* makeFixture({
-        onSend: ({ messageId }) => fixture!.fake.answer(messageId, "Done.", work),
+      const { harness, thread } = yield* openCopilot({
+        onSend: ({ messageId }, copilot) => copilot.answer(messageId, "Done.", work),
       });
-      const harness = yield* AdapterHarness.open(fixture.adapter, { cwd: "/repo", model: MODEL });
-      const thread = yield* harness.ensureThread();
       const { terminal } = yield* thread.turn("one");
       assert.strictEqual(terminal.status, "completed");
 
@@ -508,7 +454,7 @@ describe("GitHubCopilotAdapter thread contents", () => {
         outputTokens: 20,
         cachedInputTokens: 40,
       });
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   // Copilot's managed policy, or leaving its sandbox, takes the answer from T3 Code: a person decides.
@@ -523,31 +469,22 @@ describe("GitHubCopilotAdapter thread contents", () => {
     ({ runtimeMode, mayApprove, copilot, asks, ...row }) =>
       Effect.gen(function* () {
         let answer: string | undefined;
-        let fixture: Fixture | undefined;
-        fixture = yield* makeFixture({
-          onSend: ({ messageId }) => {
-            const { fake } = fixture!;
+        const { fake, harness, thread } = yield* openCopilot({
+          onSend: ({ messageId }, copilot) => {
             const write = { kind: "write", toolCallId: "tool-1", fileName: "/repo/a.ts" };
             void Promise.resolve(
-              fake.sessionConfig().permissions!.onRequest!(write as PermissionRequest, {
+              copilot.sessionConfig().permissions!.onRequest!(write as PermissionRequest, {
                 sessionId: "copilot-session-1",
                 requestId: "request-1",
                 hostAutoApprovalAllowed: mayApprove,
               }),
             ).then((response) => {
               answer = response.kind;
-              fake.answer(messageId, "Done.");
+              copilot.answer(messageId, "Done.");
             });
           },
+          open: { runtimeMode, interactionMode: "plan" in row ? "plan" : "default" },
         });
-        const { fake, adapter } = fixture;
-        const harness = yield* AdapterHarness.open(adapter, {
-          cwd: "/repo",
-          model: MODEL,
-          runtimeMode,
-          interactionMode: "plan" in row ? "plan" : "default",
-        });
-        const thread = yield* harness.ensureThread();
         const turn = yield* thread.startTurn("one");
         if (asks) {
           const { id: requestId } = yield* turn.awaitRequest();
@@ -558,29 +495,25 @@ describe("GitHubCopilotAdapter thread contents", () => {
         assert.lengthOf(harness.requests(), asks ? 1 : 0);
         assert.strictEqual(fake.sessionConfig().permissions?.mode, copilot);
         assert.strictEqual(fake.calls.includes("mode:plan"), "plan" in row);
-      }).pipe(Effect.scoped, Effect.provide(layer)),
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("puts Copilot's question to the user and returns the answer", () =>
     Effect.gen(function* () {
       let answer: unknown;
-      let fixture: Fixture | undefined;
-      fixture = yield* makeFixture({
-        onSend: ({ messageId }) => {
-          const { fake } = fixture!;
+      const { harness, thread } = yield* openCopilot({
+        onSend: ({ messageId }, copilot) => {
           void Promise.resolve(
-            fake.sessionConfig().interaction!.onUserInputRequest!(
+            copilot.sessionConfig().interaction!.onUserInputRequest!(
               { question: "Which color?", choices: ["red", "blue"], allowFreeform: true },
               { sessionId: "copilot-session-1" },
             ),
           ).then((response) => {
             answer = response;
-            fake.answer(messageId, "Done.");
+            copilot.answer(messageId, "Done.");
           });
         },
       });
-      const harness = yield* AdapterHarness.open(fixture.adapter, { cwd: "/repo", model: MODEL });
-      const thread = yield* harness.ensureThread();
       const turn = yield* thread.startTurn("one");
       const { id: requestId } = yield* turn.awaitRequest();
       yield* turn.respond({ requestId, answers: { answer: "blue" } });
@@ -593,7 +526,7 @@ describe("GitHubCopilotAdapter thread contents", () => {
         [["Which color?", ["red", "blue"]]],
       );
       assert.deepEqual(answer, { answer: "blue", wasFreeform: false });
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("sends the images of a message to Copilot", () =>
@@ -608,18 +541,11 @@ describe("GitHubCopilotAdapter thread contents", () => {
         sizeBytes: 2,
       } as const;
       yield* fileSystem.writeFileString(host.resolveAttachmentPath(image)!, "hi");
-      const sent: Array<unknown> = [];
-      let fixture: Fixture | undefined;
-      fixture = yield* makeFixture({
-        onSend: ({ messageId, attachments }) => {
-          sent.push(attachments);
-          fixture!.fake.answer(messageId, "Done.");
-        },
-      });
-      const harness = yield* AdapterHarness.open(fixture.adapter, { cwd: "/repo", model: MODEL });
-      const thread = yield* harness.ensureThread();
+      const { fake, thread } = yield* openCopilot({ answer: "Done." });
       yield* thread.turn("one", { attachments: [image] });
-      assert.deepEqual(sent, [[{ type: "blob", data: "aGk=", mimeType: "image/png" }]]);
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+      assert.deepEqual(fake.sent[0]?.attachments, [
+        { type: "blob", data: "aGk=", mimeType: "image/png" },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
