@@ -86,9 +86,11 @@ import * as Cause from "effect/Cause";
 import type * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
@@ -132,6 +134,7 @@ import {
   CopilotSessionError,
   type CopilotSessionOptions,
   type CopilotSettings,
+  type CopilotTasks,
   isUsageLimit,
   makeCopilotConnection,
 } from "./session.ts";
@@ -154,6 +157,8 @@ const REACTION_WAIT = "3 seconds";
 /** Copilot sends no `session.idle` when a stop leaves only background agents to end. */
 const STOPPED_IDLE_WAIT = "250 millis";
 const STOP_TIMEOUT_MS = 10_000;
+/** For what is on its way to Copilot as the user stops. Its process is replaced after that. */
+const STOP_DELIVERY_WAIT = "2 seconds";
 const STEER_READ_WAIT = "2 seconds";
 const PING_INTERVAL = "10 seconds";
 const TEXT_INTERVAL = "50 millis";
@@ -165,10 +170,6 @@ type AdapterEvent = ProviderAdapter.ProviderAdapterEvent;
 type RuntimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy;
 type TurnInput = ProviderAdapter.ProviderAdapterTurnInput;
 type EventOf<Type extends SessionEvent["type"]> = Extract<SessionEvent, { readonly type: Type }>;
-type CommandEnd = Extract<
-  EventOf<"system.notification">["data"]["kind"],
-  { readonly type: "shell_completed" }
->;
 type InboundOf<Type extends CopilotInbound["type"]> = Extract<
   CopilotInbound,
   { readonly type: Type }
@@ -261,18 +262,14 @@ interface Steer {
 }
 
 type TurnPhase =
-  /** Copilot still answers a command that ended; the message goes out after it. */
-  | "reacting"
-  /** A command seems to have ended, and Copilot may speak up about it first. */
-  | "waiting"
   /** Nothing of this turn is with Copilot yet, except a slash command. */
   | "preparing"
+  /** Copilot speaks up about earlier work first; the message goes out after that. */
+  | "reacting"
   /** Copilot has the message, but T3 Code does not know its id yet. */
   | "sending"
   /** Copilot replies. Only now can a message steer. */
-  | "running"
-  /** Copilot fell silent, and what it left running decides whether the turn is over. */
-  | "closing";
+  | "running";
 
 interface Turn {
   readonly input: TurnInput;
@@ -280,20 +277,28 @@ interface Turn {
   readonly nativeId: string;
   readonly transcript: Transcript;
   readonly done: Deferred.Deferred<void>;
+  /** Nothing of the turn is on its way to Copilot any more. */
+  readonly delivered: Deferred.Deferred<void>;
+  /** Copilot has said its last word to a stopped turn. */
+  readonly silenced: Deferred.Deferred<void>;
   readonly steers: Map<string, Steer>;
   readonly summary: ReturnType<typeof makeAutopilotSummary>;
   record: OrchestrationV2ProviderTurn;
   phase: TurnPhase;
   /** Copilot spoke up by itself, so no message id tells which events are the turn's. */
   isReaction: boolean;
-  /** The user's message has yet to go out. */
-  isWaitingToSend: boolean;
-  /** Copilot will not reply any more, unless something new comes in. No use steering then. */
+  /** Renewed whenever Copilot starts or stops replying, which ends every wait begun before. */
+  activity: object;
+  /** Copilot has stopped replying, though what it left running can make it go on. */
   isSilent: boolean;
+  /** Copilot is silent and the turn is about to end, so a steer would come too late. */
+  isClosing: boolean;
   readonly isCompaction: boolean;
   readonly images: CopilotMessage["images"];
-  /** What a slash command left to send. It ran, so a second try must not run it again. */
-  commandMessage: CopilotMessage | undefined;
+  /** Copilot was given the message or command, whatever became of it. */
+  isDispatched: boolean;
+  /** Holds back what Copilot says while the message is on its way. */
+  sendPause: object | undefined;
   /** Records what the prompt told the model. */
   remember: () => void;
   messageId: string | undefined;
@@ -306,9 +311,8 @@ interface Turn {
   hasSubagents: boolean;
   isInterrupted: boolean;
   stopReason: string | undefined;
-  /** What a stopped turn still waits for. */
-  readonly stopping: { isIdle: boolean; isCleaned: boolean };
-  sending: { readonly settled: Deferred.Deferred<void> } | undefined;
+  /** Copilot was told to stop. */
+  isAborted: boolean;
   usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number } | undefined;
   todos: { readonly planId: PlanId; readonly ordinal: number; startedAt: DateTime.Utc } | undefined;
   noticeCount: number;
@@ -339,14 +343,12 @@ interface AppliedSettings {
   readonly isPlanning: boolean;
 }
 
-/** Tells one opened session from the next, also when both have the same id. */
-interface Source {
-  /** What Copilot said before the session was in use. */
-  early: Array<CopilotInbound> | undefined;
-}
+/** What Copilot said, and what was put off until all it said before is handled. */
+type Heard = CopilotInbound | { readonly type: "due"; readonly decide: Effect.Effect<void> };
 
 interface OpenThread {
-  readonly source: Source;
+  /** In Copilot's order. The first stays until it is handled. */
+  readonly inbox: Array<Heard>;
   readonly connection: CopilotConnection;
   readonly session: CopilotSession;
   readonly subagents: Map<string, Subagent>;
@@ -375,11 +377,11 @@ interface OpenThread {
   /** `scope` is unset while the history it needs has not been read. */
   todos: { scope: ReturnType<typeof makeTodoScope> | undefined; readonly since: number };
   lastTurnEnd: string | undefined;
-  /** Subagents that ended between turns, for the next report. */
-  finishedSubagents: Array<BackgroundWorkReport>;
+  /** What ended between turns, for the next turn Copilot starts. */
+  reports: Array<BackgroundWorkReport>;
 }
 
-/** Copilot's answer to a command that ended between turns, waiting for a turn that shows it. */
+/** What Copilot says by itself between turns, waiting for a turn that shows it. */
 interface HeldReply {
   readonly messageId: MessageId;
 }
@@ -454,6 +456,7 @@ const nonBlank = (value: unknown) =>
   Predicate.isString(value) && value.trim() !== "" ? value.trim() : undefined;
 
 const isCopilotSessionError = Schema.is(CopilotSessionError);
+const isProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 
 export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(function* (
   options: GitHubCopilotAdapterOptions,
@@ -510,17 +513,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     const scope = yield* Effect.scope;
     const openedAt = yield* DateTime.now;
     const events = yield* Queue.unbounded<AdapterEvent>();
-    const inbox = yield* Queue.unbounded<
-      | { readonly type: "inbound"; readonly source: Source; readonly inbound: CopilotInbound }
-      /** The message was held back for what Copilot said meanwhile, all of which is handled now. */
-      | { readonly type: "proceed"; readonly turn: Turn }
-    >();
-    /**
-     * Guards everything below. Nobody waits for Copilot or a person while holding it; what they
-     * say comes back through the inbox or in a fiber of its own.
-     */
-    const exclusive = yield* Semaphore.make(1);
-    const locked = exclusive.withPermits(1);
     /** One at a time: what opens, changes or replaces the session. Stop never waits for it. */
     const startPermit = yield* Semaphore.make(1);
 
@@ -548,14 +540,33 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     let open: OpenThread | undefined;
     let turn: Turn | undefined;
     let held: HeldReply | undefined;
-    /** Inbound items not fully handled. A message only goes out once there are none. */
-    let backlog = 0;
-    /** While any is open, what Copilot says waits in `waiting`. */
+    /** While there are any, nothing in the inbox is handled. */
     const pauses = new Set<object>();
-    let waiting: Array<CopilotInbound> = [];
     const cards = new Map<RuntimeRequestId, Card>();
-    /** Replies that were shown or dropped, whose follow-up run can still start. */
-    const retiredReplies = new Set<MessageId>();
+
+    /** Open while there is something to handle. */
+    const canRead = yield* Latch.make();
+    /** Open while Copilot has nothing more to say about earlier work, and once a turn is stopped. */
+    const canSend = yield* Latch.make();
+    const isQuiet = () =>
+      open !== undefined &&
+      open.inbox.length === 0 &&
+      pauses.size === 0 &&
+      open.suspicion === undefined &&
+      (turn === undefined || turn.phase === "preparing");
+    const refresh = () => {
+      if (open !== undefined && open.inbox.length > 0 && pauses.size === 0) canRead.openUnsafe();
+      else canRead.closeUnsafe();
+      if (turn?.isInterrupted === true || isQuiet()) canSend.openUnsafe();
+      else canSend.closeUnsafe();
+    };
+    const exclusive = yield* Semaphore.make(1);
+    /**
+     * Guards everything above. Nobody waits for Copilot or a person while holding it; what they
+     * say comes back through the inbox or in a fiber of its own.
+     */
+    const locked = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      exclusive.withPermits(1)(Effect.ensuring(effect, Effect.sync(refresh)));
 
     const emit = (event: AdapterEvent) => Queue.offer(events, event).pipe(Effect.asVoid);
     const fork = <A, E>(effect: Effect.Effect<A, E>) =>
@@ -1386,7 +1397,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       if (!isLate) return;
       const { title, childThreadId } = subagent.record;
       if (status !== "interrupted") {
-        thread.finishedSubagents.push({
+        thread.reports.push({
           kind: "subagent",
           label: title ?? taskId,
           outcome: status,
@@ -1539,16 +1550,31 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       });
     });
 
+    const withdraw = Effect.fnUntraced(function* (copilotRequestId: string) {
+      for (const card of cards.values()) {
+        if (card.copilotRequestId !== copilotRequestId) continue;
+        card.withdraw();
+        yield* withdrawCard(card);
+      }
+    });
+
     const refuseCards = Effect.suspend(() => {
       const refused = [...cards.values()];
       for (const { refuse } of refused) refuse();
       return Effect.forEach(refused, withdrawCard, { discard: true });
     });
 
-    const refuseInbound = (inbound: CopilotInbound) => {
-      if (inbound.type === "approval") inbound.answer(REFUSED);
-      else if (inbound.type === "question") inbound.answer(undefined);
-      else if (inbound.type === "form") inbound.answer({ action: "decline" });
+    const refuse = (heard: Heard) => {
+      if (heard.type === "approval") heard.answer(REFUSED);
+      else if (heard.type === "question") heard.answer(undefined);
+      else if (heard.type === "form") heard.answer({ action: "decline" });
+    };
+
+    const refuseWaiting = (thread: OpenThread) => {
+      for (const heard of thread.inbox.filter(({ type }) => type !== "event" && type !== "due")) {
+        refuse(heard);
+        thread.inbox.splice(thread.inbox.indexOf(heard), 1);
+      }
     };
 
     const askingTurn = () => (turn?.isInterrupted === false ? turn : undefined);
@@ -1672,8 +1698,12 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         (current.isReaction && current.messageId === undefined) ||
         awaitedCommands(thread).length > 0;
       const anchor = (isNamedByEnd ? thread.lastTurnEnd : undefined) ?? current.anchor;
+      // The server then tells Copilot of the message with the next one.
+      const promptDropped =
+        isStopped && !current.isDispatched ? { promptDropped: true as const } : {};
       current.record = {
         ...current.record,
+        ...promptDropped,
         ...(anchor === undefined ? {} : { nativeTurnRef: strongRef(anchor) }),
         status: end.status,
         completedAt: now,
@@ -1707,6 +1737,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         providerTurnId: current.id,
         runOrdinal: turnInput.runOrdinal,
         threadDisposition: "reusable" as const,
+        ...promptDropped,
       };
       for (const { read } of current.steers.values()) yield* Deferred.succeed(read, false);
       // Copilot has the message in its history, whatever became of the reply.
@@ -1743,54 +1774,62 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
 
     // The order in which Copilot is heard
 
-    const receive = Effect.fnUntraced(function* (thread: OpenThread, inbound: CopilotInbound) {
-      const withdrawn = withdrawnRequest(inbound);
-      if (withdrawn !== undefined) return yield* withdraw(withdrawn);
-      if (pauses.size > 0) {
-        waiting.push(inbound);
-        return;
-      }
-      yield* handle(thread, inbound);
-    });
-
-    /** Handles what came meanwhile, until something has to be waited for again. */
-    const catchUp = Effect.fnUntraced(function* (thread: OpenThread): Effect.fn.Return<void> {
-      while (pauses.size === 0 && open === thread) {
-        const next = waiting.shift();
-        if (next === undefined) {
-          if (turn?.phase === "waiting") yield* proceed(thread, turn);
-          return;
-        }
-        yield* handle(thread, next);
-      }
-    });
+    const hear = (inbox: OpenThread["inbox"], heard: Heard) => {
+      inbox.push(heard);
+      refresh();
+    };
 
     /** Asks Copilot something, and handles nothing else it says before `decide` had the answer. */
     const decideAfter = <A>(
-      thread: OpenThread,
       read: Effect.Effect<A>,
-      decide: (answer: A) => Effect.Effect<void>,
+      decide: (answer: A) => Effect.Effect<void> = () => Effect.void,
     ) =>
       Effect.suspend(() => {
         const pause = {};
         pauses.add(pause);
         return fork(
-          Effect.flatMap(read, (answer) =>
-            locked(
-              Effect.suspend(() => {
+          read.pipe(
+            Effect.flatMap((answer) =>
+              locked(
                 // Stop, or the end of the session, did not wait for the answer.
-                if (!pauses.has(pause)) return Effect.void;
-                return decide(answer).pipe(
-                  Effect.ensuring(Effect.sync(() => pauses.delete(pause))),
-                  Effect.andThen(catchUp(thread)),
-                );
+                Effect.suspend(() => (pauses.has(pause) ? decide(answer) : Effect.void)),
+              ),
+            ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                pauses.delete(pause);
+                refresh();
               }),
             ),
           ),
         );
       });
 
-    const withdrawnRequest = (inbound: CopilotInbound) =>
+    /** Decides after the wait, and after all Copilot said by then. Not if it went on meanwhile. */
+    const soon = (
+      thread: OpenThread,
+      current: Turn,
+      wait: Duration.Input,
+      decide: Effect.Effect<void>,
+    ) => {
+      const { activity } = current;
+      const isDue = () => turn === current && current.activity === activity;
+      return fork(
+        Effect.sleep(wait).pipe(
+          Effect.andThen(
+            Effect.sync(() =>
+              hear(thread.inbox, {
+                type: "due",
+                decide: Effect.suspend(() => (isDue() ? decide : Effect.void)),
+              }),
+            ),
+          ),
+        ),
+      );
+    };
+
+    /** Copilot settles some requests itself, as when "Always allow" on one covers another. */
+    const settledRequest = (inbound: CopilotInbound) =>
       inbound.type === "event" &&
       (inbound.event.type === "permission.completed" ||
         inbound.event.type === "user_input.completed" ||
@@ -1798,33 +1837,33 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         ? inbound.event.data.requestId
         : undefined;
 
-    const requestIdOf = (inbound: CopilotInbound) =>
-      inbound.type === "approval"
-        ? inbound.invocation.requestId
-        : inbound.type === "event"
-          ? undefined
-          : inbound.request.requestId;
+    const requestIdOf = (heard: Heard) =>
+      heard.type === "approval"
+        ? heard.invocation.requestId
+        : heard.type === "question" || heard.type === "form"
+          ? heard.request.requestId
+          : undefined;
 
-    /** Copilot settles some requests itself, as when "Always allow" on one covers another. */
-    const withdraw = Effect.fnUntraced(function* (requestId: string) {
-      waiting = waiting.filter((inbound) => {
-        if (requestIdOf(inbound) !== requestId) return true;
-        if (inbound.type === "approval") inbound.answer({ kind: "no-result" });
-        else refuseInbound(inbound);
-        return false;
-      });
-      for (const card of cards.values()) {
-        if (card.copilotRequestId !== requestId) continue;
-        card.withdraw();
-        yield* withdrawCard(card);
+    /** Copilot's callbacks and events. */
+    const deliver = (inbox: OpenThread["inbox"], inbound: CopilotInbound) => {
+      const settled = settledRequest(inbound);
+      const waiting =
+        settled === undefined ? undefined : inbox.find((heard) => requestIdOf(heard) === settled);
+      if (waiting !== undefined) {
+        inbox.splice(inbox.indexOf(waiting), 1);
+        if (waiting.type === "approval") waiting.answer({ kind: "no-result" });
+        else refuse(waiting);
       }
-    });
+      hear(inbox, inbound);
+    };
 
-    /** For Stop and a lost process: nothing is waited for any more. */
-    const cutPauses = Effect.fnUntraced(function* (thread: OpenThread, kept?: object) {
-      for (const pause of pauses) if (pause !== kept) pauses.delete(pause);
-      yield* catchUp(thread);
-    });
+    /** Whatever Copilot would still say about earlier work is let go. */
+    const forget = (thread: OpenThread) => {
+      held = undefined;
+      pauses.clear();
+      for (const heard of thread.inbox.splice(0)) refuse(heard);
+      thread.suspicion = undefined;
+    };
 
     // Starting a turn
 
@@ -1864,19 +1903,10 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         PULL_REQUEST_LINKING_INSTRUCTIONS,
       ].join("\n\n");
 
-    /** Noted as Copilot says it, so that a steer does not slip past on its way to the inbox. */
-    const noteSilence = (current: Turn, event: SessionEvent) => {
-      if (agentOf(event) !== undefined) return;
-      if (event.type === "assistant.idle") current.isSilent = true;
-      if (event.type === "assistant.turn_start" || event.type === "user.message") {
-        current.isSilent = false;
-      }
-    };
-
     const makeSessionOptions = Effect.fnUntraced(function* (
       threadId: ThreadId,
       policy: RuntimePolicy,
-      source: Source,
+      inbox: OpenThread["inbox"],
     ) {
       const mcpSession = yield* mcpSessions.read(threadId);
       const userServers = yield* Effect.forEach(
@@ -1917,18 +1947,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         disabledMcpServers: mcpSession?.tools?.disabledAgentMcpServers ?? [],
         deferMcpTools: settings.deferMcpTools,
         permissionMode: permissionModeFor(policy),
-        // Copilot's callbacks and events. Everything about them is decided in the inbox's order.
-        deliver: (inbound) => {
-          if (inbound.type === "event" && turn !== undefined && open?.source === source) {
-            noteSilence(turn, inbound.event);
-          }
-          if (source.early !== undefined) {
-            source.early.push(inbound);
-          } else if (open?.source === source) {
-            backlog += 1;
-            Queue.offerUnsafe(inbox, { type: "inbound", source, inbound });
-          }
-        },
+        deliver: (inbound) => deliver(inbox, inbound),
       } satisfies CopilotSessionOptions;
     });
 
@@ -1967,31 +1986,33 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       return connection;
     });
 
-    /** Forgets the open session, and everything that belongs to it. Copilot is not asked. */
+    /** Closes the thread's session, with everything that belongs to it. Copilot is not asked. */
     const drop = Effect.fnUntraced(function* (thread: OpenThread) {
       if (open !== thread) return;
-      pauses.clear();
-      for (const inbound of waiting) refuseInbound(inbound);
-      waiting = [];
-      retireHeld();
-      thread.suspicion = undefined;
+      forget(thread);
       thread.commands = [];
       yield* refuseCards;
       for (const subagent of thread.subagents.values()) {
         if (isSubagentOpen(subagent)) yield* endSubagent(thread, subagent, "failed");
       }
+      open = undefined;
     });
+
+    /** Ends the commands. What Copilot does not list any more is taken from the last list. */
+    const stopListed = (thread: OpenThread, listed: Option.Option<CopilotTasks>) => {
+      const commands = Option.match(listed, {
+        onNone: () => thread.commands,
+        onSome: (tasks) => [...tasks.commands, ...tasks.foreground],
+      });
+      return commands.length === 0 ? Effect.succeed([]) : thread.session.stopCommands(commands);
+    };
 
     /** Ends whatever still runs, so nothing speaks up in a session that is left or rewound. */
     const quieten = Effect.fnUntraced(function* (thread: OpenThread) {
       const wasHeld = held !== undefined;
       yield* locked(
         Effect.suspend(() => {
-          retireHeld();
-          pauses.clear();
-          for (const inbound of waiting) refuseInbound(inbound);
-          waiting = [];
-          thread.suspicion = undefined;
+          forget(thread);
           thread.commandsWake = false;
           thread.isStopped = true;
           return refuseCards;
@@ -2007,16 +2028,12 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         ({ taskId }) => Effect.ignore(thread.session.stopAgent(taskId)),
         { concurrency: "unbounded", discard: true },
       );
-      const commands = Option.match(listed, {
-        onNone: () => thread.commands,
-        onSome: (tasks) => [...tasks.commands, ...tasks.foreground],
-      });
-      const left = commands.length === 0 ? [] : yield* thread.session.stopCommands(commands);
+      const left = yield* stopListed(thread, listed);
       yield* locked(
         Effect.gen(function* () {
           thread.commands = left;
           for (const subagent of running) yield* endSubagent(thread, subagent, "interrupted");
-          thread.finishedSubagents = [];
+          thread.reports = [];
           yield* showBackgroundTasks(thread);
         }),
       );
@@ -2031,7 +2048,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         yield* thread.session.disconnect;
       }
       yield* locked(drop(thread));
-      open = undefined;
     });
 
     const isMissing = (error: unknown) => isCopilotSessionError(error) && error.isMissing;
@@ -2043,14 +2059,14 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     ) {
       yield* leave;
       const connection = yield* connect(threadId, policy);
-      const source: Source = { early: [] };
-      const sessionOptions = yield* makeSessionOptions(threadId, policy, source);
+      const inbox: OpenThread["inbox"] = [];
+      const sessionOptions = yield* makeSessionOptions(threadId, policy, inbox);
       const session = yield* nativeId === undefined
         ? connection.open(sessionOptions)
         : connection.resume(nativeId, sessionOptions);
       if (copilot !== undefined) copilot.isUsed = true;
       const thread: OpenThread = {
-        source,
+        inbox,
         connection,
         session,
         subagents: new Map(),
@@ -2074,16 +2090,11 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           since: DateTime.toEpochMillis(yield* DateTime.now),
         },
         lastTurnEnd: undefined,
-        finishedSubagents: [],
+        reports: [],
       };
       yield* locked(
         Effect.sync(() => {
           open = thread;
-          const early = source.early ?? [];
-          source.early = undefined;
-          backlog += early.length;
-          for (const inbound of early)
-            Queue.offerUnsafe(inbox, { type: "inbound", source, inbound });
         }),
       );
       yield* readSkills(thread);
@@ -2234,7 +2245,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     const beginTurn = Effect.fnUntraced(function* (
       thread: OpenThread,
       turnInput: TurnInput,
-      message: Pick<Turn, "images" | "isCompaction" | "isWaitingToSend">,
+      message: Pick<Turn, "images" | "isCompaction" | "phase" | "isDispatched">,
     ) {
       const { threadId, runId, rootNodeId, attemptId, providerTurnOrdinal, runOrdinal } = turnInput;
       const { sessionId } = thread.session;
@@ -2257,6 +2268,8 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           },
         ),
         done: yield* Deferred.make<void>(),
+        delivered: yield* Deferred.make<void>(),
+        silenced: yield* Deferred.make<void>(),
         steers: new Map(),
         summary: makeAutopilotSummary(),
         record: {
@@ -2270,10 +2283,11 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           startedAt: now,
           completedAt: null,
         },
-        phase: "preparing",
         isReaction: false,
+        activity: {},
         isSilent: false,
-        commandMessage: undefined,
+        isClosing: false,
+        sendPause: undefined,
         remember: () => undefined,
         messageId: undefined,
         hasStarted: false,
@@ -2283,8 +2297,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         hasSubagents: false,
         isInterrupted: false,
         stopReason: undefined,
-        stopping: { isIdle: false, isCleaned: false },
-        sending: undefined,
+        isAborted: false,
         usage: undefined,
         todos: undefined,
         noticeCount: 0,
@@ -2293,7 +2306,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         anchor: undefined,
       };
       turn = current;
-      thread.finishedSubagents = [];
+      thread.reports = [];
       yield* emit({
         type: "provider_turn.updated",
         driver,
@@ -2318,105 +2331,96 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       return current;
     });
 
-    const isQuiet = (thread: OpenThread) =>
-      backlog === 0 && waiting.length === 0 && pauses.size === 0 && thread.suspicion === undefined;
-
-    /** Sends the message once Copilot has nothing more to say about earlier work. */
-    const proceed = Effect.fnUntraced(function* (thread: OpenThread, current: Turn) {
-      if (turn !== current || current.isInterrupted) return;
-      if (current.phase !== "preparing" && current.phase !== "waiting") return;
-      if (thread.suspicion !== undefined) {
-        current.phase = "waiting";
-        return;
+    /**
+     * Runs it once Copilot has nothing more to say about earlier work. That can change until the
+     * last moment, so it only goes ahead if `isNow` still says so, and is tried again if not.
+     */
+    const whenQuiet = Effect.fnUntraced(function* <A, E>(
+      thread: OpenThread,
+      current: Turn,
+      run: (isNow: () => boolean) => Effect.Effect<A | undefined, E>,
+    ): Effect.fn.Return<A | undefined, E> {
+      while (true) {
+        yield* canSend.await;
+        if (current.isInterrupted) return undefined;
+        let isUnderWay = false;
+        const result = yield* run(() => {
+          if (turn !== current || current.isInterrupted) return false;
+          if (!isUnderWay && isQuiet()) {
+            isUnderWay = true;
+            current.isDispatched = true;
+            thread.isStopped = false;
+          }
+          return isUnderWay;
+        });
+        if (isUnderWay || result !== undefined) return result;
       }
-      current.phase = "preparing";
-      yield* fork(
-        deliverMessage(thread, current).pipe(
-          Effect.catch((error) =>
-            locked(
-              Effect.gen(function* () {
-                if (turn !== current) return;
-                if (current.isInterrupted) return yield* settleStop(thread, current, "isIdle");
-                yield* fail(thread, current, error);
-              }),
+    });
+
+    /** Gives Copilot what the turn is for. Runs once for each turn, so nothing is done twice. */
+    const dispatch = Effect.fn("GitHubCopilotAdapter.dispatch")(function* (
+      thread: OpenThread,
+      current: Turn,
+    ) {
+      yield* canSend.await;
+      if (current.isInterrupted) return;
+      yield* applySettings(thread, current.input);
+      if (current.isCompaction) return yield* compact(thread, current);
+      const composed = yield* compose(thread, current);
+      current.remember = composed.remember;
+      const command = slashCommand(composed.message.prompt);
+      const message =
+        command === undefined
+          ? composed.message
+          : yield* runCommand(thread, current, command, composed.message);
+      if (message === undefined) return;
+      const pause = {};
+      const messageId = yield* whenQuiet(thread, current, (isNow) =>
+        thread.session
+          .send(message, () => {
+            if (!isNow()) return false;
+            // What Copilot says from here on is only understood once the message has an id.
+            pauses.add(pause);
+            current.sendPause = pause;
+            current.phase = "sending";
+            current.isReaction = false;
+            current.isSilent = false;
+            current.sentOverCommands = awaitedCommands(thread).length > 0;
+            return true;
+          })
+          .pipe(
+            Effect.onExit((exit) =>
+              locked(
+                Effect.sync(() => {
+                  if (!pauses.delete(pause)) return;
+                  current.messageId = Exit.isSuccess(exit) ? exit.value : undefined;
+                  current.phase = "running";
+                }),
+              ),
             ),
           ),
-        ),
       );
+      if (messageId === undefined && !current.isInterrupted) {
+        return yield* protocolError("Copilot did not take the message.");
+      }
     });
 
-    const deliverMessage = Effect.fnUntraced(function* (thread: OpenThread, current: Turn) {
-      const isCurrent = () =>
-        turn === current && current.phase === "preparing" && !current.isInterrupted;
-      const tryAgain = locked(
-        Effect.sync(() => {
-          if (!isCurrent()) return;
-          if (pauses.size > 0 || thread.suspicion !== undefined) current.phase = "waiting";
-          else Queue.offerUnsafe(inbox, { type: "proceed", turn: current });
-        }),
+    const startDispatch = (thread: OpenThread, current: Turn) =>
+      fork(
+        dispatch(thread, current).pipe(
+          Effect.catchCause((cause) =>
+            locked(
+              Effect.suspend(() =>
+                turn !== current || current.isInterrupted
+                  ? Effect.void
+                  : fail(thread, current, Cause.squash(cause)),
+              ),
+            ),
+          ),
+          Effect.raceFirst(Deferred.await(current.done)),
+          Effect.ensuring(Deferred.succeed(current.delivered, undefined)),
+        ),
       );
-      yield* applySettings(thread, current.input);
-      if (current.isCompaction) {
-        return yield* isCurrent() && isQuiet(thread) ? compact(thread, current) : tryAgain;
-      }
-      let message = current.commandMessage;
-      if (message === undefined) {
-        const composed = yield* compose(thread, current);
-        current.remember = composed.remember;
-        message = composed.message;
-        const command = slashCommand(message.prompt);
-        if (command !== undefined) {
-          let isRunning = false;
-          const outcome = yield* thread.session.runCommand(command.name, command.input, () => {
-            isRunning = isCurrent() && (isRunning || isQuiet(thread));
-            return isRunning;
-          });
-          if (outcome === undefined) return yield* tryAgain;
-          message = yield* afterCommand(thread, current, command.name, outcome, message);
-          if (message === undefined) return;
-          current.commandMessage = message;
-        }
-      }
-      const pause = { settled: yield* Deferred.make<void>() };
-      const sent = yield* Effect.exit(
-        thread.session.send(message, () => {
-          if (!isCurrent() || !isQuiet(thread)) return false;
-          // What Copilot says from here on is only understood once the message has an id.
-          pauses.add(pause);
-          current.sending = pause;
-          current.phase = "sending";
-          current.isWaitingToSend = false;
-          current.isReaction = false;
-          current.isSilent = false;
-          current.sentOverCommands = awaitedCommands(thread).length > 0;
-          thread.isStopped = false;
-          return true;
-        }),
-      );
-      if (current.sending === undefined) {
-        return yield* Exit.isFailure(sent) ? sent : tryAgain;
-      }
-      yield* locked(
-        Effect.suspend(() => {
-          if (Exit.isSuccess(sent)) current.messageId = sent.value;
-          // A message Copilot did not take gets no reply that Stop could wait for.
-          current.stopping.isIdle ||= current.messageId === undefined;
-          current.phase = "running";
-          pauses.delete(pause);
-          return catchUp(thread);
-        }),
-      );
-      yield* Deferred.succeed(pause.settled, undefined);
-      if (Exit.isFailure(sent)) return yield* sent;
-      if (sent.value === undefined && !current.isInterrupted) {
-        return yield* new CopilotSessionError({
-          operation: "take the message",
-          detail: "Copilot did not take the message.",
-          sessionLost: false,
-          isMissing: false,
-        });
-      }
-    });
 
     const addReply = Effect.fnUntraced(function* (current: Turn, segment: string, text: string) {
       yield* addText(current.transcript, "assistant", segment, text);
@@ -2435,15 +2439,35 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       return (previous ?? history[0])?.id;
     });
 
-    /** What a slash command leaves to send, if anything. */
-    const afterCommand = Effect.fnUntraced(function* (
+    /** Ends a turn Copilot does not reply to, though it can still speak up about earlier work. */
+    const finishWithoutReply = (thread: OpenThread, current: Turn, show: Effect.Effect<void>) =>
+      whenQuiet(thread, current, (isNow) =>
+        Effect.flatMap(readAnchor(thread), (anchor) =>
+          locked(
+            Effect.gen(function* () {
+              if (!isNow()) return;
+              current.anchor = anchor;
+              yield* show;
+              yield* finish(thread, current, { status: "completed" });
+            }),
+          ),
+        ),
+      );
+
+    /** Returns what the command leaves to send, if anything. */
+    const runCommand = Effect.fnUntraced(function* (
       thread: OpenThread,
       current: Turn,
-      name: string,
-      outcome: Exclude<Effect.Success<ReturnType<CopilotSession["runCommand"]>>, undefined>,
+      { name, input: argument }: NonNullable<ReturnType<typeof slashCommand>>,
       composed: CopilotMessage,
-    ): Effect.fn.Return<CopilotMessage | undefined, CopilotSessionError> {
+    ) {
       const { message, inlineContextLength = 0, runtimePolicy } = current.input;
+      const outcome = yield* whenQuiet(thread, current, (isNow) =>
+        thread.session.runCommand(name, argument, isNow),
+      );
+      yield* canSend.await;
+      // One that ended as the user stopped must not change the turn after.
+      if (outcome === undefined || current.isInterrupted) return undefined;
       if (outcome.type === "unknown") return composed;
       if (outcome.type === "prompt") {
         const { notice, prompt } = outcome;
@@ -2468,94 +2492,73 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         t3OwnedCommand(name) === "permissions"
           ? `T3 Code decides what Copilot may do, and this thread is set to ${RUNTIME_MODE_LABELS[runtimePolicy.runtimeMode]}. Nothing was changed. Use the thread's Permissions menu to change it.`
           : outcome.text;
-      const anchor = yield* readAnchor(thread);
-      yield* locked(
-        Effect.gen(function* () {
-          if (turn !== current || current.isInterrupted) return;
-          current.anchor = anchor;
-          if (text !== undefined) yield* addReply(current, "command", text);
-          yield* finish(thread, current, { status: "completed" });
-        }),
+      yield* finishWithoutReply(
+        thread,
+        current,
+        text === undefined ? Effect.void : addReply(current, "command", text),
       );
       return undefined;
     });
 
     const compact = Effect.fnUntraced(function* (thread: OpenThread, current: Turn) {
-      const outcome = yield* thread.session.compact;
-      const anchor = yield* readAnchor(thread);
-      yield* locked(
-        Effect.gen(function* () {
-          if (turn !== current || current.isInterrupted) return;
-          current.anchor = anchor;
-          const { transcript, nativeId } = current;
-          if (outcome === "nothing-to-compact") {
-            yield* addReply(current, "command", "Nothing to compact.");
-          } else {
-            thread.memory = emptyMemory();
-            if (thread.row !== undefined) thread.row = { ...thread.row, contextUsage: null };
-            const now = yield* DateTime.now;
-            const nativeItemId = `${nativeId}:compaction`;
-            yield* emit({
-              type: "turn_item.updated",
-              driver,
-              turnItem: {
-                ...itemBase(transcript.place, {
-                  // Stored compactions have ids without the instance in them.
-                  id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
-                  nodeId: transcript.place.rootNodeId,
-                  nativeItemRef: weakRef(nativeItemId),
-                  ordinal: transcript.nextOrdinal++,
-                  startedAt: current.record.startedAt,
-                  completedAt: now,
-                  updatedAt: now,
-                }),
-                type: "compaction",
-                driver,
-                status: "completed",
-                title: "Context compacted",
-              },
-            });
-          }
-          yield* finish(thread, current, { status: "completed" });
-        }),
+      const outcome = yield* whenQuiet(thread, current, (isNow) =>
+        Effect.suspend(() => (isNow() ? thread.session.compact : Effect.undefined)),
+      );
+      if (outcome === undefined) return;
+      yield* finishWithoutReply(
+        thread,
+        current,
+        outcome === "nothing-to-compact"
+          ? addReply(current, "command", "Nothing to compact.")
+          : showCompaction(thread, current),
       );
     });
 
-    const fail = (
-      thread: OpenThread,
-      current: Turn,
-      error: CopilotSessionError | ProviderAdapter.ProviderAdapterProtocolError,
-    ) => {
+    const showCompaction = Effect.fnUntraced(function* (thread: OpenThread, current: Turn) {
+      const { transcript, nativeId } = current;
+      thread.memory = emptyMemory();
+      if (thread.row !== undefined) thread.row = { ...thread.row, contextUsage: null };
+      const now = yield* DateTime.now;
+      const nativeItemId = `${nativeId}:compaction`;
+      yield* emit({
+        type: "turn_item.updated",
+        driver,
+        turnItem: {
+          ...itemBase(transcript.place, {
+            // Stored compactions have ids without the instance in them.
+            id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+            nodeId: transcript.place.rootNodeId,
+            nativeItemRef: weakRef(nativeItemId),
+            ordinal: transcript.nextOrdinal++,
+            startedAt: current.record.startedAt,
+            completedAt: now,
+            updatedAt: now,
+          }),
+          type: "compaction",
+          driver,
+          status: "completed",
+          title: "Context compacted",
+        },
+      });
+    });
+
+    const fail = (thread: OpenThread, current: Turn, cause: unknown) => {
       thread.applied = undefined;
       return finish(thread, current, {
         status: "failed",
-        failure:
-          error._tag === "CopilotSessionError"
-            ? failureOf(error)
-            : makeProviderFailure({ cause: error, message: error.detail, class: "provider_error" }),
+        failure: isCopilotSessionError(cause)
+          ? failureOf(cause)
+          : makeProviderFailure({
+              cause,
+              message: isProtocolError(cause)
+                ? cause.detail
+                : "T3 Code could not give GitHub Copilot the message.",
+              class: "provider_error",
+            }),
       });
     };
 
     // Stop
-
-    /** Ends a stopped turn once Copilot is silent and nothing it started is left. */
-    const settleStop = Effect.fnUntraced(function* (
-      thread: OpenThread,
-      current: Turn,
-      part: keyof Turn["stopping"],
-    ) {
-      if (turn !== current || !current.isInterrupted) return;
-      current.stopping[part] = true;
-      if (!current.stopping.isIdle || !current.stopping.isCleaned) return;
-      yield* finish(thread, current, { status: "interrupted", reason: current.stopReason });
-    });
-
-    const settleStopSoon = (thread: OpenThread, current: Turn) =>
-      fork(
-        Effect.sleep(STOPPED_IDLE_WAIT).pipe(
-          Effect.andThen(locked(settleStop(thread, current, "isIdle"))),
-        ),
-      );
 
     const stop = (thread: OpenThread, current: Turn, reason?: string) =>
       Effect.suspend(() => {
@@ -2563,21 +2566,33 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         // Before anything else, so a message on its way out is held back.
         current.isInterrupted = true;
         current.stopReason = reason;
-        return fork(stopWork(thread, current));
+        return fork(Effect.raceFirst(stopWork(thread, current), Deferred.await(current.done)));
       });
 
-    const stopWork = Effect.fnUntraced(function* (thread: OpenThread, current: Turn) {
-      const { sending } = current;
-      yield* locked(
-        Effect.gen(function* () {
-          yield* refuseCards;
-          thread.suspicion = undefined;
-          if (current.phase === "closing") yield* settleStopSoon(thread, current);
-          yield* cutPauses(thread, sending);
+    /** Ends the turn once Copilot is silent and nothing it started is left. */
+    const stopWork = Effect.fn("GitHubCopilotAdapter.stopWork")(function* (
+      thread: OpenThread,
+      current: Turn,
+    ) {
+      const isDelivered = Deferred.await(current.delivered).pipe(
+        Effect.as(true),
+        Effect.timeoutOrElse({
+          duration: STOP_DELIVERY_WAIT,
+          orElse: () => Effect.succeed(false),
         }),
       );
-      if (sending !== undefined) yield* Deferred.await(sending.settled);
+      yield* locked(
+        Effect.suspend(() => {
+          current.activity = {};
+          thread.suspicion = undefined;
+          for (const pause of pauses) if (pause !== current.sendPause) pauses.delete(pause);
+          return refuseCards;
+        }),
+      );
+      // Copilot cannot be stopped at a message it does not have yet.
+      if (current.phase === "sending") yield* isDelivered;
       const isReplying = current.messageId !== undefined || current.phase === "reacting";
+      current.isAborted = true;
       const [listed] = yield* Effect.all(
         [
           // First, as Copilot no longer lists the commands an abort has ended.
@@ -2587,22 +2602,31 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         ],
         { concurrency: "unbounded" },
       );
-      const commands = Option.match(listed, {
-        onNone: () => thread.commands,
-        onSome: (tasks) => [...tasks.commands, ...tasks.foreground],
+      if (!isReplying) yield* Deferred.succeed(current.silenced, undefined);
+      else if (current.isSilent) yield* silenceSoon(thread, current);
+      const [left, isOver] = yield* Effect.all([stopListed(thread, listed), isDelivered], {
+        concurrency: "unbounded",
       });
-      const left = commands.length === 0 ? [] : yield* thread.session.stopCommands(commands);
+      // What Copilot has not answered could still take effect in the next turn.
+      if (!isOver) return yield* locked(lose(thread));
       yield* locked(
-        Effect.gen(function* () {
-          if (turn !== current) return;
+        Effect.sync(() => {
           thread.commands = left;
           thread.commandsWake = false;
           thread.isStopped = true;
-          if (!isReplying) current.stopping.isIdle = true;
-          yield* settleStop(thread, current, "isCleaned");
         }),
       );
+      yield* Deferred.await(current.silenced);
+      yield* locked(finish(thread, current, { status: "interrupted", reason: current.stopReason }));
     });
+
+    const silenceSoon = (thread: OpenThread, current: Turn) =>
+      soon(
+        thread,
+        current,
+        STOPPED_IDLE_WAIT,
+        Effect.asVoid(Deferred.succeed(current.silenced, undefined)),
+      );
 
     // Commands that outlive the turn
 
@@ -2620,19 +2644,25 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       keep: (command: CopilotCommand) => boolean = () => true,
     ) => {
       if (!thread.hasHadTasks) return finish(thread, current, end);
-      current.phase = "closing";
-      return decideAfter(thread, readCommands(thread), (commands) => {
+      current.isClosing = true;
+      return decideAfter(readCommands(thread), (commands) => {
         thread.commands = commands.filter(keep);
         return finish(thread, current, end);
       });
     };
 
-    /** Copilot fell silent. It stays open for a command that still runs, and the turn does not. */
-    const closeTurn = (thread: OpenThread, current: Turn) => {
-      current.phase = "closing";
+    /**
+     * Copilot fell silent. It stays open for a command that still runs, but the turn does not wait
+     * for that. A steer Copilot has not read can still get a reply, so it gets some time.
+     */
+    const endIfOnlyCommandsRun = (
+      thread: OpenThread,
+      current: Turn,
+      isSteerAwaited = true,
+    ): Effect.Effect<void> => {
+      current.isClosing = true;
       const { tasks, mode } = thread.session;
       return decideAfter(
-        thread,
         Effect.option(Effect.all({ tasks, mode }, { concurrency: "unbounded" })),
         Effect.fnUntraced(function* (left) {
           const isOver =
@@ -2640,13 +2670,14 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
             left.value.tasks.commands.some(({ isDetached }) => !isDetached) &&
             left.value.mode !== "autopilot" &&
             !left.value.tasks.agentRunning &&
-            current.hasStarted &&
-            !current.startedBackgroundAgent &&
-            !hasUnreadSteer(current);
+            !current.startedBackgroundAgent;
           if (!isOver) {
-            current.phase = current.isWaitingToSend ? "reacting" : "running";
-            current.isSilent = false;
+            current.isClosing = false;
             return;
+          }
+          if (isSteerAwaited && hasUnreadSteer(current)) {
+            const decide = Effect.suspend(() => endIfOnlyCommandsRun(thread, current, false));
+            return yield* soon(thread, current, REACTION_WAIT, decide);
           }
           thread.commandsWake = true;
           thread.commands = left.value.tasks.commands;
@@ -2657,7 +2688,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
 
     const refreshCommands = (thread: OpenThread) =>
       decideAfter(
-        thread,
         readCommands(thread),
         Effect.fnUntraced(function* (commands) {
           if (turn !== undefined) return;
@@ -2671,7 +2701,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
      * speak up, and a message sent now would be answered together with that.
      */
     const checkCommands = Effect.fnUntraced(function* (thread: OpenThread) {
-      if (turn !== undefined && turn.phase !== "preparing" && turn.phase !== "waiting") return;
+      if (turn !== undefined && turn.phase !== "preparing") return;
       if (thread.commands.length === 0) return;
       const awaited = awaitedCommands(thread);
       if (!thread.commandsWake || awaited.length === 0) return yield* refreshCommands(thread);
@@ -2682,7 +2712,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         thread.suspicion = undefined;
         thread.commands = commands;
         yield* showBackgroundTasks(thread);
-        if (turn !== undefined) yield* proceed(thread, turn);
       });
       yield* fork(
         Effect.gen(function* () {
@@ -2694,33 +2723,21 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       );
     });
 
-    /** Copilot answers a command that ended between turns, so a turn is asked for to show it. */
-    const holdReply = Effect.fnUntraced(function* (
-      thread: OpenThread,
-      { exitCode, description, shellId }: CommandEnd,
-    ) {
+    /** Copilot speaks up between turns, so a turn is asked for to show it. */
+    const holdReply = Effect.fnUntraced(function* (thread: OpenThread) {
       const { row } = thread;
       if (row?.appThreadId == null) return;
       const threadId = row.appThreadId;
-      thread.suspicion = undefined;
-      thread.commands = thread.commands.filter((command) => command.shellId !== shellId);
       const messageId = yield* idAllocator.allocate
         .message({ threadId, ordinal: (row.lastRunOrdinal ?? 0) + 1 })
         .pipe(Effect.orDie);
       const reply: HeldReply = { messageId };
       held = reply;
       pauses.add(reply);
-      const notification = backgroundWorkNotification([
-        {
-          kind: "command",
-          label: description,
-          exitCode,
-          outcome: exitCode === undefined || exitCode === 0 ? "completed" : "failed",
-        },
-        ...thread.finishedSubagents,
-      ]);
+      const notification = backgroundWorkNotification(thread.reports);
+      thread.reports = [];
       const release = locked(
-        Effect.suspend(() => (held === reply ? releaseHeld(thread) : Effect.void)),
+        Effect.suspend(() => (held === reply ? abandonReply(thread, reply) : Effect.void)),
       );
       yield* showBackgroundTasks(thread);
       yield* (
@@ -2730,7 +2747,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           driver,
           detail: null,
           messageId,
-          notification,
+          ...(notification === null ? {} : { notification }),
           dispatchIfCurrent: (effect) =>
             Effect.suspend(() => (held === reply ? Effect.asSome(effect) : Effect.succeedNone)),
           clearIfCurrent: () => release,
@@ -2739,18 +2756,13 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       );
     });
 
-    /** Nobody shows the reply, so what Copilot says up to its end is let go. */
-    const releaseHeld = Effect.fnUntraced(function* (thread: OpenThread) {
-      if (held === undefined) return;
-      retireHeld();
-      yield* catchUp(thread);
-    });
-
-    const retireHeld = () => {
-      if (held === undefined) return;
-      pauses.delete(held);
-      retiredReplies.add(held.messageId);
+    /** Nobody will show the reply, so Copilot is stopped at it as if the user had done that. */
+    const abandonReply = (thread: OpenThread, reply: HeldReply) => {
       held = undefined;
+      pauses.delete(reply);
+      thread.isStopped = true;
+      refuseWaiting(thread);
+      return decideAfter(Effect.ignore(thread.session.abort));
     };
 
     // What Copilot's events mean
@@ -2784,7 +2796,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       const { todos, history } = thread.session;
       const { scope: known } = thread.todos;
       return decideAfter(
-        thread,
         Effect.option(
           Effect.all(
             { todos, history: known === undefined ? history : Effect.succeed([]) },
@@ -2853,9 +2864,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       }
       if (agentOf(event) !== undefined) return;
       switch (event.type) {
-        case "system.notification":
-          if (event.data.kind.type === "shell_detached_completed") yield* checkCommands(thread);
-          return;
         case "session.usage_info":
           return yield* showContextUsage(thread, event);
         case "session.compaction_complete":
@@ -2964,7 +2972,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       if (messageId !== undefined && messageId === current.messageId) {
         current.hasStarted = true;
         current.anchor = event.id;
-        current.isReaction = false;
+        thread.lastTurnEnd = undefined;
       }
       const steer = messageId === undefined ? undefined : current.steers.get(messageId);
       if (steer !== undefined && !steer.isRead) {
@@ -2972,8 +2980,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         for (const [key, text] of steer.notes) thread.memory.notes.set(key, text);
         yield* Deferred.succeed(steer.read, true);
         if (steer.isPending) yield* emitSteer(current, steer.messageId, "completed");
-        // It got its own run, in which more can steer.
-        if (current.phase === "closing") current.phase = "running";
       }
     });
 
@@ -2987,28 +2993,38 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       };
     };
 
+    /** Keeps track of whether Copilot replies, as far as that is about this turn. */
+    const noteActivity = (current: Turn, event: SessionEvent) => {
+      const isStart = event.type === "assistant.turn_start" || event.type === "user.message";
+      const isEnd =
+        event.type === "assistant.idle" ||
+        (event.type === "session.idle" && event.data.mode !== "autopilot");
+      if (!isStart && !isEnd) return;
+      current.activity = {};
+      if (isStart) current.isClosing = false;
+      // Before the message is taken up, an end is that of earlier work.
+      current.isSilent = isEnd && (current.hasStarted || current.isAborted);
+    };
+
     const handleIdle = Effect.fnUntraced(function* (
       thread: OpenThread,
       current: Turn,
       { data }: EventOf<"session.idle">,
     ) {
-      // Before the message is taken up, this is the end of earlier work.
-      if ((!current.hasStarted && !current.isInterrupted) || data.mode === "autopilot") return;
-      if (current.isInterrupted) return yield* settleStop(thread, current, "isIdle");
+      if (data.mode === "autopilot" || !current.isSilent) return;
+      if (current.isInterrupted) return yield* Deferred.succeed(current.silenced, undefined);
       const isDetached = (command: CopilotCommand) => command.isDetached;
       if (data.aborted === true) {
+        current.isClosing = true;
         // Copilot also stops like this when its process ends, which shows a moment later.
-        return yield* fork(
-          Effect.sleep(REACTION_WAIT).pipe(
-            Effect.andThen(
-              locked(
-                Effect.suspend(() => {
-                  if (turn !== current || current.isInterrupted) return Effect.void;
-                  if (!thread.connection.connected()) return lose(thread);
-                  return finishWithCommands(thread, current, { status: "cancelled" }, isDetached);
-                }),
-              ),
-            ),
+        return yield* soon(
+          thread,
+          current,
+          REACTION_WAIT,
+          Effect.suspend(() =>
+            thread.connection.connected()
+              ? finishWithCommands(thread, current, { status: "cancelled" }, isDetached)
+              : lose(thread),
           ),
         );
       }
@@ -3018,20 +3034,8 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       });
       if (!hasUnreadSteer(current)) return yield* finishIdle;
       // Copilot got it while going idle, and answers it in a run of its own.
-      current.phase = "closing";
-      yield* fork(
-        Effect.sleep(REACTION_WAIT).pipe(
-          Effect.andThen(
-            locked(
-              Effect.suspend(() =>
-                turn === current && !current.isInterrupted && hasUnreadSteer(current)
-                  ? finishIdle
-                  : Effect.void,
-              ),
-            ),
-          ),
-        ),
-      );
+      current.isClosing = true;
+      yield* soon(thread, current, REACTION_WAIT, finishIdle);
     });
 
     const handleAutopilotStop = Effect.fnUntraced(function* (
@@ -3040,7 +3044,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       { data }: EventOf<"session.autopilot_stopped">,
     ) {
       if (!isOurs(current, data.requestId)) return;
-      if (current.isInterrupted) return yield* settleStop(thread, current, "isIdle");
+      if (current.isInterrupted) return yield* Deferred.succeed(current.silenced, undefined);
       thread.commandsWake = false;
       const summary = current.summary.take();
       if (data.reason === "task_complete" && summary !== undefined) {
@@ -3076,7 +3080,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           description: data.message,
         });
       }
-      if (current.isInterrupted) return yield* settleStop(thread, current, "isIdle");
+      if (current.isInterrupted) return yield* Deferred.succeed(current.silenced, undefined);
       const error = thread.session.explain(data);
       if (error.sessionLost) return yield* lose(thread, error);
       thread.commandsWake = true;
@@ -3090,7 +3094,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       end: TurnEnd,
       keep?: (command: CopilotCommand) => boolean,
     ) {
-      if (!current.isWaitingToSend || end.status === "cancelled") {
+      if (current.phase !== "reacting" || end.status === "cancelled") {
         return yield* finishWithCommands(thread, current, end, keep);
       }
       const { transcript } = current;
@@ -3103,8 +3107,8 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         });
       }
       current.hasStarted = false;
+      current.isClosing = false;
       current.phase = "preparing";
-      yield* proceed(thread, current);
     });
 
     const handleTurnEvent = Effect.fnUntraced(function* (
@@ -3126,8 +3130,11 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         case "session.idle":
           return yield* handleIdle(thread, current, event);
         case "assistant.idle":
-          if (current.isInterrupted) return yield* settleStopSoon(thread, current);
-          if (event.data.aborted !== true && thread.hasHadTasks) yield* closeTurn(thread, current);
+          if (!current.isSilent) return;
+          if (current.isInterrupted) return yield* silenceSoon(thread, current);
+          if (event.data.aborted !== true && thread.hasHadTasks) {
+            yield* endIfOnlyCommandsRun(thread, current);
+          }
           return;
         case "session.autopilot_stopped":
           return yield* handleAutopilotStop(thread, current, event);
@@ -3142,7 +3149,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           ) {
             return;
           }
-          if (current.isInterrupted) return yield* settleStop(thread, current, "isIdle");
+          if (current.isInterrupted) return yield* Deferred.succeed(current.silenced, undefined);
           return yield* endReply(thread, current, {
             status: "failed",
             failure: failure(event.data.message),
@@ -3205,7 +3212,12 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     const handleEvent = Effect.fnUntraced(function* (thread: OpenThread, event: SessionEvent) {
       const agent = agentFor(thread, event);
       yield* handleSessionEvent(thread, event);
+      if (agent === undefined && turn !== undefined) noteActivity(turn, event);
       switch (event.type) {
+        case "permission.completed":
+        case "user_input.completed":
+        case "elicitation.completed":
+          return yield* withdraw(event.data.requestId);
         case "subagent.started":
           return yield* handleSubagentStart(thread, turn, event);
         case "subagent.completed":
@@ -3230,11 +3242,11 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           if (subagent !== undefined) return yield* endTask(thread, subagent, event);
           break;
         }
+        case "assistant.turn_start":
+          if (agent === undefined && (yield* speakUp(thread))) return;
+          break;
         case "system.notification":
-          if (agent === undefined && event.data.kind.type === "shell_completed") {
-            const isTaken = yield* handleCommandEnd(thread, event.data.kind);
-            if (isTaken) return;
-          }
+          if (agent === undefined && (yield* handleCommandEnd(thread, event.data.kind))) return;
           break;
       }
       if (agent === "unknown") return;
@@ -3251,42 +3263,77 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
      * Copilot answers a command that ended, in a reply of its own if nothing else is asked of it.
      * Returns whether that reply is taken care of.
      */
-    const handleCommandEnd = Effect.fnUntraced(function* (thread: OpenThread, kind: CommandEnd) {
+    const handleCommandEnd = Effect.fnUntraced(function* (
+      thread: OpenThread,
+      kind: EventOf<"system.notification">["data"]["kind"],
+    ) {
+      if (kind.type !== "shell_completed" && kind.type !== "shell_detached_completed") return false;
+      if (turn === undefined) {
+        const exitCode = kind.type === "shell_completed" ? kind.exitCode : undefined;
+        thread.reports.unshift({
+          kind: "command",
+          label: kind.description,
+          exitCode,
+          outcome: exitCode === undefined || exitCode === 0 ? "completed" : "failed",
+        });
+      }
+      if (kind.type === "shell_detached_completed") {
+        yield* checkCommands(thread);
+        return false;
+      }
       thread.suspicion = undefined;
-      const isAsked = turn !== undefined && !turn.isWaitingToSend;
+      thread.commands = thread.commands.filter(({ shellId }) => shellId !== kind.shellId);
+      const isStopped = thread.isStopped || turn?.isInterrupted === true;
+      if (thread.commandsWake || isStopped) return yield* speakUp(thread);
+      yield* showBackgroundTasks(thread);
+      return false;
+    });
+
+    /**
+     * Copilot starts a reply that no message asked for, or is about to. Returns whether that reply
+     * is taken care of.
+     */
+    const speakUp = Effect.fnUntraced(function* (thread: OpenThread) {
+      const isAsked = turn?.phase === "running" || turn?.phase === "sending";
       if (turn?.isInterrupted === true || (thread.isStopped && !isAsked)) {
-        // The user stopped this work. Nothing goes out before Copilot is silent again.
-        yield* decideAfter(thread, Effect.ignore(thread.session.abort), () => Effect.void);
+        // The user stopped this work. Nothing goes out before Copilot is silent again. An abort
+        // before Stop's own would keep Stop from finding the commands.
+        if (turn?.isInterrupted !== true || turn.isAborted) {
+          yield* decideAfter(Effect.ignore(thread.session.abort));
+        }
         return true;
       }
-      if (isAsked || turn?.phase === "reacting" || !thread.commandsWake) return false;
-      if (turn === undefined) yield* holdReply(thread, kind);
-      else react(turn);
+      if (turn === undefined) yield* holdReply(thread);
+      else if (turn.phase === "preparing") react(turn);
+      else return false;
       return true;
     });
 
     const react = (current: Turn) => {
       current.isReaction = true;
       current.hasStarted = true;
-      current.phase = current.isWaitingToSend ? "reacting" : "running";
+      current.isSilent = false;
+      if (current.phase === "preparing") current.phase = "reacting";
     };
 
-    const handle = (thread: OpenThread, inbound: CopilotInbound) =>
+    const handle = (thread: OpenThread, heard: Heard) =>
       Effect.suspend(() => {
-        switch (inbound.type) {
+        switch (heard.type) {
           case "event":
-            return handleEvent(thread, inbound.event);
+            return handleEvent(thread, heard.event);
           case "approval":
-            return askApproval(thread, inbound);
+            return askApproval(thread, heard);
           case "question":
-            return askQuestion(inbound);
+            return askQuestion(heard);
           case "form":
-            return askForm(thread, inbound);
+            return askForm(thread, heard);
+          case "due":
+            return heard.decide;
         }
       }).pipe(
         // What comes after it still counts, and Copilot would wait for an answer for good.
         Effect.catchCause((cause) => {
-          if (inbound.type !== "event") refuseInbound(inbound);
+          refuse(heard);
           return Effect.logWarning("Could not handle what GitHub Copilot said.", cause);
         }),
       );
@@ -3297,7 +3344,11 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     const lose = Effect.fnUntraced(function* (thread: OpenThread, reported?: CopilotSessionError) {
       if (open !== thread) return;
       const current = turn;
-      if (copilot?.connection === thread.connection) copilot.isBroken = true;
+      if (copilot?.connection === thread.connection) {
+        copilot.isBroken = true;
+        // If it still runs, so does what it was doing.
+        yield* fork(copilot.connection.close);
+      }
       yield* drop(thread);
       if (current === undefined) return yield* showBackgroundTasks(thread);
       if (current.isInterrupted) {
@@ -3324,7 +3375,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       if (Exit.isFailure(alive) || !thread.connection.connected()) {
         return yield* locked(lose(thread));
       }
-      // Copilot says nothing when a detached command ends.
+      // Copilot does not always say when a detached command ends.
       yield* locked(
         Effect.suspend(() =>
           open === thread &&
@@ -3383,19 +3434,22 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       }
       yield* locked(
         Effect.gen(function* () {
-          const reply = isReport && retiredReplies.has(message.messageId) ? undefined : held;
+          // An old follow-up can come late, when its reply was shown or dropped.
+          const reply = isReport && held?.messageId !== message.messageId ? undefined : held;
           const current = yield* beginTurn(thread, turnInput, {
             images,
             isCompaction,
-            isWaitingToSend: !isReport,
+            phase: isReport ? "running" : "preparing",
+            isDispatched: isReport,
           });
           if (reply !== undefined) {
             react(current);
-            return yield* releaseHeld(thread);
+            held = undefined;
+            pauses.delete(reply);
           }
-          yield* isReport
-            ? finish(thread, current, { status: "completed" })
-            : proceed(thread, current);
+          if (!isReport) return yield* startDispatch(thread, current);
+          yield* Deferred.succeed(current.delivered, undefined);
+          if (reply === undefined) yield* finish(thread, current, { status: "completed" });
         }),
       );
     });
@@ -3416,7 +3470,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       const canSteer = () =>
         turn === current &&
         current.phase === "running" &&
-        !current.isSilent &&
+        !current.isClosing &&
         !current.isInterrupted;
       const ownWords = skillCommandText(message.text, (name) => thread.skills.has(name));
       const command = slashCommand(ownWords);
@@ -3439,25 +3493,30 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         isPending: false,
       };
       const pause = {};
+      let isOut = false;
       const sent = yield* thread.session
         .steer({ prompt, images }, () => {
           if (!canSteer()) return false;
+          isOut = true;
           pauses.add(pause);
           return true;
         })
-        .pipe(Effect.exit);
-      const wasSent = pauses.has(pause);
-      yield* locked(
-        Effect.suspend(() => {
-          if (Exit.isSuccess(sent) && sent.value !== undefined) {
-            current.steers.set(sent.value, steer);
-          }
-          pauses.delete(pause);
-          return catchUp(thread);
-        }),
-      );
-      if (Exit.isFailure(sent)) return yield* failed(Cause.squash(sent.cause));
-      if (sent.value === undefined) return yield* wasSent ? failed() : declined;
+        .pipe(
+          Effect.onExit((exit) =>
+            locked(
+              Effect.sync(() => {
+                if (Exit.isSuccess(exit) && exit.value !== undefined) {
+                  current.steers.set(exit.value, steer);
+                }
+                pauses.delete(pause);
+              }),
+            ),
+          ),
+          // Copilot reads it all the same if the caller goes away.
+          Effect.uninterruptible,
+          Effect.mapError(failed),
+        );
+      if (sent === undefined) return yield* isOut ? failed() : declined;
       const read = yield* Deferred.await(steer.read).pipe(Effect.timeoutOption(STEER_READ_WAIT));
       if (Option.isSome(read)) return yield* read.value ? Effect.void : failed();
       yield* locked(
@@ -3495,8 +3554,13 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           }),
         );
       }
+      if (current !== undefined || requestRuntimeRestart !== true) return;
       // Stop between turns is for what the last one left running.
-      if (current === undefined && requestRuntimeRestart === true) yield* quieten(thread);
+      yield* startPermit.withPermits(1)(
+        Effect.suspend(() =>
+          turn === undefined && open === thread ? quieten(thread) : Effect.void,
+        ),
+      );
     });
 
     const respond = Effect.fnUntraced(function* (
@@ -3581,6 +3645,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       if (!(yield* quieten(thread))) {
         return yield* rollbackError("Copilot's work in this thread could not be stopped.", true);
       }
+      yield* canSend.await;
       const nativeTurn = target.type === "provider_turn" ? target.providerTurn.nativeTurnRef : null;
       const isRewound =
         nativeTurn?.strength === "strong" &&
@@ -3684,30 +3749,26 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           }),
         );
       }
-      open = undefined;
       if (copilot !== undefined) yield* Scope.close(copilot.scope, Exit.void);
       copilot = undefined;
       yield* Queue.shutdown(events);
     });
     yield* Effect.addFinalizer(() => close);
 
-    yield* Queue.take(inbox).pipe(
-      Effect.flatMap((entry) =>
-        locked(
-          Effect.suspend(() => {
-            const thread = open;
-            if (thread === undefined) return Effect.void;
-            if (entry.type === "proceed") return proceed(thread, entry.turn);
-            return entry.source === thread.source ? receive(thread, entry.inbound) : Effect.void;
+    const readInbox = Effect.suspend(() => {
+      const thread = open;
+      const heard = thread?.inbox[0];
+      if (thread === undefined || heard === undefined || pauses.size > 0) return Effect.void;
+      return handle(thread, heard).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (thread.inbox[0] === heard) thread.inbox.shift();
           }),
-        ).pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              if (entry.type === "inbound") backlog -= 1;
-            }),
-          ),
         ),
-      ),
+      );
+    });
+    yield* canRead.await.pipe(
+      Effect.andThen(locked(readInbox)),
       Effect.forever,
       Effect.forkIn(scope),
     );
