@@ -9,17 +9,21 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { GitHubCopilotSettings } from "../settings.ts";
-import { makeGitHubCopilotAdapter } from "./adapter.ts";
+import { makeGitHubCopilotAdapter as makeBridgeAdapter } from "./adapter.ts";
 import { makeCopilotSdkRuntime } from "./copilotSdkRuntime.ts";
 import {
+  type FakeCopilotVoice,
   fakeSdkEvent,
   type FakeSdkClientOptions,
   makeFakeSdkClient,
   withEventId,
 } from "./fakeCopilotSdkClient.ts";
+import { makeGitHubCopilotAdapter } from "./nativeAdapter.ts";
 
 export const MODEL = "model-a";
 export const INSTANCE_ID = ProviderInstanceId.make("copilot-test");
+/** The ACP bridge. Skips the tests of what only the native adapter gets right; goes with it. */
+export const IS_BRIDGE = process.env.T3_COPILOT_ADAPTER !== "native";
 const SETTINGS = Schema.decodeSync(GitHubCopilotSettings)({});
 
 export interface CopilotFixtureOptions extends FakeSdkClientOptions {
@@ -28,8 +32,15 @@ export interface CopilotFixtureOptions extends FakeSdkClientOptions {
   readonly open?: AdapterHarness.OpenHarnessOptions;
 }
 
-/** Ends once the promises Copilot settled so far have had their effect: a macrotask, not a time. */
-export const settle = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+/**
+ * Ends once the adapter is done with what Copilot said so far, unless it waits for something. Each
+ * hop from one fiber to the next takes a macrotask; no path through the adapter has this many.
+ */
+export const settle = Effect.promise(async () => {
+  for (let hop = 0; hop < 20; hop += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+});
 
 /** The adapter over a Copilot in memory. */
 export const makeCopilotFixture = Effect.fnUntraced(function* (
@@ -43,16 +54,24 @@ export const makeCopilotFixture = Effect.fnUntraced(function* (
     ...options,
   });
   const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
-  const adapter = yield* makeGitHubCopilotAdapter({
+  const common = {
     instanceId: INSTANCE_ID,
     settings: SETTINGS,
     environment: {},
-    fileSystem: yield* FileSystem.FileSystem,
-    path: yield* Path.Path,
-    selfInvocation: yield* resolveSelfInvocation(),
-    continuationRequests: { offer: (request) => Effect.sync(() => void offers.push(request)) },
-    makeRuntime: (input) => makeCopilotSdkRuntime({ ...input, client: fake.client }),
-  });
+    continuationRequests: {
+      offer: (request: ProviderContinuationRequests.ProviderContinuationRequest) =>
+        Effect.sync(() => void offers.push(request)),
+    },
+  };
+  const adapter = yield* IS_BRIDGE
+    ? makeBridgeAdapter({
+        ...common,
+        fileSystem: yield* FileSystem.FileSystem,
+        path: yield* Path.Path,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) => makeCopilotSdkRuntime({ ...input, client: fake.client }),
+      })
+    : makeGitHubCopilotAdapter({ ...common, makeClient: () => fake.client });
   return { fake, adapter, offers };
 });
 
@@ -116,8 +135,22 @@ export const openCopilot = Effect.fnUntraced(function* (options: CopilotFixtureO
     return turnItem;
   });
 
-  return { fake, adapter, offers, harness, thread, begin, say, ask, card };
+  /** Ends once the adapter has got past what Copilot sent so far: only then it lists commands. */
+  const caughtUp = Effect.suspend(() => {
+    const listing = fake.hold("commands");
+    fake.emit(fakeSdkEvent("commands.changed"));
+    listing.release();
+    return Effect.promise(() => listing.entered).pipe(Effect.andThen(settle));
+  });
+
+  return { fake, adapter, offers, harness, thread, begin, say, ask, card, caughtUp };
 });
+
+/** `onAbort` of a Copilot that stops at once. */
+export const stopsAtOnce = (copilot: FakeCopilotVoice) => {
+  copilot.emit(fakeSdkEvent("assistant.idle", { aborted: true }));
+  copilot.emit(fakeSdkEvent("session.idle", { aborted: true }));
+};
 
 /** A command that ended after the reply that started it, which has Copilot speak up again. */
 export const shellCompleted = (shellId: string, description = "Build", exitCode = 0) =>

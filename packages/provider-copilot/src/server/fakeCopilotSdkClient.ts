@@ -46,6 +46,9 @@ export interface FakeSdkClientOptions {
   readonly onSend?: (message: FakeSentMessage, copilot: FakeCopilotVoice) => void;
   readonly onAbort?: (copilot: FakeCopilotVoice) => void;
   readonly onCreate?: () => Promise<void>;
+  readonly onResume?: () => Promise<void>;
+  /** Managed policy keeps Assisted off, so Copilot stays in Manual. */
+  readonly refusesAssisted?: boolean;
   readonly models?: ReadonlyArray<Model>;
   readonly auto?: CopilotSdkModelCatalog["auto"];
   readonly commands?: ReadonlyArray<CopilotSdkCommand>;
@@ -163,10 +166,13 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
         calls.push(`mode:${next}`);
         mode = next;
       },
-      permissionMode: async () => sessionConfig?.permissions?.mode ?? "manual",
+      permissionMode: async () =>
+        options.refusesAssisted ? "manual" : (sessionConfig?.permissions?.mode ?? "manual"),
       setPermissionMode: async (next) => {
         calls.push(`permissions:${next}`);
-        return { mode: next, success: true };
+        return next === "assisted" && options.refusesAssisted
+          ? { mode: "manual", success: false }
+          : { mode: next, success: true };
       },
       history: async () => [...historyOf(sessionId)],
       disconnect: async () => undefined,
@@ -267,6 +273,7 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
     },
     resumeSession: async (sessionId, config) => {
       calls.push(`resume:${sessionId}`);
+      await options.onResume?.();
       historyOf(sessionId);
       sessionConfig = config;
       return openSession(sessionId);
@@ -310,6 +317,11 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
     disconnect: () => {
       connected = false;
     },
+    /** What the open session is set to. */
+    settings: () => ({ ...model, mode }),
+    /** A session Copilot has from an earlier time. */
+    remember: (sessionId: string, history: ReadonlyArray<SessionEvent>) =>
+      void histories.set(sessionId, [...history]),
     /** Copilot no longer knows this session. */
     forget: (sessionId: string) => void histories.delete(sessionId),
     /** The next call of this name waits until it is released. */

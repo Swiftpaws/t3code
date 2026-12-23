@@ -3,13 +3,18 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
   CheckpointId,
+  NodeId,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
-  type OrchestrationV2TurnItem,
-  type ThreadId,
+  ProviderThreadId,
+  ProviderTurnId,
+  ThreadId,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterContract from "@t3tools/provider-testing/adapterContract";
+import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -20,14 +25,16 @@ import * as TestClock from "effect/testing/TestClock";
 import {
   type CopilotFixtureOptions,
   FORK_THREAD_ID,
+  INSTANCE_ID,
   makeCopilotFixture,
   MODEL,
   openCopilot,
   settle,
+  shellCompleted,
   testLayer,
 } from "./adapterFixture.ts";
 import { GITHUB_COPILOT_PROVIDER } from "./capabilities.ts";
-import { fakeSdkEvent, sdkEvent } from "./fakeCopilotSdkClient.ts";
+import { fakeSdkEvent, withEventId } from "./fakeCopilotSdkClient.ts";
 
 /** Copilot answers each message as soon as it takes it. */
 const makeAnswering = () => makeCopilotFixture({ answer: "Done." });
@@ -114,9 +121,11 @@ AdapterContract.suite("GitHubCopilotAdapter", {
     }),
 });
 
-/** An open thread whose turns are answered at once, with what a rewind needs to name one. */
-const openThread = Effect.fnUntraced(function* () {
-  const opened = yield* openCopilot({ answer: "Done." });
+/** An open thread, answered at once unless told otherwise, with what a rewind needs. */
+const openThread = Effect.fnUntraced(function* (
+  options: CopilotFixtureOptions = { answer: "Done." },
+) {
+  const opened = yield* openCopilot(options);
   const { fake, harness, thread } = opened;
   const turnOf = (runOrdinal: number) =>
     harness.providerTurns().find((turn) => turn.ordinal === runOrdinal)!;
@@ -221,7 +230,7 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
 
   it.effect("starts a new session where the old one no longer has the turn", () =>
     Effect.gen(function* () {
-      const { fake, thread, turnOf, rewindTo } = yield* openThread();
+      const { fake, harness, thread, turnOf, rewindTo } = yield* openThread();
       yield* thread.turn("one");
       yield* thread.turn("two");
       const { nativeTurnRef } = turnOf(1);
@@ -233,8 +242,36 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
         thread.currentProviderThread().nativeThreadRef?.nativeId,
         "copilot-session-2",
       );
+      // Only while this is false does the server hand the kept turns to the new session.
+      assert.isFalse(
+        harness.session.providerSession.capabilities.checkpointing.providerCanRollbackConversation,
+      );
       yield* thread.turn("again");
       assert.include(lastSent(fake.calls), "<runtime_info>");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("rewinds to a turn that left a command running, without the reply to its end", () =>
+    Effect.gen(function* () {
+      const { fake, thread, offers, begin, say, turnOf, rewindTo, since } = yield* openThread({});
+      const turn = yield* begin("start both");
+      fake.runShells("build", "server");
+      say("Started.");
+      yield* turn.awaitTerminal();
+      fake.runShells("server");
+      fake.emit(withEventId("build-ended", shellCompleted("build")));
+      yield* settle;
+      const reply = yield* thread.startTurn("", {
+        createdBy: "agent",
+        creationSource: "provider",
+        ...(offers[0]?.messageId === undefined ? {} : { messageId: offers[0].messageId }),
+      });
+      say("Built.");
+      yield* reply.awaitTerminal();
+
+      const rewound = yield* since(rewindTo(turnOf(1)));
+      assert.deepEqual(rewound, ["cancel-task:server", "truncate:build-ended"]);
+      assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, []);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -269,194 +306,190 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
   );
 });
 
-const tool = (
-  toolCallId: string,
-  start: Omit<Parameters<typeof sdkEvent<"tool.execution_start">>[1], "toolCallId">,
-  end: Omit<Parameters<typeof sdkEvent<"tool.execution_complete">>[1], "toolCallId">,
-  agentId?: string,
-) => [
-  sdkEvent("tool.execution_start", { toolCallId, ...start }, agentId),
-  sdkEvent("tool.execution_complete", { toolCallId, ...end }, agentId),
-];
-const done = (content: string) => ({ success: true, result: { content } });
+const STORED_SESSION = "stored-session";
+const STORED_AT = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
 
-/** What a row says, without ids and times. */
-const rowOf = (item: OrchestrationV2TurnItem): ReadonlyArray<unknown> => {
-  switch (item.type) {
-    case "reasoning":
-    case "assistant_message":
-    case "user_message":
-      return [item.type, item.text];
-    case "file_search":
-      return [item.type, item.title, item.pattern, item.results];
-    case "file_change":
-      return [item.type, item.operation, item.fileName, item.diffStr?.match(/^[+-](?![+-]).*/gm)];
-    case "command_execution":
-      return [item.type, item.status, item.input, item.description, item.output, item.exitCode];
-    case "web_search":
-      return [item.type, item.patterns, item.results];
-    case "dynamic_tool":
-      return [item.type, item.title, item.toolSource?.name, item.output];
-    case "subagent":
-      return [item.type, item.status, item.title, item.prompt, item.result];
-    case "proposed_plan":
-      return [item.type, item.markdown];
-    default:
-      return [item.type];
-  }
+/** A thread as releases before the native adapter stored it. These values never change. */
+const STORED_THREAD: OrchestrationV2ProviderThread = {
+  id: ProviderThreadId.make(
+    "provider-thread:provider:githubCopilot:provider-instance:copilot-test:native-thread:stored-session",
+  ),
+  driver: GITHUB_COPILOT_PROVIDER,
+  providerInstanceId: INSTANCE_ID,
+  providerSessionId: null,
+  appThreadId: ThreadId.make("thread:stored"),
+  ownerNodeId: null,
+  nativeThreadRef: {
+    driver: GITHUB_COPILOT_PROVIDER,
+    nativeId: STORED_SESSION,
+    strength: "strong",
+  },
+  nativeConversationHeadRef: null,
+  status: "idle",
+  firstRunOrdinal: 1,
+  lastRunOrdinal: 4,
+  handoffIds: [],
+  forkedFrom: null,
+  pendingBackgroundTasks: [],
+  contextUsage: null,
+  nativeMetadata: { itemIdentityVersion: 2 },
+  createdAt: STORED_AT,
+  updatedAt: STORED_AT,
 };
 
-describe("GitHubCopilotAdapter thread contents", () => {
-  it.effect("shows Copilot's reasoning, tools, subagent, plan and usage", () =>
-    Effect.gen(function* () {
-      const uiResource = { uri: "ui://weather/card", mimeType: "text/html", text: "<h1>Hi</h1>" };
-      const agent = { toolCallId: "task-1", agentName: "explore", agentDisplayName: "Explore" };
-      const work = [
-        sdkEvent("assistant.reasoning_delta", { reasoningId: "r1", deltaContent: "Looking " }),
-        sdkEvent("assistant.reasoning_delta", { reasoningId: "r1", deltaContent: "around" }),
-        sdkEvent("assistant.reasoning", { reasoningId: "r1", content: "Looking around" }),
-        sdkEvent("assistant.message_delta", { messageId: "m1", deltaContent: "I'll look." }),
-        sdkEvent("assistant.message", { messageId: "m1", content: "I'll look." }),
-        ...tool("view", { toolName: "view", arguments: { path: "/repo/a.ts" } }, done("1. a = 1")),
-        ...tool(
-          "grep",
-          { toolName: "grep", arguments: { pattern: "a", path: "/repo" } },
-          done("/repo/a.ts:1:a = 1"),
-        ),
-        ...tool(
-          "edit",
-          {
-            toolName: "edit",
-            arguments: { path: "/repo/a.ts", old_str: "a = 1", new_str: "a = 2" },
-          },
-          done("updated"),
-        ),
-        ...tool(
-          "create",
-          { toolName: "create", arguments: { path: "/repo/b.ts", file_text: "b\n" } },
-          done("created"),
-        ),
-        ...tool(
-          "make",
-          { toolName: "bash", arguments: { command: "make", description: "Build" } },
-          { ...done("built"), shellExecution: { exitCode: 0 } },
-        ),
-        ...tool(
-          "false",
-          { toolName: "bash", arguments: { command: "false" } },
-          { success: false, error: { message: "boom" } },
-        ),
-        ...tool(
-          "fetch",
-          { toolName: "web_fetch", arguments: { url: "https://example.com" } },
-          done("Example"),
-        ),
-        ...tool(
-          "mcp",
-          {
-            toolName: "weather-show",
-            mcpServerName: "weather",
-            mcpToolName: "show",
-            arguments: { city: "Paris" },
-          },
-          { success: true, result: { content: "Sunny", uiResource } },
-        ),
-        sdkEvent("tool.execution_start", {
-          toolCallId: "task-1",
-          toolName: "task",
-          arguments: { description: "Look it up", prompt: "Find X", agent_type: "explore" },
-        }),
-        sdkEvent("subagent.started", { ...agent, agentDescription: "Looks" }, "agent-1"),
-        ...tool(
-          "agent-view",
-          { toolName: "view", arguments: { path: "/repo/x.ts" } },
-          done("x"),
-          "agent-1",
-        ),
-        sdkEvent(
-          "assistant.message_delta",
-          { messageId: "s1", deltaContent: "Found X." },
-          "agent-1",
-        ),
-        sdkEvent("assistant.message", { messageId: "s1", content: "Found X." }, "agent-1"),
-        sdkEvent("subagent.completed", agent, "agent-1"),
-        sdkEvent("tool.execution_complete", { toolCallId: "task-1", ...done("Found X.") }),
-        sdkEvent("session.usage_info", {
-          currentTokens: 1200,
-          tokenLimit: 100_000,
-          messagesLength: 4,
-        }),
-        sdkEvent("assistant.usage", {
-          model: MODEL,
-          inputTokens: 100,
-          outputTokens: 20,
-          cacheReadTokens: 40,
-        }),
-        sdkEvent("exit_plan_mode.requested", {
-          requestId: "plan-1",
-          summary: "Do it",
-          planContent: "# Plan",
-          actions: ["interactive"],
-          recommendedAction: "interactive",
-        }),
-      ];
-      const { harness, thread } = yield* openCopilot({
-        onSend: ({ messageId }, copilot) => copilot.answer(messageId, "Done.", work),
-      });
-      const { terminal } = yield* thread.turn("one");
-      assert.strictEqual(terminal.status, "completed");
+const storedTurn = (
+  ordinal: number,
+  nativeId: string,
+  strength: "strong" | "weak" = "strong",
+): OrchestrationV2ProviderTurn => ({
+  id: ProviderTurnId.make(`provider-turn:stored:${ordinal}`),
+  providerThreadId: STORED_THREAD.id,
+  nodeId: NodeId.make(`node:stored:${ordinal}`),
+  runAttemptId: null,
+  nativeTurnRef: { driver: GITHUB_COPILOT_PROVIDER, nativeId, strength },
+  ordinal,
+  status: "completed",
+  startedAt: STORED_AT,
+  completedAt: STORED_AT,
+});
 
-      const [subagent] = harness.subagents();
-      const rows = (threadId: ThreadId) =>
-        harness
-          .turnItems()
-          .filter((item) => item.threadId === threadId)
-          .map(rowOf);
-      assert.deepEqual(rows(thread.threadId), [
-        ["reasoning", "Looking around"],
-        ["assistant_message", "I'll look."],
-        ["dynamic_tool", "Read /repo/a.ts", undefined, { content: "1. a = 1" }],
-        [
-          "file_search",
-          "Searched a in repo",
-          "a",
-          [{ fileName: "/repo/a.ts", line: 1, preview: "a = 1" }],
-        ],
-        ["file_change", "edit", "/repo/a.ts", ["-a = 1", "+a = 2"]],
-        ["file_change", "create", "/repo/b.ts", ["+b"]],
-        ["command_execution", "completed", "make", "Build", "built", 0],
-        ["command_execution", "failed", "false", undefined, "boom", undefined],
-        [
-          "web_search",
-          ["https://example.com"],
-          [{ url: "https://example.com", snippet: "Example" }],
-        ],
-        ["dynamic_tool", "show", "weather", { content: "Sunny" }],
-        ["subagent", "completed", "Look it up", "Find X", "Found X."],
-        ["proposed_plan", "# Plan"],
-        ["dynamic_tool", "Plan", undefined, undefined],
-        ["assistant_message", "Done."],
-      ]);
-      assert.deepEqual(rows(subagent!.childThreadId!), [
-        ["user_message", "Find X"],
-        ["dynamic_tool", "Read /repo/x.ts", undefined, { content: "x" }],
-        ["assistant_message", "Found X."],
-      ]);
-      assert.deepEqual(thread.currentProviderThread().contextUsage, {
-        usedTokens: 1200,
-        maxTokens: 100_000,
-      });
-      assert.deepEqual(harness.providerTurns()[0]?.turnTokenUsage, {
-        usageScope: "main_agent",
-        usageStatus: "complete",
-        hasSubagents: true,
-        inputTokens: 100,
-        outputTokens: 20,
-        cachedInputTokens: 40,
-      });
+const prompt = (id: string, content: string, data: Record<string, unknown> = {}) =>
+  withEventId(id, fakeSdkEvent("user.message", { messageId: id, content, ...data }));
+const reply = (turn: number) => [
+  withEventId(
+    `reply-${turn}`,
+    fakeSdkEvent("assistant.message", { messageId: `reply-${turn}`, content: `Answer ${turn}` }),
+  ),
+  withEventId(`end-${turn}`, fakeSdkEvent("assistant.turn_end")),
+];
+
+/** Four turns: a plain one, a steered one, a reply to a command's end, and one more message. */
+const STORED_HISTORY = [
+  withEventId("start", fakeSdkEvent("session.start")),
+  prompt(
+    "ask-1",
+    "<t3_code_instructions>\nold\n</t3_code_instructions>\n<user_request>\none\n</user_request>" +
+      "\n\n<runtime_info>\nold\n</runtime_info>",
+  ),
+  ...reply(1),
+  prompt("ask-2", "two"),
+  prompt("steer-2", "also this", { delivery: "steering" }),
+  prompt("late-steer-2", "and this", { delivery: "idle", clientTurnId: "t3-code-steer" }),
+  ...reply(2),
+  withEventId("build-ended", shellCompleted("build")),
+  ...reply(3),
+  prompt("ask-4", "four"),
+  ...reply(4),
+];
+
+/** The stored thread as the server opens it after an update. */
+const openStored = Effect.fnUntraced(function* () {
+  const { fake, adapter } = yield* makeCopilotFixture({ answer: "Done." });
+  fake.remember(STORED_SESSION, STORED_HISTORY);
+  const harness = yield* AdapterHarness.open(adapter, {
+    cwd: "/repo",
+    model: MODEL,
+    threadId: ThreadId.make("thread:stored"),
+    initialNativeThreadId: STORED_SESSION,
+    initialProviderItemIdentityVersion: 2,
+  });
+  const thread = yield* harness.ensureThread({ existingProviderThread: STORED_THREAD });
+  yield* thread.resume();
+  /** What rewinding to a turn, or forking at it, has Copilot cut and copy. */
+  const cuts = () => fake.calls.filter((call) => /^(create|fork|truncate):/.test(call));
+  return { fake, thread, cuts };
+});
+
+const rewindToStored = (providerTurn: OrchestrationV2ProviderTurn) =>
+  ({
+    type: "provider_turn",
+    checkpointId: CheckpointId.make("checkpoint:stored"),
+    appRunOrdinal: providerTurn.ordinal,
+    providerTurn,
+  }) as const;
+
+describe("GitHubCopilotAdapter threads stored by an earlier release", () => {
+  it.effect("go on in the same Copilot session and the same row", () =>
+    Effect.gen(function* () {
+      const { fake, thread, cuts } = yield* openStored();
+      const { messages } = yield* thread.readSnapshot();
+      assert.deepEqual(
+        messages.slice(0, 3).map(({ text }) => text),
+        ["one", "Answer 1", "two"],
+      );
+      const { terminal } = yield* thread.turn("five", { runOrdinal: 5 });
+      assert.strictEqual(terminal.status, "completed");
+      const { id, nativeThreadRef, nativeMetadata } = thread.currentProviderThread();
+      assert.deepEqual(
+        { id, nativeThreadRef, itemIdentityVersion: nativeMetadata?.itemIdentityVersion },
+        {
+          id: STORED_THREAD.id,
+          nativeThreadRef: STORED_THREAD.nativeThreadRef,
+          itemIdentityVersion: 2,
+        },
+      );
+      assert.deepEqual(cuts(), []);
+      assert.include(
+        fake.historyOf(STORED_SESSION).map(({ id }) => id),
+        "stored-session:message-1:user",
+      );
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect.each([
+    { turn: "named by its message", ordinal: 1, ref: "ask-1", cut: "ask-2" },
+    { turn: "that was steered", ordinal: 2, ref: "ask-2", cut: "ask-4" },
+    { turn: "named by its end", ordinal: 2, ref: "end-2", cut: "build-ended" },
+    { turn: "that answered a command's end", ordinal: 3, ref: "end-3", cut: "ask-4" },
+    { turn: "that is the last one", ordinal: 4, ref: "ask-4", cut: undefined },
+  ])("are forked and rewound at a turn $turn", ({ ordinal, ref, cut }) =>
+    Effect.gen(function* () {
+      const { fake, thread, cuts } = yield* openStored();
+      const target = storedTurn(ordinal, ref);
+      const last = storedTurn(4, "ask-4");
+      const forked = yield* thread.fork({
+        targetThreadId: FORK_THREAD_ID,
+        providerTurnId: target.id,
+        sourceProviderTurns: ordinal === 4 ? [target] : [target, last],
+      });
+      yield* thread.rollback(rewindToStored(target), [target, last]);
+      assert.deepEqual(cuts(), [
+        `fork:${STORED_SESSION}:${cut ?? ""}`,
+        ...(cut === undefined ? [] : [`truncate:${cut}`]),
+      ]);
+      const kept = STORED_HISTORY.slice(
+        0,
+        cut === undefined ? undefined : STORED_HISTORY.findIndex(({ id }) => id === cut),
+      );
+      assert.deepEqual(fake.historyOf(STORED_SESSION), kept);
+      assert.deepEqual(fake.historyOf(forked.nativeThreadRef?.nativeId ?? ""), kept);
+      assert.strictEqual(thread.currentProviderThread().id, STORED_THREAD.id);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("are not forked at a turn Copilot never named, and rewound into a new session", () =>
+    Effect.gen(function* () {
+      const { thread, cuts } = yield* openStored();
+      const unnamed = storedTurn(1, `${STORED_SESSION}:turn:1`, "weak");
+      const turns = [unnamed, storedTurn(4, "ask-4")];
+      const refused = yield* Effect.flip(
+        thread.fork({
+          targetThreadId: FORK_THREAD_ID,
+          providerTurnId: unnamed.id,
+          sourceProviderTurns: turns,
+        }),
+      );
+      assert.strictEqual(refused._tag, "ProviderAdapterForkThreadError");
+      yield* thread.rollback(rewindToStored(unnamed), turns);
+      assert.deepEqual(cuts(), ["create:copilot-session-1"]);
+      yield* thread.resume();
+      const { id, nativeThreadRef } = thread.currentProviderThread();
+      assert.deepEqual([id, nativeThreadRef?.nativeId], [STORED_THREAD.id, "copilot-session-1"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+});
+
+describe("GitHubCopilotAdapter requests", () => {
   // Copilot's managed policy, or leaving its sandbox, takes the answer from T3 Code: a person decides.
   it.effect.each([
     { runtimeMode: "approval-required", mayApprove: true, copilot: "manual", asks: true },
@@ -471,7 +504,12 @@ describe("GitHubCopilotAdapter thread contents", () => {
         let answer: string | undefined;
         const { fake, harness, thread } = yield* openCopilot({
           onSend: ({ messageId }, copilot) => {
-            const write = { kind: "write", toolCallId: "tool-1", fileName: "/repo/a.ts" };
+            const write = {
+              kind: "write",
+              toolCallId: "tool-1",
+              fileName: "/repo/a.ts",
+              diff: "+a = 1",
+            };
             void Promise.resolve(
               copilot.sessionConfig().permissions!.onRequest!(write as PermissionRequest, {
                 sessionId: "copilot-session-1",
