@@ -7,12 +7,16 @@ merge conflict in its files, and before porting something that touches it. Paths
 
 ## Carried changes
 
-- **MCP tools load on demand** (a setting, on by default; `settings.ts`, `copilotSdkRuntime.ts`).
+- **The provider has an adapter of its own** (`adapter.ts` on `session.ts`), like OpenCode, Muse, Pi
+  and Cursor. It used to pose as an ACP agent, which took 563 more lines in the adapter every ACP
+  provider shares; those files are upstream's again. Upstream's own Copilot entry in the ACP
+  registry is a separate way to run Copilot and is left alone.
+- **MCP tools load on demand** (a setting, on by default; `settings.ts`, `session.ts`).
   Preloading every tool definition from every MCP server can overflow the default context window;
   Copilot's own tool search defers them. T3 Code's `t3-code` server lists its own tools on demand,
   as upstream does for Copilot over ACP, so Copilot never defers that server. When Copilot still
   refuses a turn for its tool size, the error names the remedies.
-- **Threads load the user's Copilot config** (`enableConfigDiscovery` in `copilotSdkRuntime.ts`):
+- **Threads load the user's Copilot config** (`enableConfigDiscovery` in `session.ts`):
   personal and project skills, Copilot-home hooks and custom agents. The SDK leaves discovery off
   unless asked, so threads saw only built-in skills. The cost is a larger first request, growing
   with what the user has installed. Copilot extensions stay off: T3 Code can neither show nor
@@ -21,7 +25,7 @@ merge conflict in its files, and before porting something that touches it. Paths
   instead; keep ours, because explicit folders skip personal hooks and agents, and inline
   expansion changes how ordinary messages are sent.
 - **A project runs nothing until Copilot trusts its folder** (`trusts` and `openSession` in
-  `copilotSdkClient.ts`, the notice in `copilotSdkRuntime.ts`). Copilot leaves this check to the
+  `copilotSdkClient.ts`, the notice in `adapter.ts`). Copilot leaves this check to the
   app: a project's hooks ran on the first message and could approve tool calls in Supervised mode.
   Cut down from pull request 9 by io41, after how Pi does it. Turning off only the hooks is not
   enough: a project's agents start MCP servers, and the `lsp` tool starts whatever
@@ -38,8 +42,7 @@ merge conflict in its files, and before porting something that touches it. Paths
   Copilot reads `.claude/CLAUDE.md` and `.github/instructions/` too, and resolves imports from
   the importing file's folder.
 - **Skills in the composer's `$` menu, run as Copilot's own `/name`** (`checkGitHubCopilotSkills`
-  in `status.ts`, `copilotSkillCommandText` in `copilotSdkEvents.ts`, `sessionSkills` in
-  `adapter.ts`). Only a skill the thread's own Copilot session lists becomes a command, and never
+  in `status.ts`, `skillNames` and `skillCommandText` in `commands.ts`). Only a skill the thread's own Copilot session lists becomes a command, and never
   one sharing a name or alias with a Copilot command in any case, because Copilot would run the
   command. A failed skill read fails the scan, so the previous list stays instead of an empty one
   cached for five minutes.
@@ -47,13 +50,13 @@ merge conflict in its files, and before porting something that touches it. Paths
   commit messages, branch names and pull request text start no hooks, skills, MCP servers or
   memory, and a title skips instruction files. They call no tools; hooks ran twice per new thread,
   and a slow MCP server held up the title.
-- **A cost note on the Long context option** (`longContextCost` in `copilotSdkEvents.ts`) when
+- **A cost note on the Long context option** (`longContextCost` in `models.ts`) when
   Copilot's price past the default window is higher, so choosing Long is not a guess.
-- **Copilot's sandbox applies in threads** (`copilotSdkRuntime.ts`). Copilot leaves its saved
+- **Copilot's sandbox applies in threads** (`session.ts`). Copilot leaves its saved
   sandbox setting to the host, so threads ran unconfined. A thread's own `/sandbox … session`
   choice is kept per thread as well as per session, because rewinds, forks, `/clear` and failed
   loads start new sessions. It holds for one provider instance, not for the thread under another.
-- **Approvals** (`copilotSdkEvents.ts`, `copilotSdkRuntime.ts`). Cards show the exact command,
+- **Approvals** (`approvals.ts`). Cards show the exact command,
   address or MCP call, not the model's description. Auto runs Copilot's Assisted review and
   accepts only what it approved; it used to answer every request with yes, like Full access.
   Whether a person must answer is Copilot's call (`hostAutoApprovalAllowed`,
@@ -61,9 +64,10 @@ merge conflict in its files, and before porting something that touches it. Paths
   reports only the first, and there the review's own verdict decides. When policy refuses Assisted,
   "Always allow … this turn" is not offered: Copilot would keep that answer for the whole session.
   Decline lets the turn go on; Cancel stops the whole turn and closes every card. T3 Code answers
-  `/allow-all`, `/permissions`, `/plan`, `/fleet` and the schedule commands itself, because they
-  change permissions or start work T3 Code cannot follow.
-- **Copilot's events translated for the shared UI** (`copilotSdkEvents.ts`): live command output
+  `/allow-all`, `/permissions`, `/model`, `/plan`, `/fleet` and the schedule commands itself, because
+  they change what the thread is set to or start work T3 Code cannot follow.
+- **Copilot's events translated for the shared UI** (`adapter.ts`, `transcript.ts`, `toolItems.ts`,
+  `conversation.ts`): live command output
   (streamed to open rows and stored once at the end; storing on every line flooded the database),
   file diffs including renames and diffs Copilot cuts near 20 KB, MCP questions and links,
   compaction, rewind and fork cut-off points, usage and credit limits, todos per turn, Autopilot's
@@ -71,13 +75,13 @@ merge conflict in its files, and before porting something that touches it. Paths
 - **MCP servers sign in from the thread** (`mcpSignIn.ts`,
   `apps/web/src/components/chat/McpSignInAction.tsx`), and a server turned off in T3 Code does not
   start. The sign-in refuses a second redirect address and never goes through a proxy.
-- **A steer joins the running turn** (`copilotSdkRuntime.ts`): Copilot's immediate mode, as in
+- **A steer joins the running turn** (`adapter.ts`): Copilot's immediate mode, as in
   VS Code. It used to interrupt the turn, which killed the running tool. A follow-up sent before
   Copilot has the first message waits in the queue; sent as a steer, Copilot ran it first. One that
   arrives as Copilot goes idle is answered in a run of its own, so the turn stays open for it; ending
   the turn made T3 Code send it a second time.
-- **A turn ends while its commands run** (`closePrompt` and `showReactions` in
-  `copilotSdkRuntime.ts`). `session.idle` waits for every command, so a dev server kept a thread
+- **A turn ends while its commands run** (`endIfOnlyCommandsRun` and `speakUp` in
+  `adapter.ts`). `session.idle` waits for every command, so a dev server kept a thread
   running for good; `assistant.idle` marks the end of the answer. Copilot replies once more when a
   command ends. That reply is held until a turn shows it: a follow-up run, or the user's own turn
   when a message is already waiting. Copilot reads a message and a finished command together and
@@ -86,9 +90,9 @@ merge conflict in its files, and before porting something that touches it. Paths
   Autopilot end as before. A turn a reaction can follow is named by its last event, because a
   reaction has no user message to rewind to; one that showed a reaction first is named by its own
   message. Any rewind first ends what still runs, and is refused when that fails, because it
-  restores files (`prepareRollback` in the shared ACP adapter).
+  restores files.
 - **Stop, rewind and leaving a session end every command, and check that they did** (`stopCommands` in
-  `copilotSdkRuntime.ts`, `endCopilotShells` in `copilotSdkClient.ts`). On Windows Copilot ends only
+  `session.ts`, `endCopilotShells` in `copilotSdkClient.ts`). On Windows Copilot ends only
   the command's shell, foreground or background, so a dev server kept its port after Stop. Windows
   reuses process numbers, so start times decide which processes belong to that shell. Copilot's
   "cancelled" is not taken as proof: a command stays listed until it and what it started are gone,
@@ -97,7 +101,7 @@ merge conflict in its files, and before porting something that touches it. Paths
   thread leaves those running, because outliving the session is what they are for.
 - **`/autopilot` stays on until it is sent again**, as in Copilot. It is the only way into Autopilot
   from T3 Code, so it is not blocked like `/plan`; the reply says that it stays on.
-- **Fusion drafts are not shown** (`isProvisionalCopilotText` in `copilotSdkEvents.ts`). A Fusion
+- **Fusion drafts are not shown** (`isProvisional` in `conversation.ts`). A Fusion
   phase streams text Copilot may throw away; only what it commits to appears, as in VS Code. The
   tools of such a phase do appear, because they really run.
 - **Copilot's usage is shown in AI credits, with dollars beside them** (`usage.ts`, and in the web
@@ -108,13 +112,13 @@ merge conflict in its files, and before porting something that touches it. Paths
   (`apps/web/src/components/chat/steerPermissions.ts`). It waits in the composer or queue until the
   turn stops. An automatic restart was tried and dropped: Copilot refused it, and other providers
   could lose the running turn.
-- **Shared code we change.** These conflict with upstream releases most, and would suit upstream
-  for every ACP provider: `packages/effect-acp` (a request the agent withdraws),
-  `packages/provider-acp` (live output, Cancel, withdrawn requests and replies, MCP sign-in, lost
-  runtimes, empty compactions, follow-up runs the provider holds itself), `usageScanCache.ts` in `apps/server` (sessions scanned before
-  charges were read are read again), `ProviderTurnStartService` and `Orchestrator` in `apps/server` (a
-  session the provider rewound itself keeps its history instead of starting empty), and in the web
-  app, emptied task lists and the **Turn on** button beside a turned-off MCP server.
+- **Shared code we change.** These conflict with upstream releases most: `usageScanCache.ts` in
+  `apps/server` (sessions scanned before charges were read are read again),
+  `ProviderTurnStartService` and `Orchestrator` in `apps/server` (a session the provider rewound
+  itself keeps its history instead of starting empty), `CheckpointRollbackService` (says when a
+  rewind was refused because a command still runs), `canStopNativeSubagent` in `packages/contracts`
+  (a provider says for each subagent whether Stop reaches it), and in the web app, emptied task
+  lists and the **Turn on** button beside a turned-off MCP server.
 - **Settings names the exact build.** About shows the commit after the version
   (`apps/web/vite/forkBuild.ts`): the T3 Code version alone is the same for every build of the fork
   between two releases. The Copilot provider's page shows the bundled SDK beside the installed CLI
@@ -157,6 +161,10 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   - Escalate & Fix, Fusion feedback and parking a blocked Autopilot approval: experimental, and
     each needs UI or a suspend and resume T3 Code does not have.
 
+- Fixes for other ACP agents that went with the shared ACP changes, in `0237f47951`: live command
+  output, no empty row for a reply the agent takes back, and a stopped subagent shown as stopped.
+  Copilot no longer needs them.
+
 ## Sources reviewed
 
 - **sensslen/t3code** `feat/github-copilot-provider`: Reviewed through `b046fab1ef`.
@@ -186,7 +194,7 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   without a reply.
 - Forking a thread stops its running commands: both would share one Copilot process, and the
   original's reactions would go unseen.
-- When Copilot refuses a Flex attempt and starts over, the refused attempt's thoughts stay visible.
+- OpenAI models search the web inside the model's own reply, and the thread shows nothing of it.
 - Copilot High and Max (Fusion) are covered by tests with recorded event shapes only; no live run.
 - sensslen's provider changes some behaviour shared by all providers without tests (when a
   follow-up steers versus queues, and the status of ACP proposed plans) and turns on Copilot's MCP
