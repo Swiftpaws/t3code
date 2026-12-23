@@ -67,9 +67,11 @@ const TOOL_KINDS: ReadonlyMap<string, AcpSchema.ToolKind> = new Map<string, AcpS
   ["grep", "search"],
   ["list_bash", "execute"],
   ["list_powershell", "execute"],
+  ["local_shell", "execute"],
   ["powershell", "execute"],
   ["read_bash", "execute"],
   ["read_powershell", "execute"],
+  ["rg", "search"],
   ["stop_bash", "execute"],
   ["stop_powershell", "execute"],
   ["str_replace_editor", "edit"],
@@ -225,41 +227,46 @@ interface FileDiff {
 // The CLI may or may not repeat the leading `/` of a POSIX path after `a/`.
 const slashed = (path: string) => path.replaceAll("\\", "/").replace(/^\//, "");
 
+// Only `\n` ends a line of a diff. The `m` flag and `.` also stop at a lone `\r`, U+2028 and U+2029,
+// which a file can hold, and what follows one of those would be read as part of the diff's format.
+const DIFF_SECTIONS = /(?<=^|\n)(?=diff --git )/;
+const FIRST_HUNK = /(?<=^|\n)@@ /;
+
 /**
- * Reads Copilot's own diff format: one `diff --git` section per file, with `/`-separated paths, a
- * missing side written as `a/dev/null`, and at times a private line ahead of the hunks.
+ * Reads one file's section of Copilot's own diff format: it starts with `diff --git`, separates
+ * paths with `/`, writes a missing side as `a/dev/null`, and at times has a private line ahead of
+ * the hunks. A binary file has no sides, only the first line. Undefined for anything else.
  */
-function copilotFileDiffs(diff: string, paths: ReadonlyArray<string>): ReadonlyArray<FileDiff> {
+function copilotFileDiff(section: string, paths: ReadonlyArray<string>): FileDiff | undefined {
+  const firstHunk = section.search(FIRST_HUNK);
+  const header = firstHunk < 0 ? section : section.slice(0, firstHunk);
   const nativePath = (path: string) => paths.find((known) => slashed(known) === path) ?? path;
-  return diff.split(/^(?=diff --git )/m).flatMap((section) => {
-    const firstHunk = section.search(/^@@ /m);
-    const header = firstHunk < 0 ? section : section.slice(0, firstHunk);
-    const side = (pattern: RegExp) => {
-      const found = pattern.exec(header)?.[1];
-      const path = found === undefined ? undefined : slashed(found);
-      return path === undefined || path === "dev/null" ? undefined : nativePath(path);
-    };
-    const before = side(/^--- a\/(.*)$/m);
-    const after = side(/^\+\+\+ b\/(.*)$/m);
-    const path = after ?? before;
-    if (path === undefined) return [];
-    const hunks = firstHunk < 0 ? "" : section.slice(firstHunk);
-    return [
-      {
-        change:
-          before === undefined
-            ? { operation: "add", path }
-            : after === undefined
-              ? { operation: "delete", path }
-              : before === after
-                ? { operation: "modify", path }
-                : { operation: "move", path, oldPath: before },
-        movedFrom: before !== after && after !== undefined ? before : undefined,
-        // Blank lines pad the sections; a line of the file always carries its own prefix.
-        hunks: /^[+-]/m.test(hunks) ? hunks.replace(/\n+$/, "\n") : undefined,
-      },
-    ];
-  });
+  const side = (found: string | undefined) => {
+    const path = found === undefined ? undefined : slashed(found);
+    return path === undefined || path === "dev/null" ? undefined : nativePath(path);
+  };
+  const hasSides = /\n(?:--- a|\+\+\+ b)\//.test(header);
+  const named =
+    /^diff --git a\/([^\n]*) b\/(\1)(?=\n|$)/.exec(header) ??
+    /^diff --git a\/([^\n]*?) b\/([^\n]*)/.exec(header);
+  const before = side(hasSides ? /\n--- a\/([^\n]*)/.exec(header)?.[1] : named?.[1]);
+  const after = side(hasSides ? /\n\+\+\+ b\/([^\n]*)/.exec(header)?.[1] : named?.[2]);
+  const path = after ?? before;
+  if (path === undefined) return undefined;
+  const hunks = firstHunk < 0 ? "" : section.slice(firstHunk);
+  return {
+    change:
+      before === undefined || (!hasSides && /\nnew file mode /.test(header))
+        ? { operation: "add", path }
+        : after === undefined || (!hasSides && /\ndeleted file mode /.test(header))
+          ? { operation: "delete", path }
+          : before === after
+            ? { operation: "modify", path }
+            : { operation: "move", path, oldPath: before },
+    movedFrom: before !== after && after !== undefined ? before : undefined,
+    // Blank lines pad the sections; a line of the file always carries its own prefix.
+    hunks: /(?:^|\n)[+-]/.test(hunks) ? hunks.replace(/\n+$/, "\n") : undefined,
+  };
 }
 
 /** Copilot cuts a long diff anywhere, so later files are missing and the last hunk is broken. */
@@ -295,16 +302,19 @@ function copilotEditContent(
       patch: { format: "omitted", text: "" },
     }));
   }
-  return copilotFileDiffs(
-    detailedContent,
-    fileEdits.map(({ path }) => path),
-  ).map(({ change, movedFrom, hunks }) => {
+  const paths = fileEdits.map(({ path }) => path);
+  return detailedContent.split(DIFF_SECTIONS).flatMap((section) => {
+    const diff = copilotFileDiff(section, paths);
+    if (diff === undefined) return [];
+    const { change, movedFrom, hunks } = diff;
     const text = movedFrom === undefined ? hunks : movePatch(movedFrom, String(change.path), hunks);
-    return {
-      type: "diff",
-      changes: [change],
-      ...(text === undefined ? {} : { patch: { format: "git_patch", text } }),
-    };
+    return [
+      {
+        type: "diff",
+        changes: [change],
+        ...(text === undefined ? {} : { patch: { format: "git_patch", text } }),
+      },
+    ];
   });
 }
 
@@ -999,11 +1009,15 @@ function writeApproval(request: PermissionRequest): ApprovalPresentation {
   const paths = (request.fileEdits ?? []).flatMap(({ before, after }) =>
     [before?.path, after?.path].filter((path) => path !== undefined),
   );
-  const diffs = copilotFileDiffs(request.diff ?? "", paths);
-  if (diffs.length === 0) return {};
+  const sections = (request.diff ?? "").split(DIFF_SECTIONS).filter((text) => text.trim() !== "");
+  if (sections.length === 0) return {};
   return {
-    prompt: diffs
-      .map(({ change, hunks }) => {
+    prompt: sections
+      .map((section) => {
+        const diff = copilotFileDiff(section, paths);
+        // Whoever approves this has to see all of it, also what cannot be read as a diff.
+        if (diff === undefined) return shortened(section.trim());
+        const { change, hunks } = diff;
         const title =
           change.operation === "move" ? `${change.oldPath}\n→ ${change.path}` : change.path;
         const verb = change.operation === "delete" ? "Delete " : "";
