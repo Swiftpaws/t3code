@@ -19,6 +19,7 @@ import type {
   CopilotSdkSession,
   CopilotSdkTask,
 } from "./copilotSdkClient.ts";
+import { type CopilotFailure, isUsageLimit } from "./errors.ts";
 import {
   fakeSdkEvent,
   type FakeSdkClientOptions,
@@ -30,10 +31,8 @@ import {
   type CopilotInbound,
   type CopilotPermissionMode,
   type CopilotSession,
-  type CopilotSessionError,
   type CopilotSessionOptions,
   type CopilotSettings,
-  isUsageLimit,
   makeCopilotConnection,
 } from "./session.ts";
 
@@ -170,15 +169,18 @@ it.effect("says why Copilot did not start, and tries again on the next call", ()
     const fake = makeFakeSdkClient();
     const connection = yield* connect(fake, { client: { start: () => starts.shift()!() } });
 
-    assert.include((yield* Effect.flip(connection.models)).detail, "Update the GitHub Copilot CLI");
-    assert.include((yield* Effect.flip(connection.models)).detail, "Update T3 Code");
+    assert.include(
+      (yield* Effect.flip(connection.models)).message,
+      "Update the GitHub Copilot CLI",
+    );
+    assert.include((yield* Effect.flip(connection.models)).message, "Update T3 Code");
     const hanging = yield* connection.models.pipe(
       Effect.flip,
       Effect.forkChild({ startImmediately: true }),
     );
     yield* TestClock.adjust("60 seconds");
     assert.strictEqual(
-      (yield* Fiber.join(hanging)).detail,
+      (yield* Fiber.join(hanging)).message,
       "Copilot did not start within 60 seconds.",
     );
   }).pipe(Effect.scoped),
@@ -207,7 +209,7 @@ it.effect.each([
 type Message = (
   session: CopilotSession,
   stillWanted: () => boolean,
-) => Effect.Effect<unknown, CopilotSessionError>;
+) => Effect.Effect<unknown, CopilotFailure>;
 const messages = {
   send: (session, stillWanted) => session.send({ prompt: "go", images: [] }, stillWanted),
   steer: (session, stillWanted) => session.steer({ prompt: "go", images: [] }, stillWanted),
@@ -223,7 +225,7 @@ it.effect.each(messageKinds)("holds a %s back while Copilot is in allow-all", ([
 
     const failure = yield* Effect.flip(Effect.asVoid(deliver(session, yes)));
 
-    assert.include(failure.detail, "could not restore");
+    assert.include(failure.message, "could not restore");
     assert.deepEqual(fake.calls, []);
   }).pipe(Effect.scoped),
 );
@@ -354,7 +356,7 @@ it.effect("clears Always allow answers when a thread goes from Auto to Supervise
     const { fake, session } = yield* openSession({ session: { permissionMode: "assisted" } });
     fake.override.resetSessionApprovals = async () => ({ success: false });
     const failure = yield* Effect.flip(session.configure({ permissionMode: "manual" }));
-    assert.include(failure.detail, "could not clear");
+    assert.include(failure.message, "could not clear");
     delete fake.override.resetSessionApprovals;
     yield* session.configure({ permissionMode: "manual" });
     assert.deepEqual(fake.calls, ["reset-approvals", "permissions:manual"]);
@@ -368,7 +370,7 @@ it.effect("fails a model change Copilot did not make", () =>
     const change = (result: Partial<Awaited<ReturnType<CopilotSdkSession["switchModel"]>>>) => {
       fake.override.switchModel = async ({ modelId }) => ({ modelId, ...result });
       return Effect.flip(session.configure({ model: "model-b" })).pipe(
-        Effect.map(({ detail }) => detail),
+        Effect.map(({ message }) => message),
       );
     };
 
@@ -377,7 +379,7 @@ it.effect("fails a model change Copilot did not make", () =>
     assert.strictEqual(yield* change({ persistenceError: "Disk full." }), "Disk full.");
     assert.include(yield* change({ modelState: { modelId: "model-a" } }), "did not apply");
     const unlisted = yield* Effect.flip(session.configure({ model: "gone" }));
-    assert.include(unlisted.detail, `"gone"`);
+    assert.include(unlisted.message, `"gone"`);
   }).pipe(Effect.scoped),
 );
 
@@ -394,12 +396,12 @@ it.effect("says what to do about an error, for the model and settings in use", (
     yield* deferring.session.configure({ contextTier: "long_context" });
 
     assert.strictEqual(
-      preloading.session.explain(errorEvent(TOO_MUCH_CONTEXT)).detail,
+      preloading.session.explain(errorEvent(TOO_MUCH_CONTEXT)).message,
       `${TOO_MUCH_CONTEXT.message} To fix this, turn on "Load MCP tools on demand" in Settings > Providers > GitHub Copilot, or choose the Long context for this model, or remove MCP servers you do not use from Copilot's configuration.`,
     );
     // Copilot's wording can change; its code does not.
     assert.strictEqual(
-      deferring.session.explain(errorEvent({ errorCode: "static_context_blocked" })).detail,
+      deferring.session.explain(errorEvent({ errorCode: "static_context_blocked" })).message,
       "Failed. To fix this, remove MCP servers you do not use from Copilot's configuration.",
     );
     for (const [data, hint] of [
@@ -409,7 +411,7 @@ it.effect("says what to do about an error, for the model and settings in use", (
         "switch this thread to a Claude model",
       ],
     ] as const) {
-      assert.include(deferring.session.explain(errorEvent(data)).detail, hint);
+      assert.include(deferring.session.explain(errorEvent(data)).message, hint);
     }
   }).pipe(Effect.scoped),
 );
@@ -419,7 +421,8 @@ it.effect("tells a usage limit, a lost process and an ordinary error apart", () 
     const { fake, session } = yield* openSession();
     const kind = (data: Parameters<typeof errorEvent>[0]) => {
       const error = session.explain(errorEvent(data));
-      return error.sessionLost ? "lost" : isUsageLimit(error) ? "limit" : "error";
+      if (error._tag === "CopilotProcessLostError") return "lost";
+      return isUsageLimit(error) ? "limit" : "error";
     };
 
     assert.strictEqual(kind({ errorType: "quota" }), "limit");
@@ -436,13 +439,10 @@ it.effect("tells a usage limit, a lost process and an ordinary error apart", () 
 );
 
 it.effect.each([
-  ["Copilot has no session old.", { isMissing: true, sessionLost: false }],
-  ["Request failed: Session not found: old", { isMissing: true, sessionLost: false }],
-  ["Hook failed.", { isMissing: false, sessionLost: false }],
-  [
-    "session event delivery failed: session not found: old",
-    { isMissing: false, sessionLost: true },
-  ],
+  ["Copilot has no session old.", "CopilotSessionMissingError"],
+  ["Request failed: Session not found: old", "CopilotSessionMissingError"],
+  ["Hook failed.", "CopilotSessionError"],
+  ["session event delivery failed: session not found: old", "CopilotProcessLostError"],
 ] as const)("reads a resume that fails with %s", ([message, expected]) =>
   Effect.gen(function* () {
     const fake = makeFakeSdkClient({
@@ -452,7 +452,7 @@ it.effect.each([
     });
     const connection = yield* connect(fake);
     const failure = yield* Effect.flip(connection.resume("old", sessionOptions()));
-    assert.deepInclude({ ...failure }, expected);
+    assert.strictEqual(failure._tag, expected);
     assert.strictEqual(failure.message, message);
   }).pipe(Effect.scoped),
 );
@@ -464,7 +464,7 @@ it.effect("does not take an MCP server's lost session for Copilot's", () =>
       throw new Error("Session not found");
     };
     const call = session.mcp.callTool({ server: "docs", tool: "search", arguments: {} });
-    assert.isFalse((yield* Effect.flip(call)).isMissing);
+    assert.strictEqual((yield* Effect.flip(call))._tag, "CopilotSessionError");
   }).pipe(Effect.scoped),
 );
 
@@ -562,7 +562,7 @@ it.effect("closes a session it could not finish opening", () =>
 
     const failure = yield* Effect.flip(connection.open(sessionOptions()));
 
-    assert.include(failure.detail, "could not leave its saved Plan mode");
+    assert.include(failure.message, "could not leave its saved Plan mode");
     assert.strictEqual(disconnects, 1);
   }).pipe(Effect.scoped),
 );
@@ -718,8 +718,8 @@ it.effect("ends the reply and its commands before Copilot, and leaves detached o
     assert.deepEqual(ended, ["a".charCodeAt(0)]);
     assert.isUndefined(yield* Fiber.join(running));
     const late = yield* Effect.flip(session.history);
-    assert.isTrue(late.sessionLost);
-    assert.strictEqual(late.detail, "Copilot was closed.");
+    assert.strictEqual(late._tag, "CopilotProcessLostError");
+    assert.strictEqual(late.message, "Copilot was closed.");
     fake.emit(fakeSdkEvent("session.idle"), session.sessionId);
     assert.deepEqual(inbox, []);
   }).pipe(Effect.scoped),
@@ -761,7 +761,7 @@ it.effect("rewinds and forks to just after a turn, and only to one the session h
     assert.deepEqual(ids(yield* connection.history(forked)), ["u1", "a1"]);
     assert.strictEqual(yield* connection.fork("source", "u2"), "copilot-session-2");
     const missing = yield* Effect.flip(connection.fork("source", "gone"));
-    assert.strictEqual(missing._tag, "CopilotTurnMissing");
+    assert.strictEqual(missing._tag, "CopilotTurnMissingError");
     assert.deepEqual(fake.calls, ["fork:source:u2", "fork:source:"]);
 
     const session = yield* connection.resume("source", sessionOptions());
@@ -784,7 +784,7 @@ it.effect("tells a compaction with nothing to do from one that failed", () =>
     };
     assert.strictEqual(yield* session.compact, "nothing-to-compact");
     fake.override.compact = async () => ({ success: false });
-    assert.include((yield* Effect.flip(session.compact)).detail, "could not compact");
+    assert.include((yield* Effect.flip(session.compact)).message, "could not compact");
   }).pipe(Effect.scoped),
 );
 
@@ -793,7 +793,7 @@ it.effect("fails to stop an agent Copilot does not report as cancelled", () =>
     const { fake, session } = yield* openSession();
     yield* session.stopAgent("task-1");
     fake.override.cancelTask = async () => false;
-    assert.include((yield* Effect.flip(session.stopAgent("done"))).detail, "no running task");
+    assert.include((yield* Effect.flip(session.stopAgent("done"))).message, "no running task");
   }).pipe(Effect.scoped),
 );
 

@@ -195,6 +195,9 @@ it("reads the conversation back in the user's own words, without its agents", ()
       sent("one"),
       sent(`${instructions}two${runtime}`),
       sent(`${instructions}<user_request>\nthree\n</user_request>${runtime}`),
+      sent(
+        `<external_browser updated_at="now">page</external_browser>\n<external_a-b>c</external_a-b>\n\n${instructions}<user_request>\nfour\n</user_request>`,
+      ),
       sent("task", "child"),
       message("child", "Child", { parentToolCallId: "t" }),
       event("assistant.reasoning", { reasoningId: "r", content: "Hm" }),
@@ -205,6 +208,7 @@ it("reads the conversation back in the user's own words, without its agents", ()
       ["user", "one"],
       ["user", "two"],
       ["user", "three"],
+      ["user", "four"],
       ["thought", "Hm"],
       ["assistant", "Done."],
     ],

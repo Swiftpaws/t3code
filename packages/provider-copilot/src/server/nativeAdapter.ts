@@ -2,7 +2,6 @@ import type { SessionEvent } from "@microsoft/copilot-sdk";
 import {
   type MessageId,
   type ModelSelection,
-  type NodeId,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2PlanArtifact,
@@ -15,10 +14,7 @@ import {
   type OrchestrationV2TurnItem,
   type PlanId,
   type ProviderInstanceId,
-  type ProviderInteractionMode,
-  type ProviderThreadId,
   type ProviderTurnId,
-  type RunId,
   type RuntimeRequestId,
   type ThreadId,
   mcpServerVariableRecord,
@@ -45,19 +41,9 @@ import {
   type BackgroundWorkReport,
   backgroundWorkNotification,
 } from "@t3tools/provider-core/server/notification";
-import {
-  T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
-  T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
-  T3_CODE_ORCHESTRATION_INSTRUCTIONS,
-  t3AcpPromptWithInstructions,
-} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import {
-  buildRuntimeInstructions,
-  PULL_REQUEST_LINKING_INSTRUCTIONS,
-} from "@t3tools/provider-core/server/runtimeInstructions";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   makeSubagentChildThread,
@@ -71,7 +57,6 @@ import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import { getModelSelectionStringOptionValue, readCustomModelEntries } from "@t3tools/shared/model";
-import { looksLikeInterimNarration } from "@t3tools/shared/orchestrationV2Timeline";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
@@ -109,10 +94,8 @@ import {
   agentOf,
   historyMessages,
   makeAutopilotSummary,
-  makeReplyTracker,
   makeTodoScope,
   proposedPlan,
-  type ReplyTracker,
   todoSteps,
 } from "./conversation.ts";
 import {
@@ -122,7 +105,20 @@ import {
   makeCopilotSdkClient,
   type SdkMode,
 } from "./copilotSdkClient.ts";
+import {
+  type CopilotFailure,
+  type CopilotProcessLostError,
+  isCopilotFailure,
+  isUsageLimit,
+} from "./errors.ts";
 import { makeCopilotMcpSignIn } from "./nativeMcpSignIn.ts";
+import {
+  emptyMemory,
+  type PromptMemory,
+  sessionInstructions,
+  steerPrompt,
+  turnPrompt,
+} from "./prompt.ts";
 import { elicitationQuestions, type QuestionForm, userInputQuestion } from "./questions.ts";
 import {
   type CopilotCommand,
@@ -131,24 +127,30 @@ import {
   type CopilotMessage,
   type CopilotPermissionMode,
   type CopilotSession,
-  CopilotSessionError,
   type CopilotSessionOptions,
   type CopilotSettings,
   type CopilotTasks,
-  isUsageLimit,
   makeCopilotConnection,
 } from "./session.ts";
 import {
   type CopilotToolCall,
   copilotToolName,
-  copilotToolTurnItem,
-  endedToolCall,
-  interruptedToolCall,
   mcpAppDocument,
   searchedPath,
   startedToolCall,
   withLiveOutput,
 } from "./toolItems.ts";
+import {
+  itemBase,
+  makeNativeIds,
+  makeNode,
+  makeTranscript,
+  makeTranscriptWriter,
+  type Place,
+  strongRef,
+  type Transcript,
+  weakRef,
+} from "./transcript.ts";
 
 const driver = GITHUB_COPILOT_PROVIDER;
 
@@ -161,8 +163,6 @@ const STOP_TIMEOUT_MS = 10_000;
 const STOP_DELIVERY_WAIT = "2 seconds";
 const STEER_READ_WAIT = "2 seconds";
 const PING_INTERVAL = "10 seconds";
-const TEXT_INTERVAL = "50 millis";
-const SUBAGENT_TEXT_INTERVAL = "400 millis";
 const SUBAGENT_PROMPT_ORDINAL = 100;
 const MAX_RECOVERED_IMAGE_CHARACTERS = 32 * 1024 * 1024;
 
@@ -184,49 +184,6 @@ export interface GitHubCopilotAdapterOptions {
     "offer"
   >;
   readonly makeClient?: (environment: NodeJS.ProcessEnv) => CopilotSdkClient;
-}
-
-/** Whose rows these are: the turn's, or those of a subagent's own thread. */
-interface Place {
-  readonly threadId: ThreadId;
-  readonly runId: RunId | null;
-  readonly rootNodeId: NodeId;
-  readonly providerThreadId: ProviderThreadId;
-  readonly providerTurnId: ProviderTurnId | null;
-}
-
-interface TextRow {
-  readonly nativeId: string;
-  readonly kind: "assistant" | "reasoning";
-  readonly ordinal: number;
-  readonly startedAt: DateTime.Utc;
-  text: string;
-  /** What the row shows; undefined while it has none. */
-  shown: string | undefined;
-  status: "running" | "completed" | "cancelled";
-  isAnswer: boolean;
-}
-
-interface ToolRow {
-  call: CopilotToolCall;
-  readonly ordinal: number;
-  readonly startedAt: DateTime.Utc;
-  output?: unknown;
-  isFileSearched?: boolean;
-}
-
-interface Transcript {
-  readonly place: Place;
-  readonly isSubagent: boolean;
-  readonly textId: (kind: TextRow["kind"], segment: string) => string;
-  readonly toolId: (toolCallId: string) => string;
-  readonly reply: ReplyTracker;
-  readonly texts: Map<string, TextRow>;
-  readonly tools: Map<string, ToolRow>;
-  /** The replies since the last row of another kind. */
-  answers: Array<TextRow>;
-  nextOrdinal: number;
-  isFlushScheduled: boolean;
 }
 
 interface Subagent {
@@ -328,13 +285,6 @@ type TurnEnd =
   | { readonly status: "interrupted"; readonly reason?: string | undefined }
   | { readonly status: "failed"; readonly failure: OrchestrationV2ProviderFailure };
 
-/** What the model has been told in this session and still remembers. */
-interface Memory {
-  readonly notes: Map<string, string>;
-  interactionMode: ProviderInteractionMode | undefined;
-  runtimeInfo: string | undefined;
-}
-
 interface AppliedSettings {
   readonly model: string;
   readonly reasoningEffort: string | undefined;
@@ -364,7 +314,7 @@ interface OpenThread {
   skills: ReadonlySet<string>;
   applied: AppliedSettings | undefined;
   modeBeforePlan: SdkMode;
-  memory: Memory;
+  memory: PromptMemory;
   commands: ReadonlyArray<CopilotCommand>;
   /** Without it, one read of the tasks at the end of each turn is saved. */
   hasHadTasks: boolean;
@@ -390,15 +340,6 @@ interface OpenThread {
 interface HeldReply {
   readonly messageId: MessageId;
 }
-
-const strongRef = (nativeId: string) => ({ driver, nativeId, strength: "strong" as const });
-const weakRef = (nativeId: string) => ({ driver, nativeId, strength: "weak" as const });
-
-const emptyMemory = (): Memory => ({
-  notes: new Map(),
-  interactionMode: undefined,
-  runtimeInfo: undefined,
-});
 
 const permissionModeFor = ({ runtimeMode }: RuntimePolicy): CopilotPermissionMode =>
   runtimeMode === "auto" ? "assisted" : "manual";
@@ -437,11 +378,6 @@ const changedSettings = (
   };
 };
 
-const appNote = ({ key, text, updatedAt }: NonNullable<TurnInput["appContext"]>[number]) =>
-  updatedAt === undefined
-    ? `<external_${key}>${text}</external_${key}>`
-    : `<external_${key} updated_at="${updatedAt}">${text}</external_${key}>`;
-
 const RUNTIME_MODE_LABELS: Readonly<Record<RuntimePolicy["runtimeMode"], string>> = {
   auto: "Auto",
   "approval-required": "Supervised",
@@ -460,7 +396,6 @@ const isSubagentCall = (call: CopilotToolCall) => call.name === "task" && call.m
 const nonBlank = (value: unknown) =>
   Predicate.isString(value) && value.trim() !== "" ? value.trim() : undefined;
 
-const isCopilotSessionError = Schema.is(CopilotSessionError);
 const isProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 
 export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(function* (
@@ -476,15 +411,8 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
   const customModels = readCustomModelEntries(settings.customModels).map(({ slug }) => slug);
   yield* mcpSessions.recoversToolResultImages(instanceId);
 
-  // Two Copilot accounts can hold a session, a call or a message of the same id.
-  const scoped = (nativeId: string) =>
-    `provider-instance:${encodeURIComponent(instanceId)}:${nativeId}`;
-  const nodeIdOf = (nativeId: string) =>
-    idAllocator.derive.nodeFromProviderItem({ driver, nativeItemId: scoped(nativeId) });
-  const messageIdOf = (nativeId: string) =>
-    idAllocator.derive.messageFromProviderItem({ driver, nativeItemId: scoped(nativeId) });
-  const itemIdOf = (nativeId: string) =>
-    idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId: scoped(nativeId) });
+  const ids = makeNativeIds(idAllocator, instanceId);
+  const { itemIdOf, messageIdOf, nodeIdOf } = ids;
 
   const protocolError = (
     detail: string,
@@ -672,276 +600,15 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       yield* updateRow(thread, { pendingBackgroundTasks });
     });
 
-    // Rows
+    const emitNode = (...node: Parameters<typeof makeNode>) =>
+      emit({ type: "node.updated", driver, node: makeNode(...node) });
 
-    const emitNode = (
-      place: Place,
-      node: Pick<
-        OrchestrationV2ExecutionNode,
-        "id" | "kind" | "status" | "nativeItemRef" | "startedAt" | "completedAt"
-      > &
-        Partial<Pick<OrchestrationV2ExecutionNode, "countsForRun">>,
-    ) =>
-      emit({
-        type: "node.updated",
-        driver,
-        node: {
-          countsForRun: false,
-          ...node,
-          threadId: place.threadId,
-          runId: place.runId,
-          parentNodeId: place.rootNodeId,
-          rootNodeId: place.rootNodeId,
-          providerThreadId: place.providerThreadId,
-          providerTurnId: place.providerTurnId,
-          runtimeRequestId: null,
-          checkpointScopeId: null,
-        },
-      });
-
-    const itemBase = (
-      { threadId, runId, providerThreadId, providerTurnId }: Place,
-      item: Pick<
-        OrchestrationV2TurnItem,
-        "id" | "nodeId" | "nativeItemRef" | "ordinal" | "startedAt" | "completedAt" | "updatedAt"
-      >,
-    ) => ({ ...item, threadId, runId, providerThreadId, providerTurnId, parentItemId: null });
-
-    const makeTranscript = (
-      place: Place,
-      firstOrdinal: number,
-      ids: Pick<Transcript, "isSubagent" | "textId" | "toolId">,
-    ): Transcript => ({
-      ...ids,
-      place,
-      reply: makeReplyTracker(),
-      texts: new Map(),
-      tools: new Map(),
-      answers: [],
-      nextOrdinal: firstOrdinal,
-      isFlushScheduled: false,
+    const rows = makeTranscriptWriter({
+      ids,
+      emit,
+      later: (delay, work) => fork(Effect.delay(locked(work), delay)),
     });
-
-    const writeText = Effect.fnUntraced(function* (transcript: Transcript, row: TextRow) {
-      if (row.shown === undefined && row.text.trim() === "") return;
-      const { place, isSubagent } = transcript;
-      const now = yield* DateTime.now;
-      row.shown = row.text;
-      // A subagent's text may never be closed, so each write is a whole message.
-      const isStreaming = row.status === "running" && !isSubagent;
-      const status = isSubagent && row.status === "running" ? "completed" : row.status;
-      const nativeItemRef = weakRef(row.nativeId);
-      const nodeId = isSubagent ? place.rootNodeId : nodeIdOf(row.nativeId);
-      const { startedAt, text } = row;
-      const completedAt = isStreaming ? null : now;
-      if (!isSubagent) {
-        yield* emitNode(place, {
-          id: nodeId,
-          kind: row.kind === "assistant" ? "assistant_message" : "reasoning",
-          status,
-          nativeItemRef,
-          startedAt,
-          completedAt,
-        });
-      }
-      const item = {
-        ...itemBase(place, {
-          id: itemIdOf(row.nativeId),
-          nodeId,
-          nativeItemRef,
-          ordinal: row.ordinal,
-          startedAt,
-          completedAt,
-          updatedAt: now,
-        }),
-        status,
-        title: null,
-        text,
-        streaming: isStreaming,
-      };
-      if (row.kind === "reasoning") {
-        return yield* emit({
-          type: "turn_item.updated",
-          driver,
-          turnItem: { ...item, type: "reasoning" },
-        });
-      }
-      const messageId = messageIdOf(row.nativeId);
-      yield* emit({
-        type: "message.updated",
-        driver,
-        message: {
-          id: messageId,
-          threadId: place.threadId,
-          runId: place.runId,
-          nodeId,
-          role: "assistant",
-          text,
-          attachments: [],
-          streaming: isStreaming,
-          createdBy: "agent",
-          creationSource: "provider",
-          createdAt: startedAt,
-          updatedAt: now,
-        },
-      });
-      yield* emit({
-        type: "turn_item.updated",
-        driver,
-        turnItem: {
-          ...item,
-          type: "assistant_message",
-          messageId,
-          ...(row.isAnswer ? { phase: "final_answer" as const } : {}),
-        },
-      });
-    });
-
-    const flushTexts = (transcript: Transcript) =>
-      Effect.forEach(
-        [...transcript.texts.values()].filter(
-          ({ status, shown, text }) => status === "running" && shown !== text,
-        ),
-        (row) => writeText(transcript, row),
-        { discard: true },
-      );
-
-    const closeTexts = Effect.fnUntraced(function* (transcript: Transcript) {
-      for (const row of transcript.texts.values()) {
-        if (row.status !== "running") continue;
-        row.status = "completed";
-        if (!transcript.isSubagent || row.shown !== row.text) yield* writeText(transcript, row);
-      }
-    });
-
-    /** Text that comes after this row starts a new one below it. */
-    const startRow = Effect.fnUntraced(function* (transcript: Transcript) {
-      yield* closeTexts(transcript);
-      transcript.reply.split();
-      transcript.answers = [];
-      return transcript.nextOrdinal++;
-    });
-
-    const addText = Effect.fnUntraced(function* (
-      transcript: Transcript,
-      kind: TextRow["kind"],
-      segment: string,
-      delta: string,
-    ) {
-      let row = transcript.texts.get(segment);
-      if (row === undefined) {
-        row = {
-          nativeId: transcript.textId(kind, segment),
-          kind,
-          ordinal: transcript.nextOrdinal++,
-          startedAt: yield* DateTime.now,
-          text: "",
-          shown: undefined,
-          status: "running",
-          isAnswer: false,
-        };
-        transcript.texts.set(segment, row);
-        if (kind === "assistant") transcript.answers.push(row);
-      }
-      row.text += delta;
-      if (row.shown === undefined) return yield* writeText(transcript, row);
-      if (transcript.isFlushScheduled) return;
-      transcript.isFlushScheduled = true;
-      yield* fork(
-        Effect.sleep(transcript.isSubagent ? SUBAGENT_TEXT_INTERVAL : TEXT_INTERVAL).pipe(
-          Effect.andThen(
-            locked(
-              Effect.suspend(() => {
-                transcript.isFlushScheduled = false;
-                return flushTexts(transcript);
-              }),
-            ),
-          ),
-        ),
-      );
-    });
-
-    const showReply = Effect.fnUntraced(function* (transcript: Transcript, event: SessionEvent) {
-      for (const change of transcript.reply.observe(event)) {
-        switch (change.type) {
-          case "text":
-            if (!transcript.isSubagent || change.kind === "assistant") {
-              yield* addText(transcript, change.kind, change.segment, change.delta);
-            }
-            break;
-          case "withdraw":
-            for (const segment of change.segments) {
-              const row = transcript.texts.get(segment);
-              if (row === undefined) continue;
-              row.status = "cancelled";
-              row.text = "";
-              transcript.answers = transcript.answers.filter((answer) => answer !== row);
-              yield* writeText(transcript, row);
-            }
-            break;
-          case "close":
-            yield* closeTexts(transcript);
-        }
-      }
-    });
-
-    /**
-     * The last reply is the answer. Copilot can add to it without a tool call in between, as after
-     * a hook, and then the ones before it are answers too, unless they only announce the next step.
-     */
-    const markAnswers = Effect.fnUntraced(function* (transcript: Transcript) {
-      const answers = transcript.answers.filter(({ text }) => text.trim() !== "");
-      const lastLength = answers.at(-1)?.text.trim().length ?? 0;
-      for (const row of answers.slice(0, -1)) {
-        const text = row.text.trim();
-        const isNarration =
-          text.length < 180 && lastLength > text.length * 2 && looksLikeInterimNarration(text);
-        if (isNarration) continue;
-        row.isAnswer = true;
-        yield* writeText(transcript, row);
-      }
-    });
-
-    const writeTool = Effect.fnUntraced(function* (transcript: Transcript, row: ToolRow) {
-      const { place, isSubagent } = transcript;
-      const { call, startedAt } = row;
-      const now = yield* DateTime.now;
-      const nativeId = transcript.toolId(call.toolCallId);
-      const nodeId = isSubagent ? place.rootNodeId : nodeIdOf(nativeId);
-      const nativeItemRef = strongRef(call.toolCallId);
-      const completedAt = call.status === "running" ? null : now;
-      if (!isSubagent) {
-        yield* emitNode(place, {
-          id: nodeId,
-          kind: "tool_call",
-          status: call.status,
-          countsForRun: true,
-          nativeItemRef,
-          startedAt,
-          completedAt,
-        });
-      }
-      yield* emit({
-        type: "turn_item.updated",
-        driver,
-        turnItem: copilotToolTurnItem(
-          itemBase(place, {
-            id: itemIdOf(nativeId),
-            nodeId,
-            nativeItemRef,
-            ordinal: row.ordinal,
-            startedAt,
-            completedAt,
-            updatedAt: now,
-          }),
-          call,
-          {
-            ...(row.output === undefined ? {} : { output: row.output }),
-            ...(row.isFileSearched === undefined ? {} : { searchedFile: row.isFileSearched }),
-          },
-        ),
-      });
-    });
+    const { addText, closeTexts, flushTexts, markAnswers, showReply, startRow, startTool } = rows;
 
     /** T3's own tools keep their full result here, as Copilot can shorten or drop it. */
     const recoveredOutput = Effect.fnUntraced(function* (current: Turn, call: CopilotToolCall) {
@@ -987,86 +654,42 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         Effect.orElseSucceed(() => false),
       );
 
-    const startTool = Effect.fnUntraced(function* (transcript: Transcript, call: CopilotToolCall) {
-      if (transcript.tools.has(call.toolCallId)) return;
-      const row: ToolRow = {
-        ordinal: yield* startRow(transcript),
-        call,
-        startedAt: yield* DateTime.now,
-      };
-      transcript.tools.set(call.toolCallId, row);
-      yield* writeTool(transcript, row);
-    });
-
     const endTool = Effect.fnUntraced(function* (
       thread: OpenThread,
       transcript: Transcript,
       { data }: EventOf<"tool.execution_complete">,
     ) {
       if (thread.endedTools.has(data.toolCallId)) return;
-      const known = transcript.tools.get(data.toolCallId);
-      if (known !== undefined && known.call.status !== "running") return;
-      const row = known ?? {
-        ordinal: yield* startRow(transcript),
-        call: endedToolCall(undefined, data),
-        startedAt: yield* DateTime.now,
-      };
-      transcript.tools.set(data.toolCallId, row);
-      row.call = endedToolCall(known?.call, data);
-      if (turn !== undefined) row.output = yield* recoveredOutput(turn, row.call);
-      const target = searchedPath(row.call);
-      if (target !== undefined) row.isFileSearched = yield* isFile(target);
-      yield* writeTool(transcript, row);
+      yield* rows.endTool(
+        transcript,
+        data,
+        Effect.fnUntraced(function* (call) {
+          const target = searchedPath(call);
+          return {
+            output: turn === undefined ? undefined : yield* recoveredOutput(turn, call),
+            isFileSearched: target === undefined ? undefined : yield* isFile(target),
+          };
+        }),
+      );
     });
 
-    const endOpenTools = Effect.fnUntraced(function* (
+    const endOpenTools = (
       thread: OpenThread,
       transcript: Transcript,
       status: "completed" | "failed" | "interrupted",
-    ) {
-      for (const [toolCallId, row] of transcript.tools) {
-        thread.endedTools.add(toolCallId);
-        if (row.call.status !== "running") continue;
-        row.call = interruptedToolCall(row.call, status);
-        yield* writeTool(transcript, row);
-      }
-    });
+    ) => {
+      for (const toolCallId of transcript.tools.keys()) thread.endedTools.add(toolCallId);
+      return rows.endOpenTools(transcript, status);
+    };
 
-    const showNotice = Effect.fnUntraced(function* (
-      current: Turn,
-      notice: {
-        readonly level: "info" | "warning";
-        readonly title: string;
-        readonly description?: string;
-        readonly server?: string;
-      },
-    ) {
-      const { transcript } = current;
-      const { level, title, description, server } = notice;
-      const now = yield* DateTime.now;
-      const nativeId = `${current.nativeId}:notice:${++current.noticeCount}`;
-      yield* emit({
-        type: "turn_item.updated",
-        driver,
-        turnItem: {
-          ...itemBase(transcript.place, {
-            id: itemIdOf(nativeId),
-            nodeId: transcript.place.rootNodeId,
-            nativeItemRef: weakRef(nativeId),
-            ordinal: transcript.nextOrdinal++,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-          }),
-          type: "system_notice",
-          status: "completed",
-          level,
-          title,
-          message: description === undefined ? title : `${title}\n\n${description}`,
-          ...(server === undefined ? {} : { mcpSignIn: { server } }),
-        },
-      });
-    });
+    const showNotice = (current: Turn, notice: Parameters<typeof rows.writeNotice>[2]) =>
+      Effect.suspend(() =>
+        rows.writeNotice(
+          current.transcript,
+          `${current.nativeId}:notice:${++current.noticeCount}`,
+          notice,
+        ),
+      );
 
     const showPlan = Effect.fnUntraced(function* (current: Turn, markdown: string) {
       const { transcript, input: turnInput } = current;
@@ -1219,26 +842,14 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         subagent: record,
         ...(isLate ? { sessionScoped: true } : {}),
       });
-      yield* emit({
-        type: "node.updated",
-        driver,
-        node: {
-          id: transcript.place.rootNodeId,
-          threadId: transcript.place.threadId,
-          runId: null,
-          parentNodeId: null,
-          rootNodeId: transcript.place.rootNodeId,
-          kind: "root_turn",
-          status,
-          countsForRun: false,
-          providerThreadId: transcript.place.providerThreadId,
-          providerTurnId: null,
-          nativeItemRef,
-          runtimeRequestId: null,
-          checkpointScopeId: null,
-          startedAt,
-          completedAt,
-        },
+      yield* emitNode(transcript.place, {
+        id: transcript.place.rootNodeId,
+        kind: "root_turn",
+        parentNodeId: null,
+        status,
+        nativeItemRef,
+        startedAt,
+        completedAt,
       });
       yield* emit({
         type: "turn_item.updated",
@@ -1514,23 +1125,15 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           createdAt: now,
           resolvedAt: null,
         },
-        node: {
+        node: makeNode(place, {
           id: nodeId,
-          threadId: place.threadId,
-          runId: place.runId,
-          parentNodeId: place.rootNodeId,
-          rootNodeId: place.rootNodeId,
           kind: card.type === "approval" ? "approval_request" : "user_input_request",
           status: "waiting",
-          countsForRun: false,
-          providerThreadId: place.providerThreadId,
-          providerTurnId: place.providerTurnId,
           nativeItemRef,
           runtimeRequestId: requestId,
-          checkpointScopeId: null,
           startedAt: now,
           completedAt: null,
-        },
+        }),
         item:
           card.type === "approval"
             ? { ...base, type: "approval_request", ...card.approval }
@@ -1679,17 +1282,23 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
 
     // The end of a turn
 
-    const failureOf = (error: CopilotSessionError) =>
-      makeProviderFailure({
+    const failureOf = (error: CopilotFailure) => {
+      const { message, _tag } = error;
+      if (_tag !== "CopilotSessionError") {
+        const isLost = _tag === "CopilotProcessLostError";
+        return makeProviderFailure({
+          cause: error,
+          message,
+          class: isLost ? "transport_error" : "provider_error",
+        });
+      }
+      return makeProviderFailure({
         cause: error,
-        message: error.detail,
+        message,
         code: error.reported?.errorCode ?? error.reported?.errorType ?? null,
-        class: isUsageLimit(error)
-          ? "usage_limit"
-          : error.sessionLost
-            ? "transport_error"
-            : "provider_error",
+        class: isUsageLimit(error) ? "usage_limit" : "provider_error",
       });
+    };
 
     const failure = (message: string) => makeProviderFailure({ message, class: "provider_error" });
 
@@ -1920,14 +1529,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       updatedAt: now,
     });
 
-    const systemInstructions = (capabilities: ReadonlySet<string> | undefined) =>
-      [
-        ...(capabilities === undefined ? [] : [T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim()]),
-        ...(capabilities?.has("preview") ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
-        ...(capabilities?.has("device") ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS.trim()] : []),
-        PULL_REQUEST_LINKING_INSTRUCTIONS,
-      ].join("\n\n");
-
     const makeSessionOptions = Effect.fnUntraced(function* (
       threadId: ThreadId,
       policy: RuntimePolicy,
@@ -1951,7 +1552,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       return {
         cwd: policy.cwd ?? host.paths.cwd,
         extraRoots: policy.workspace?.extraRoots ?? [],
-        systemInstructions: systemInstructions(
+        systemInstructions: sessionInstructions(
           mcpSession === undefined ? undefined : (mcpSession.capabilities ?? new Set()),
         ),
         mcpServers: {
@@ -2074,8 +1675,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       }
       yield* locked(drop(thread));
     });
-
-    const isMissing = (error: unknown) => isCopilotSessionError(error) && error.isMissing;
 
     const openNative = Effect.fnUntraced(function* (
       threadId: ThreadId,
@@ -2214,62 +1813,25 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         resolveExtractedTextPath: host.resolveExtractedTextPath,
       });
 
-    /** The user's words, with a skill they named put the way Copilot runs it. */
-    const ownText = (thread: OpenThread, { message, inlineContextLength }: TurnInput) =>
-      skillCommandText(message.text, (name) => thread.skills.has(name), inlineContextLength);
-
-    const unsentNotes = (memory: Memory, notes: TurnInput["appContext"] = []) =>
-      notes.filter(({ key, text }) => memory.notes.get(key) !== text);
-
-    /** The message, and around it what the model has not been told or has forgotten. */
     const compose = Effect.fnUntraced(function* (
       thread: OpenThread,
       { input: turnInput, images }: Turn,
     ) {
-      const text = yield* withAttachmentPaths(ownText(thread, turnInput), turnInput.message);
-      // Copilot reads a command only at the very start.
-      if (text.trimStart().startsWith("/")) {
-        return { message: { prompt: text, images }, remember: () => undefined };
-      }
-      const { runtimePolicy, modelSelection, agentFeedback } = turnInput;
-      const { interactionMode } = runtimePolicy;
-      const hasT3Tools = (yield* mcpSessions.read(turnInput.threadId)) !== undefined;
-      const { memory } = thread;
-      const notes = unsentNotes(memory, turnInput.appContext);
-      const promptState = (mode: ProviderInteractionMode) => ({
-        interactionMode: mode,
-        hasT3Mcp: false,
-        hasDeviceTools: false,
-        hasBrowserTools: false,
-      });
-      const request = t3AcpPromptWithInstructions({
-        prompt: text,
-        state: promptState(interactionMode),
-        ...(memory.interactionMode === undefined
-          ? {}
-          : { previousState: promptState(memory.interactionMode) }),
-      });
-      const runtimeInfo = buildRuntimeInstructions({
-        harness: "GitHub Copilot",
-        agentFeedback: hasT3Tools ? (agentFeedback ?? "off") : "off",
-        model: modelSelection.model,
-        // The session's system prompt has it.
-        pullRequestLinking: false,
-        runtimePolicy,
-      });
-      const prompt = [
-        ...(notes.length === 0 ? [] : [notes.map(appNote).join("\n")]),
-        request,
-        ...(memory.runtimeInfo === runtimeInfo ? [] : [runtimeInfo]),
-      ].join("\n\n");
-      return {
-        message: { prompt, images },
-        remember: () => {
-          for (const note of notes) memory.notes.set(note.key, note.text);
-          memory.interactionMode = interactionMode;
-          memory.runtimeInfo = runtimeInfo;
-        },
-      };
+      const { message, inlineContextLength, threadId } = turnInput;
+      // A skill the user named is put the way Copilot runs it.
+      const ownText = skillCommandText(
+        message.text,
+        (name) => thread.skills.has(name),
+        inlineContextLength,
+      );
+      const text = yield* withAttachmentPaths(ownText, message);
+      const hasT3Tools = (yield* mcpSessions.read(threadId)) !== undefined;
+      const { prompt, remember } = turnPrompt(
+        text,
+        thread.memory,
+        hasT3Tools ? turnInput : { ...turnInput, agentFeedback: "off" },
+      );
+      return { message: { prompt, images }, remember };
     });
 
     const beginTurn = Effect.fnUntraced(function* (
@@ -2280,7 +1842,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       const { threadId, runId, rootNodeId, attemptId, providerTurnOrdinal, runOrdinal } = turnInput;
       const { sessionId } = thread.session;
       const nativeId = `${sessionId}:turn:${providerTurnOrdinal}`;
-      const id = idAllocator.derive.providerTurn({ driver, nativeTurnId: scoped(nativeId) });
+      const id = ids.turnIdOf(nativeId);
       const now = yield* DateTime.now;
       const row = thread.row ?? turnInput.providerThread;
       const current: Turn = {
@@ -2581,11 +2143,12 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     });
 
     const fail = (thread: OpenThread, current: Turn, cause: unknown): Effect.Effect<void> => {
-      if (isCopilotSessionError(cause) && cause.sessionLost) return lose(thread, cause);
+      const isKnown = isCopilotFailure(cause);
+      if (isKnown && cause._tag === "CopilotProcessLostError") return lose(thread, cause);
       thread.applied = undefined;
       return finish(thread, current, {
         status: "failed",
-        failure: isCopilotSessionError(cause)
+        failure: isKnown
           ? failureOf(cause)
           : makeProviderFailure({
               cause,
@@ -3132,7 +2695,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       }
       if (current.isInterrupted) return yield* Deferred.succeed(current.silenced, undefined);
       const error = thread.session.explain(data);
-      if (error.sessionLost) return yield* lose(thread, error);
+      if (error._tag === "CopilotProcessLostError") return yield* lose(thread, error);
       thread.commandsWake = true;
       yield* endReply(thread, current, { status: "failed", failure: failureOf(error) });
     });
@@ -3392,7 +2955,10 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     // Copilot's process
 
     /** Copilot is gone, with everything it ran. The next use starts it again. */
-    const lose = Effect.fnUntraced(function* (thread: OpenThread, reported?: CopilotSessionError) {
+    const lose = Effect.fnUntraced(function* (
+      thread: OpenThread,
+      reported?: CopilotProcessLostError,
+    ) {
       if (open !== thread) return;
       const current = turn;
       if (copilot?.connection === thread.connection) {
@@ -3413,7 +2979,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         failure: makeProviderFailure({
           ...(reported === undefined ? {} : { cause: reported }),
           message:
-            reported?.detail ?? "GitHub Copilot stopped unexpectedly. Send a message to continue.",
+            reported?.message ?? "GitHub Copilot stopped unexpectedly. Send a message to continue.",
           class: "transport_error",
         }),
       });
@@ -3470,7 +3036,10 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         });
       const thread = yield* load(threadId, providerThread, runtimePolicy).pipe(
         Effect.mapError((cause) =>
-          refuse(cause, isMissing(cause) ? { nativeSessionLost: true } : {}),
+          refuse(
+            cause,
+            cause._tag === "CopilotSessionMissingError" ? { nativeSessionLost: true } : {},
+          ),
         ),
       );
       // The server started this one, for a reply Copilot gave by itself.
@@ -3478,11 +3047,12 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       const images = yield* readImages(message.attachments);
       if (!isReport && held === undefined) {
         yield* applySettings(thread, turnInput).pipe(
-          Effect.tapError((cause) =>
-            cause.sessionLost ? locked(lose(thread, cause)) : Effect.void,
-          ),
+          Effect.tapErrorTag("CopilotProcessLostError", (cause) => locked(lose(thread, cause))),
           Effect.mapError((cause) =>
-            refuse(cause, cause.sessionLost ? {} : { refusedBeforePrompt: true }),
+            refuse(
+              cause,
+              cause._tag === "CopilotProcessLostError" ? {} : { refusedBeforePrompt: true },
+            ),
           ),
         );
       }
@@ -3535,13 +3105,10 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       if (needsOwnTurn || !canSteer()) return yield* declined;
       const images = yield* readImages(message.attachments);
       const text = yield* withAttachmentPaths(ownWords, message);
-      const notes = text.trimStart().startsWith("/") ? [] : unsentNotes(thread.memory, appContext);
-      const prompt = [...(notes.length === 0 ? [] : [notes.map(appNote).join("\n")]), text].join(
-        "\n\n",
-      );
+      const { prompt, notes } = steerPrompt(text, thread.memory, appContext);
       const steer: Steer = {
         messageId: message.messageId,
-        notes: new Map(notes.map((note) => [note.key, note.text])),
+        notes,
         read: yield* Deferred.make<boolean>(),
         isRead: false,
         isPending: false,
@@ -3694,7 +3261,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         });
       const stored = yield* load(threadId, providerThread, input.runtimePolicy).pipe(
         Effect.asSome,
-        Effect.catchIf(isMissing, () => Effect.succeedNone),
+        Effect.catchTags({ CopilotSessionMissingError: () => Effect.succeedNone }),
         Effect.mapError((cause) => rollbackError(cause)),
       );
       // It would go on changing the files that were just put back.
@@ -3771,7 +3338,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       // Copilot can have spoken up by itself since the last turn ended.
       const forked = yield* connection.fork(nativeId, anchor ?? undefined).pipe(
         Effect.catchTags({
-          CopilotTurnMissing: (missing) =>
+          CopilotTurnMissingError: (missing) =>
             isLast ? connection.fork(nativeId) : Effect.fail(missing),
         }),
         Effect.mapError(forkError),
@@ -3789,14 +3356,14 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     const withMcp = <A>(
       server: string,
       row: OrchestrationV2ProviderThread,
-      call: (mcp: CopilotSession["mcp"]) => Effect.Effect<A, CopilotSessionError>,
+      call: (mcp: CopilotSession["mcp"]) => Effect.Effect<A, CopilotFailure>,
     ) =>
       Effect.suspend(() => {
         const thread = sessionOf(row);
         return thread === undefined
           ? Effect.fail(protocolError(`Send a message in this thread to use ${server} again.`))
           : call(thread.session.mcp).pipe(
-              Effect.mapError((cause) => protocolError(cause.detail, { cause })),
+              Effect.mapError((cause) => protocolError(cause.message, { cause })),
             );
       });
 
@@ -3852,11 +3419,9 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       });
     // Opened ahead, so that a problem with Copilot shows at once.
     yield* openNative(input.threadId, input.runtimePolicy, input.initialNativeThreadId).pipe(
-      Effect.catchIf(
-        // Only the thread that wanted this session can say what to do without it.
-        (error) => input.initialNativeThreadId !== undefined && isMissing(error),
-        () => Effect.void,
-      ),
+      Effect.asVoid,
+      // Only the thread that wanted this session can say what to do without it.
+      Effect.catchTags({ CopilotSessionMissingError: () => Effect.void }),
       Effect.mapError(openingError),
     );
     yield* emit({ type: "provider_session.updated", driver, providerSession });
@@ -3954,7 +3519,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         if (thread === undefined) return yield* protocolError("This subagent no longer runs.");
         yield* thread.session
           .stopAgent(nativeTaskId)
-          .pipe(Effect.mapError((cause) => protocolError(cause.detail, { cause })));
+          .pipe(Effect.mapError((cause) => protocolError(cause.message, { cause })));
       }),
       respondToRuntimeRequest: Effect.fn("GitHubCopilotAdapter.respondToRuntimeRequest")(
         (response) => locked(respond(response)),

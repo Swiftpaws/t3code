@@ -12,7 +12,6 @@ import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { REFUSED } from "./approvals.ts";
@@ -30,6 +29,14 @@ import {
   type CopilotShellProcess,
   type SdkMode,
 } from "./copilotSdkClient.ts";
+import {
+  type CopilotFailure,
+  CopilotModelUnavailableError,
+  CopilotProcessLostError,
+  CopilotSessionError,
+  CopilotSessionMissingError,
+  CopilotTurnMissingError,
+} from "./errors.ts";
 import { contextTiers, isAutoModel, visibleAutoTiers } from "./models.ts";
 
 const REQUEST_LIMIT = Duration.seconds(60);
@@ -44,53 +51,6 @@ const STOP_CHECK_LIMIT = Duration.seconds(1);
 
 const NOTHING_TO_COMPACT = "Nothing to compact.";
 const AUTOPILOT_NOTICE = "It stays on in this thread until you send `/autopilot` again.";
-
-const ReportedFailure = Schema.Struct({
-  errorType: Schema.optionalKey(Schema.String),
-  errorCode: Schema.optionalKey(Schema.String),
-  statusCode: Schema.optionalKey(Schema.Number),
-});
-
-export class CopilotSessionError extends Schema.TaggedError<CopilotSessionError>()(
-  "CopilotSessionError",
-  {
-    /** What Copilot was asked to do, as a verb phrase. */
-    operation: Schema.String,
-    /** Ready to show, with what to do about it where Copilot's error allows that. */
-    detail: Schema.String,
-    /** Set when Copilot itself reported the failure, so its process is still usable. */
-    reported: Schema.optionalKey(ReportedFailure),
-    /** The process has to be replaced before anything works again. */
-    sessionLost: Schema.Boolean,
-    /** Copilot has no session of the id it was asked for. */
-    isMissing: Schema.Boolean,
-    cause: Schema.optionalKey(Schema.Defect()),
-  },
-) {
-  override get message(): string {
-    return this.detail;
-  }
-}
-
-export class CopilotTurnMissing extends Schema.TaggedError<CopilotTurnMissing>()(
-  "CopilotTurnMissing",
-  { sessionId: Schema.String, turnEventId: Schema.String },
-) {
-  override get message(): string {
-    return `Copilot session ${this.sessionId} has no turn ${this.turnEventId}.`;
-  }
-}
-
-/**
- * Copilot reports a used-up quota as `quota`, or as an ordinary `query` error with HTTP 402, and a
- * credit cap the user set as `session_limits`.
- */
-export const isUsageLimit = ({ reported }: CopilotSessionError) =>
-  reported?.errorType === "quota" ||
-  reported?.errorType === "rate_limit" ||
-  reported?.errorType === "session_limits" ||
-  reported?.statusCode === 402 ||
-  reported?.statusCode === 429;
 
 /** Everything Copilot says by itself, in its order. `answer` works once; later calls do nothing. */
 export type CopilotInbound =
@@ -176,7 +136,7 @@ export type CopilotCommandOutcome =
   /** Copilot has no such command, so the message is ordinary text. */
   | { readonly type: "unknown" };
 
-type Asked<A> = Effect.Effect<A, CopilotSessionError>;
+type Asked<A> = Effect.Effect<A, CopilotFailure>;
 
 export interface CopilotMcp {
   /** `undefined` when the session has no server of this name. */
@@ -236,14 +196,14 @@ export interface CopilotSession {
   /** Removes everything after this turn and returns what is left. */
   readonly rewindTo: (
     turnEventId: string,
-  ) => Effect.Effect<ReadonlyArray<SessionEvent>, CopilotSessionError | CopilotTurnMissing>;
+  ) => Effect.Effect<ReadonlyArray<SessionEvent>, CopilotFailure | CopilotTurnMissingError>;
   readonly todos: Asked<ReadonlyArray<CopilotSdkTodo>>;
   readonly commands: Asked<ReadonlyArray<CopilotSdkCommand>>;
   readonly mcp: CopilotMcp;
   /** The failure Copilot reports in a `session.error`, with what the user can do about it. */
   readonly explain: (
     data: Extract<SessionEvent, { readonly type: "session.error" }>["data"],
-  ) => CopilotSessionError;
+  ) => CopilotSessionError | CopilotProcessLostError;
   /** Stops nothing: a reply or command that still runs would go on unseen. */
   readonly disconnect: Effect.Effect<void>;
 }
@@ -259,7 +219,7 @@ export interface CopilotConnection {
   readonly fork: (
     sessionId: string,
     turnEventId?: string,
-  ) => Effect.Effect<string, CopilotSessionError | CopilotTurnMissing>;
+  ) => Effect.Effect<string, CopilotFailure | CopilotTurnMissingError>;
   readonly history: (sessionId: string) => Asked<ReadonlyArray<SessionEvent>>;
   readonly close: Effect.Effect<void>;
 }
@@ -428,14 +388,11 @@ const sessionConfig = (
 
 const isRunning = ({ status }: CopilotSdkTask) => status === "running" || status === "idle";
 
-const isNothingToCompact = ({ detail }: CopilotSessionError) =>
-  detail.endsWith(`failed with message: ${NOTHING_TO_COMPACT}`);
+const isNothingToCompact = ({ message }: CopilotFailure) =>
+  message.endsWith(`failed with message: ${NOTHING_TO_COMPACT}`);
 
-const failure = (
-  operation: string,
-  detail: string,
-  more: Partial<Pick<CopilotSessionError, "reported" | "sessionLost" | "isMissing" | "cause">> = {},
-) => new CopilotSessionError({ operation, detail, sessionLost: false, isMissing: false, ...more });
+/** What is kept of Copilot's own words. */
+const MAX_DETAIL = 2_000;
 
 /** The process cannot serve any session once it says one of these. */
 const LOST_SESSION_TEXTS = [
@@ -465,7 +422,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
   const threadId = yield* AgentScopeThreadId;
   const memoryKey = (id: string) => `${options.instanceId}:${id}`;
   const live = new Map<string, LiveSession>();
-  const closed = yield* Deferred.make<never, CopilotSessionError>();
+  const closed = yield* Deferred.make<never, CopilotProcessLostError>();
   let isClosing = false;
   let starting: Promise<void> | undefined;
   let catalog: CopilotSdkModelCatalog = { models: [] };
@@ -480,6 +437,12 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
   const isLost = (text: string) =>
     !client.connected() || LOST_SESSION_TEXTS.some((lost) => text.includes(lost));
 
+  const failure = (operation: string, text: string, cause?: unknown) => {
+    const detail = text.slice(0, MAX_DETAIL);
+    const fields = { operation, detail, ...(cause === undefined ? {} : { cause }) };
+    return isLost(text) ? new CopilotProcessLostError(fields) : new CopilotSessionError(fields);
+  };
+
   /** Only a call that names a session can find it missing: an MCP server has its own sessions. */
   const call = <A>(
     operation: string,
@@ -489,19 +452,24 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
     Effect.tryPromise({
       try: run,
       catch: (cause) => {
-        const detail = cause instanceof Error ? cause.message : String(cause);
-        const sessionLost = isLost(detail);
-        const isMissing =
-          namesSession && !sessionLost && /session not found|copilot has no session/i.test(detail);
-        return failure(operation, detail, { sessionLost, isMissing, cause });
+        const text = cause instanceof Error ? cause.message : String(cause);
+        const error = failure(operation, text, cause);
+        return namesSession &&
+          error._tag === "CopilotSessionError" &&
+          /session not found|copilot has no session/i.test(text)
+          ? new CopilotSessionMissingError({ operation, detail: error.detail, cause })
+          : error;
       },
     }).pipe(
       Effect.timeoutOrElse({
         duration: limit,
-        orElse: () => {
-          const detail = `Copilot did not ${operation} within ${Duration.toSeconds(limit)} seconds.`;
-          return Effect.fail(failure(operation, detail, { sessionLost: isLost(detail) }));
-        },
+        orElse: () =>
+          Effect.fail(
+            failure(
+              operation,
+              `Copilot did not ${operation} within ${Duration.toSeconds(limit)} seconds.`,
+            ),
+          ),
       }),
     );
 
@@ -636,10 +604,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
         if (settings.model !== undefined) {
           const modelId = settings.model;
           if (!catalog.models.some(({ id }) => id === modelId) && !customModels.includes(modelId)) {
-            return yield* failure(
-              "change the model",
-              `The agent did not accept the model "${modelId}". Choose another model for this provider, then retry.`,
-            );
+            return yield* new CopilotModelUnavailableError({ model: modelId });
           }
           yield* switchModel({ modelId });
         }
@@ -829,11 +794,11 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       );
       return `Copilot's sandbox is ${enabled ? "on" : "off"} in this thread.`;
     }).pipe(
-      Effect.mapError(({ operation, detail, sessionLost, cause }) =>
+      Effect.mapError((error) =>
         failure(
-          operation,
-          `Copilot saved the sandbox setting but could not apply it to this thread. ${detail}`,
-          { sessionLost, cause },
+          "apply the sandbox setting",
+          `Copilot saved the sandbox setting but could not apply it to this thread. ${error.message}`,
+          error,
         ),
       ),
     );
@@ -880,7 +845,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       name: string,
       input: string | undefined,
       stillWanted: () => boolean,
-    ): Effect.fn.Return<CopilotCommandOutcome | undefined, CopilotSessionError> {
+    ): Effect.fn.Return<CopilotCommandOutcome | undefined, CopilotFailure> {
       const owned = t3OwnedCommand(name);
       if (owned !== undefined) {
         if (!isWanted(stillWanted)) return undefined;
@@ -1121,7 +1086,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       rewindTo: Effect.fn("CopilotSession.rewindTo")(function* (turnEventId) {
         const events = yield* history;
         const boundary = turnBoundary(events, turnEventId);
-        if (!boundary.found) return yield* new CopilotTurnMissing({ sessionId, turnEventId });
+        if (!boundary.found) return yield* new CopilotTurnMissingError({ sessionId, turnEventId });
         const { nextEventId } = boundary;
         if (nextEventId === undefined) return events;
         yield* request("rewind the conversation", () => sdk.truncate(nextEventId));
@@ -1147,13 +1112,16 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       explain: (data) => {
         const { message, errorType, errorCode, statusCode } = data;
         const hint = hintFor(data);
-        return failure("answer", hint === undefined ? message : `${message} ${hint}`, {
+        const error = failure("answer", hint === undefined ? message : `${message} ${hint}`);
+        if (error._tag === "CopilotProcessLostError") return error;
+        return new CopilotSessionError({
+          operation: error.operation,
+          detail: error.detail,
           reported: {
             errorType,
             ...(errorCode === undefined ? {} : { errorCode }),
             ...(statusCode === undefined ? {} : { statusCode }),
           },
-          sessionLost: isLost(message),
         });
       },
       disconnect: Effect.suspend(() => {
@@ -1222,7 +1190,10 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       const hadCommands = yield* Effect.forEach(open, ({ endWork }) => endWork, {
         concurrency: "unbounded",
       });
-      yield* Deferred.fail(closed, failure("answer", "Copilot was closed.", { sessionLost: true }));
+      yield* Deferred.fail(
+        closed,
+        new CopilotProcessLostError({ operation: "answer", detail: "Copilot was closed." }),
+      );
       yield* call("close", () => client.stop(), {
         // Stop between turns ends here too, and the server's 15 seconds cover all of it.
         limit: hadCommands.includes(true) ? STOP_LIMIT : CLOSE_LIMIT,
@@ -1238,12 +1209,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
 
   const connection: CopilotConnection = {
     connected: client.connected,
-    ping: request("respond", () => client.ping(), { limit: PING_LIMIT }).pipe(
-      Effect.mapError(({ operation, detail, cause }) =>
-        failure(operation, detail, { sessionLost: true, cause }),
-      ),
-      Effect.asVoid,
-    ),
+    ping: request("respond", () => client.ping(), { limit: PING_LIMIT }).pipe(Effect.asVoid),
     models,
     open: Effect.fn("CopilotConnection.open")((sessionOptions) => openSession(sessionOptions)),
     resume: Effect.fn("CopilotConnection.resume")((sessionId, sessionOptions) =>
@@ -1254,7 +1220,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       let nextEventId: string | undefined;
       if (turnEventId !== undefined) {
         const boundary = turnBoundary(yield* history(sessionId), turnEventId);
-        if (!boundary.found) return yield* new CopilotTurnMissing({ sessionId, turnEventId });
+        if (!boundary.found) return yield* new CopilotTurnMissingError({ sessionId, turnEventId });
         nextEventId = boundary.nextEventId;
       }
       const forked = yield* request("copy the session", () => client.fork(sessionId, nextEventId), {

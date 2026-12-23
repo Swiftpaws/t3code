@@ -6,6 +6,7 @@ import {
   type ModelSelection,
   RunId,
 } from "@t3tools/contracts";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as Effect from "effect/Effect";
@@ -353,6 +354,8 @@ describe("GitHubCopilotAdapter settings", () => {
       assert.isTrue(
         refused._tag === "ProviderAdapterTurnStartError" && refused.refusedBeforePrompt,
       );
+      // Only an error T3 Code knows by name shows its own text.
+      assert.include(makeProviderFailure({ cause: refused }).message, "Choose another model");
       assert.lengthOf(fake.sent, 4);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );

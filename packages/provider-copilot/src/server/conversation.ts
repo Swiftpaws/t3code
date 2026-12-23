@@ -307,14 +307,20 @@ export function makeTodoScope(history: ReadonlyArray<SessionEvent> = [], since =
   return { observe, includes };
 }
 
+/** Notes on what the user has open, which T3 Code puts ahead of everything else. */
+const APP_NOTES = /^(?:<(external_[^\s>]+)(?: [^>]*)?>[\s\S]*?<\/\1>\s*)+/;
 const T3_INSTRUCTIONS = /^<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*/;
 const USER_REQUEST =
   /^(?:<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*)?<user_request>\r?\n([\s\S]*?)\r?\n<\/user_request>(?:\r?\n\r?\n<runtime_info>[\s\S]*)?$/;
 const RUNTIME_INFO = /\r?\n\r?\n<runtime_info>[\s\S]*$/;
 
 /** The user's own text out of a prompt in Copilot's history, where T3 Code wrapped it. */
-export const withoutT3Instructions = (prompt: string) =>
-  USER_REQUEST.exec(prompt)?.[1] ?? prompt.replace(T3_INSTRUCTIONS, "").replace(RUNTIME_INFO, "");
+export const withoutT3Instructions = (prompt: string) => {
+  const told = prompt.replace(APP_NOTES, "");
+  return (
+    USER_REQUEST.exec(told)?.[1] ?? told.replace(T3_INSTRUCTIONS, "").replace(RUNTIME_INFO, "")
+  );
+};
 
 /** The conversation as a snapshot shows it. History leaves out streaming deltas. */
 export const historyMessages = (history: ReadonlyArray<SessionEvent>) =>
