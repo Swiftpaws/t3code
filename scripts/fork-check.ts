@@ -191,9 +191,11 @@ function shareable(text: string, login: string | undefined) {
   const segments = String.raw`(?:[^\\/:*?"'<>|]*[\\/])*[^\s\\/:*?"'<>|,;)]*`;
   let shared = text
     .replaceAll(/\s+/g, " ")
+    // Its last folder is often a full name, which the pattern for paths would cut at the space.
+    .replaceAll(new RegExp(`${RegExp.escape(NodeOS.homedir())}(?![\\w-])`, "gi"), "C:/home")
     .replaceAll(/\b[a-z][a-z+.-]*:\/\/\S+/gi, "<link>")
     .replaceAll(/\S+@\S+\.\w+/g, "<email>")
-    .replaceAll(/\b(?:gh[a-z]|github_pat)_\w+/g, "<token>")
+    .replaceAll(/\b(?:gh[a-z]|github_pat)_\w+|\beyJ[\w.-]+|(?<=\bbearer )\S+/gi, "<token>")
     .replaceAll(new RegExp(String.raw`\b[a-z]:[\\/]${segments}`, "gi"), "<path>")
     .replaceAll(new RegExp(String.raw`\\\\${segments}`, "g"), "<path>")
     .replaceAll(new RegExp(String.raw`(?<![\w<>.)])[/~](?=[^\s/]+/)${segments}`, "g"), "<path>")
@@ -292,10 +294,11 @@ async function runPaidWorker(
           endWorker(child);
           child.once("exit", () => resolve(reason));
           timers.push(
-            setTimeout(
-              () => resolve(`${reason}, but its processes may still run`),
-              ENDING_GRACE_MS,
-            ),
+            setTimeout(() => {
+              child.unref();
+              if (child.connected) child.disconnect();
+              resolve(`${reason}, but its processes may still run`);
+            }, ENDING_GRACE_MS),
           );
         }, PAID_TIMEOUT_MS),
       );
@@ -349,6 +352,7 @@ async function runPaid(flags: ReadonlyArray<string>) {
       ({ key, models }) =>
         `${key}${models === undefined ? "" : ` (${models})`}: ${start === undefined ? "did not finish" : "not checked"}`,
     ),
+    ...(checks.length === 0 && start === undefined ? ["run: no check was started"] : []),
     ...(partial ? [] : ["app: not checked"]),
   ];
   if (problems.length === 0 && results.size === 0) problems.push("run: nothing was checked");

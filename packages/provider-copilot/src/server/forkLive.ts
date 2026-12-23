@@ -131,7 +131,7 @@ function readFlags() {
   if (values.paid !== true && (values.plan === true || values.only !== undefined)) {
     throw new Error("--plan and --only need --paid");
   }
-  if (values.binary === "") throw new Error("--binary needs a path");
+  if (values.binary?.trim() === "") throw new Error("--binary needs a path");
   const only = values.only?.split(",");
   const unknown = only?.filter((key) => !PAID_KEYS.some((known) => known === key)) ?? [];
   if (unknown.length > 0) {
@@ -539,6 +539,14 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
           replies.set(event.turnItem.id, event.turnItem.text.trim());
           if (input.name !== undefined) everShown.add(event.turnItem.text.trim());
         }
+        if (
+          input.name !== undefined &&
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === turn.runId &&
+          event.turnItem.type === "reasoning"
+        ) {
+          everShown.add(event.turnItem.text.trim());
+        }
         if (event.type === "turn.terminal" && event.runOrdinal === runOrdinal) {
           failure = event.failure?.message;
           return event.status;
@@ -551,7 +559,7 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
       toolCalls: toolItems.size,
       /** What the thread shows of Copilot's answer, one entry per message. */
       replies: [...replies.values()].filter((reply) => reply !== ""),
-      /** Every state a reply went through, also of one that was withdrawn again. */
+      /** Every state replies and thoughts went through, also of those withdrawn again. */
       everShown,
       failure,
       calls: calls.slice(callsBefore),
@@ -1172,21 +1180,18 @@ const paidResult = (
   };
 };
 
-const RELEASE_DATE = /^-(?:\d{6,8}|\d{4}-\d{2}-\d{2}|latest)$/;
-const plainModelId = (id: string) => id.toLowerCase().replaceAll(/[._]/g, "-");
+/** What a provider adds to a model's name, or leaves out, without meaning another model. */
+const RELEASE_SUFFIX = /^(?:-(?:\d{3,}|\d{4}-\d{2}-\d{2}|v\d+(?:-\d+)?|latest|preview))*$/;
+const plainModelId = (id: string) => id.toLowerCase().replaceAll(/[._:]/g, "-");
+const isSameModel = (a: string, b: string) => {
+  const [short, long] = [plainModelId(a), plainModelId(b)].toSorted((x, y) => x.length - y.length);
+  return long!.startsWith(short!) && RELEASE_SUFFIX.test(long!.slice(short!.length));
+};
 const familyOf = (id: string) => /^[a-z]+/i.exec(id)?.[0].toLowerCase();
 /** The listed model a provider's own name stands for, such as one with a release date added. */
-const listedModel = (name: string, ids: ReadonlyArray<string>) => {
-  const plain = plainModelId(name);
-  return (
-    ids.find((id) => plainModelId(id) === plain) ??
-    ids.find(
-      (id) =>
-        plain.startsWith(plainModelId(id)) &&
-        RELEASE_DATE.test(plain.slice(plainModelId(id).length)),
-    )
-  );
-};
+const listedModel = (name: string, ids: ReadonlyArray<string>) =>
+  ids.find((id) => plainModelId(id) === plainModelId(name)) ??
+  ids.find((id) => isSameModel(id, name));
 /** Undefined when every call went to the picked model, as far as Copilot names it. */
 function wrongAnswerer(
   calls: ReadonlyArray<ModelCall>,
@@ -1200,9 +1205,7 @@ function wrongAnswerer(
     const responder = listedModel(responseModel, ids);
     if (responder !== undefined) return responder === picked ? [] : [responder];
     // A provider may answer under a name of its own, but not under one of this family's others.
-    const isFamilyName = ids.some((id) => familyOf(id) === familyOf(responseModel));
-    const extendsPicked = plainModelId(responseModel).startsWith(plainModelId(picked));
-    return isFamilyName && !extendsPicked ? [responseModel] : [];
+    return ids.some((id) => familyOf(id) === familyOf(responseModel)) ? [responseModel] : [];
   });
   return others.length === 0
     ? undefined
@@ -1385,6 +1388,7 @@ const checkFreeTitle = Effect.fn("forkLive.checkFreeTitle")(function* (fallback:
 
 /** The one command the reaction check asks for, however the model spaces or quotes it. */
 const isWantedCommand = (request: string) =>
+  request.includes('"kind":"execute"') &&
   request.replaceAll(/\s/g, "").includes("setTimeout(()=>{},20000)");
 
 /**
@@ -1398,6 +1402,8 @@ const checkModelAfterReaction = Effect.fn("forkLive.checkModelAfterReaction")(fu
 ) {
   // Read from Copilot's own events: the runtime holds a reaction back until it is followed.
   const reacting = yield* Deferred.make<void>();
+  let answers = 0;
+  let offered = false;
   let phase: "command" | "ended" | "reacting" | "over" = "command";
   const { runtime, calls, selectedModel, changePostponed } = yield* openRuntime(
     makeScratchRepository(),
@@ -1414,6 +1420,8 @@ const checkModelAfterReaction = Effect.fn("forkLive.checkModelAfterReaction")(fu
           Deferred.doneUnsafe(reacting, Exit.void);
         } else if (event.type === "session.idle" && phase === "reacting") {
           phase = "over";
+        } else if (event.type === "assistant.message" && event.data.content.trim() !== "") {
+          answers++;
         }
       },
     },
@@ -1424,7 +1432,10 @@ const checkModelAfterReaction = Effect.fn("forkLive.checkModelAfterReaction")(fu
       Effect.sync(() => {
         leftRunning ||= commands.length > 0;
       }),
-    offerContinuation: () => Effect.void,
+    offerContinuation: () =>
+      Effect.sync(() => {
+        offered = true;
+      }),
   });
   yield* runtime.start();
   yield* runtime.setModel(from.id);
@@ -1448,7 +1459,7 @@ const checkModelAfterReaction = Effect.fn("forkLive.checkModelAfterReaction")(fu
       `expected ${from.id} to react to the finished command, but it did not`,
     ]);
   }
-  const callsBeforeReaction = calls.length;
+  const answersBefore = answers;
   const following = yield* runtime.copilotSdk.followReaction.pipe(
     Effect.timeoutOption(TURN_TIMEOUT),
     Effect.forkChild,
@@ -1461,9 +1472,10 @@ const checkModelAfterReaction = Effect.fn("forkLive.checkModelAfterReaction")(fu
       ? `changing to ${to.id} during the follow-up failed: ${reasonOf(change.cause)}`
       : undefined;
   const followUp = ended(yield* Fiber.join(following));
-  const answeredCommand = calls.length > callsBeforeReaction;
+  const answeredCommand = answers > answersBefore;
   if (Exit.isFailure(change)) yield* runtime.setModel(to.id);
   const before = calls.length;
+  const answersToCommand = answers;
   const next = ended(yield* ask(OK_PROMPT));
   const selected = yield* selectedModel;
   return paidResult(
@@ -1473,6 +1485,8 @@ const checkModelAfterReaction = Effect.fn("forkLive.checkModelAfterReaction")(fu
       followUp === "end_turn"
         ? undefined
         : `${from.id}: the follow-up to the finished command ended ${followUp}`,
+      offered ? undefined : `${from.id}: T3 Code was not told of the follow-up`,
+      answers > answersToCommand ? undefined : `${to.id}: the next message got no reply`,
       answeredCommand
         ? undefined
         : `${from.id}: the follow-up to the finished command brought no answer`,
@@ -1487,6 +1501,7 @@ const checkModelAfterReaction = Effect.fn("forkLive.checkModelAfterReaction")(fu
 /** The thread shows each text Copilot kept once, and none of what a phase drafted. */
 const checkFusion = Effect.fn("forkLive.checkFusion")(function* (tierId: string) {
   const drafts = new Map<string, string>();
+  const keptThoughts = new Map<string, string>();
   const [turn] = yield* runTurnsInMode({
     cwd: makeScratchRepository(),
     runtimeMode: "approval-required",
@@ -1494,12 +1509,17 @@ const checkFusion = Effect.fn("forkLive.checkFusion")(function* (tierId: string)
     prompts: [{ text: FUSION_PROMPT, selection: select(MODEL.model, { auto_tier: tierId }) }],
     turnTimeout: PAID_LIMIT,
     observe: (event) => {
-      if (!isProvisionalCopilotText(event)) return;
-      if (event.type === "assistant.message_delta") {
-        const { messageId, deltaContent } = event.data;
-        drafts.set(messageId, (drafts.get(messageId) ?? "") + deltaContent);
-      } else if (event.type === "assistant.message") {
-        drafts.set(event.data.messageId, event.data.content);
+      if (event.agentId !== undefined) return;
+      const texts = isProvisionalCopilotText(event) ? drafts : keptThoughts;
+      const add = (id: string, text: string) => texts.set(id, (texts.get(id) ?? "") + text);
+      if (event.type === "assistant.reasoning_delta") {
+        add(event.data.reasoningId, event.data.deltaContent);
+      } else if (event.type === "assistant.reasoning") {
+        texts.set(event.data.reasoningId, event.data.content);
+      } else if (texts === drafts && event.type === "assistant.message_delta") {
+        add(event.data.messageId, event.data.deltaContent);
+      } else if (texts === drafts && event.type === "assistant.message") {
+        texts.set(event.data.messageId, event.data.content);
       }
     },
   });
@@ -1517,7 +1537,10 @@ const checkFusion = Effect.fn("forkLive.checkFusion")(function* (tierId: string)
   const isPartOf = (texts: Iterable<string>, state: string) =>
     [...texts].some((text) => text.trim().startsWith(state));
   const draftSeen = [...turn.everShown].some(
-    (state) => state !== "" && isPartOf(drafts.values(), state) && !isPartOf(kept, state),
+    (state) =>
+      state !== "" &&
+      isPartOf(drafts.values(), state) &&
+      !isPartOf([...kept, ...keptThoughts.values()], state),
   );
   return paidResult(
     [
@@ -1686,6 +1709,7 @@ const readCatalog = Effect.fn("forkLive.readCatalog")(function* () {
       const pricing: Pricing = {
         inCredits:
           user?.copilotUser?.token_based_billing ??
+          user?.copilotUser?.quota_snapshots?.premium_interactions?.token_based_billing ??
           !catalog.models.some((model) => model.billing?.multiplier !== undefined),
         inNanoCredits: new Set(
           units.flatMap(({ modelId, unit }) => (unit === "nano_aiu" ? [modelId] : [])),
