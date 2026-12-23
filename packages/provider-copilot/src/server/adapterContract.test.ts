@@ -26,6 +26,7 @@ import {
   type CopilotFixtureOptions,
   FORK_THREAD_ID,
   INSTANCE_ID,
+  IS_BRIDGE,
   makeCopilotFixture,
   MODEL,
   openCopilot,
@@ -146,6 +147,8 @@ const openThread = Effect.fnUntraced(function* (
   return { ...opened, turnOf, rewindTo, since };
 });
 
+const isPrompt = ({ type }: { readonly type: string }) => type === "user.message";
+
 const lastSent = (calls: ReadonlyArray<string>) =>
   calls.findLast((call) => call.startsWith("send:")) ?? "";
 
@@ -248,6 +251,63 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
       );
       yield* thread.turn("again");
       assert.include(lastSent(fake.calls), "<runtime_info>");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("starts a new session where Copilot no longer has the old one", () =>
+    Effect.gen(function* () {
+      const { fake, thread, turnOf, rewindTo } = yield* openThread();
+      yield* thread.turn("one");
+      yield* thread.turn("two");
+      fake.disconnect();
+      fake.forget("copilot-session-1");
+      yield* rewindTo(turnOf(1));
+      const { nativeThreadRef } = thread.currentProviderThread();
+      assert.strictEqual(nativeThreadRef?.nativeId, "copilot-session-2");
+      assert.strictEqual((yield* thread.turn("again")).terminal.status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.skipIf(IS_BRIDGE)("keeps the message of a turn that failed", () =>
+    Effect.gen(function* () {
+      const { fake, thread, begin, say, turnOf, rewindTo } = yield* openThread({});
+      const first = yield* begin("start the server");
+      fake.runShells("server");
+      say("Started.");
+      yield* first.awaitTerminal();
+      const failed = yield* begin("and now?");
+      fake.emit(fakeSdkEvent("session.error", { errorType: "query", message: "No model" }));
+      yield* failed.awaitTerminal();
+      const compaction = fake.hold("compact");
+      const compacted = yield* thread.compact();
+      yield* Effect.promise(() => compaction.entered);
+      fake.override.compact = async () => ({ success: false });
+      compaction.release();
+      yield* compacted.awaitTerminal();
+
+      for (const ordinal of [3, 2]) {
+        yield* rewindTo(turnOf(ordinal));
+        const messages = fake.historyOf("copilot-session-1").filter(isPrompt);
+        assert.lengthOf(messages, 2);
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.skipIf(IS_BRIDGE)("forks the last turn without what Copilot said by itself", () =>
+    Effect.gen(function* () {
+      const { fake, thread, begin, say, turnOf } = yield* openThread({});
+      const turn = yield* begin("build it");
+      fake.runShells("build");
+      say("Started.");
+      yield* turn.awaitTerminal();
+      fake.runShells();
+      fake.emit(withEventId("build-ended", shellCompleted("build")));
+      say("Built.");
+      yield* settle;
+      yield* thread.fork({ targetThreadId: FORK_THREAD_ID, providerTurnId: turnOf(1).id });
+      const copied = fake.historyOf("copilot-session-2").map(({ id }) => id);
+      assert.include(copied, "end:Started.");
+      assert.notInclude(copied, "end:Built.");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -382,8 +442,8 @@ const STORED_HISTORY = [
   ...reply(4),
 ];
 
-/** The stored thread as the server opens it after an update. */
-const openStored = Effect.fnUntraced(function* () {
+/** The stored session as the server opens it, before it says for which thread. */
+const openStoredSession = Effect.fnUntraced(function* () {
   const { fake, adapter } = yield* makeCopilotFixture({ answer: "Done." });
   fake.remember(STORED_SESSION, STORED_HISTORY);
   const harness = yield* AdapterHarness.open(adapter, {
@@ -393,10 +453,16 @@ const openStored = Effect.fnUntraced(function* () {
     initialNativeThreadId: STORED_SESSION,
     initialProviderItemIdentityVersion: 2,
   });
-  const thread = yield* harness.ensureThread({ existingProviderThread: STORED_THREAD });
-  yield* thread.resume();
   /** What rewinding to a turn, or forking at it, has Copilot cut and copy. */
   const cuts = () => fake.calls.filter((call) => /^(create|fork|truncate):/.test(call));
+  return { fake, harness, cuts };
+});
+
+/** The stored thread as the server opens it after an update. */
+const openStored = Effect.fnUntraced(function* () {
+  const { fake, harness, cuts } = yield* openStoredSession();
+  const thread = yield* harness.ensureThread({ existingProviderThread: STORED_THREAD });
+  yield* thread.resume();
   return { fake, thread, cuts };
 });
 
@@ -433,6 +499,19 @@ describe("GitHubCopilotAdapter threads stored by an earlier release", () => {
         fake.historyOf(STORED_SESSION).map(({ id }) => id),
         "stored-session:message-1:user",
       );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("get a new Copilot session in the same row when the server asks for one", () =>
+    Effect.gen(function* () {
+      const { harness, cuts } = yield* openStoredSession();
+      const thread = yield* harness.ensureThread({
+        existingProviderThread: { ...STORED_THREAD, nativeThreadRef: null },
+        forceNewNativeThread: true,
+      });
+      const { id, nativeThreadRef } = thread.currentProviderThread();
+      assert.deepEqual([id, nativeThreadRef?.nativeId], [STORED_THREAD.id, "copilot-session-1"]);
+      assert.deepEqual(cuts(), ["create:copilot-session-1"]);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

@@ -521,6 +521,47 @@ describe("GitHubCopilotAdapter steering", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect.skipIf(IS_BRIDGE)("keeps its answer when another one follows it", () =>
+    Effect.gen(function* () {
+      const { fake, harness, begin, say } = yield* openCopilot();
+      const turn = yield* begin("go");
+      yield* turn.steer("first").pipe(Effect.forkChild);
+      const first = yield* fake.message(2);
+      say("Done.", { idle: true });
+      yield* settle;
+      yield* TestClock.adjust("1 second");
+      fake.read(first.messageId, "steering");
+      yield* settle;
+      yield* turn.steer("second").pipe(Effect.forkChild);
+      const second = yield* fake.message(3);
+      yield* settle;
+      // The wait for the first one ends here, which says nothing about the second.
+      yield* TestClock.adjust("5 seconds");
+      yield* settle;
+      assert.deepEqual(harness.terminals(), []);
+      fake.read(second.messageId, "steering");
+      say("Both.", { idle: true });
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+      assert.strictEqual(harness.assistantText(turn), "Done.\nBoth.");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.skipIf(IS_BRIDGE)("does not keep the turn open for a command when it is unread", () =>
+    Effect.gen(function* () {
+      const { fake, harness, begin, say } = yield* openCopilot();
+      const turn = yield* begin("start the server");
+      fake.runShells("server");
+      yield* turn.steer("also this").pipe(Effect.exit, Effect.forkChild);
+      yield* fake.message(2);
+      yield* settle;
+      say("Started.");
+      yield* settle;
+      assert.deepEqual(harness.terminals(), []);
+      yield* TestClock.adjust("3 seconds");
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   // The server queues a declined message, so Copilot must not have it as well.
   it.effect("is declined before Copilot has the prompt, and once its answer is complete", () =>
     Effect.gen(function* () {

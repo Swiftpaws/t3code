@@ -521,6 +521,55 @@ describe("GitHubCopilotAdapter Stop", () => {
     );
   }
 
+  describe.skipIf(IS_BRIDGE)("while Copilot does not answer", () => {
+    it.effect.each([
+      { name: "the message", text: "go", held: "send" },
+      { name: "a slash command", text: "/grilling", held: "invokeCommand" },
+      { name: "a compaction", text: "/compact", held: "compact" },
+    ] as const)("ends the turn, and takes the next one in a new process: $name", ({ text, held }) =>
+      Effect.gen(function* () {
+        const { fake, harness, thread, begin, say } = yield* openCopilot({ onAbort: stopsAtOnce });
+        const answer = fake.hold(held);
+        const turn = yield* thread.startTurn(text);
+        yield* Effect.promise(() => answer.entered);
+        const stop = yield* turn.interrupt(USER_STOP).pipe(Effect.forkChild);
+        yield* settle;
+        yield* TestClock.adjust("1 second").pipe(
+          Effect.andThen(settle),
+          Effect.repeat({ times: 8 }),
+        );
+        yield* Fiber.join(stop);
+        assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
+
+        const sent = fake.sent.length;
+        const next = yield* begin("next");
+        assert.strictEqual(fake.starts(), 2);
+        // Copilot gets round to it at last.
+        answer.release();
+        yield* settle;
+        assert.isAtLeast(fake.sent.length, sent + 1);
+        say("Next.", { idle: true });
+        assert.strictEqual((yield* next.awaitTerminal()).status, "completed");
+        assert.strictEqual(harness.assistantText(next), "Next.");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+  });
+
+  it.effect.skipIf(IS_BRIDGE)("ends a turn whose reply had already stopped", () =>
+    Effect.gen(function* () {
+      const { fake, begin } = yield* openCopilot();
+      const turn = yield* begin("go");
+      // Copilot stopped by itself, and has nothing to add when it is told to.
+      stopsAtOnce(fake);
+      yield* settle;
+      const stop = yield* turn.interrupt(USER_STOP).pipe(Effect.forkChild);
+      yield* settle;
+      yield* TestClock.adjust("1 second");
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
+      yield* Fiber.join(stop);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("does not send a message stopped while it was prepared", () =>
     Effect.gen(function* () {
       const { fake, harness, thread, begin, say } = yield* openCopilot({ onAbort: stopsAtOnce });
@@ -539,7 +588,10 @@ describe("GitHubCopilotAdapter Stop", () => {
       check.release();
       yield* Fiber.join(stop);
       yield* Fiber.await(starting);
-      assert.strictEqual((yield* harness.awaitEventOf("turn.terminal")).status, "interrupted");
+      const terminal = yield* harness.awaitEventOf("turn.terminal");
+      assert.strictEqual(terminal.status, "interrupted");
+      // The server then sends it along with the next message.
+      if (!IS_BRIDGE) assert.isTrue(terminal.promptDropped);
       assert.lengthOf(fake.sent, 0);
 
       const next = yield* begin("next");

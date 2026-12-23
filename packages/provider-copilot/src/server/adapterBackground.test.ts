@@ -24,14 +24,9 @@ const pass = (seconds: number) =>
     Effect.repeat({ times: seconds - 1 }),
   );
 
-const openWithCommands = Effect.fnUntraced(function* (...ids: ReadonlyArray<string>) {
+const openThread = Effect.fnUntraced(function* () {
   const opened = yield* openCopilot({ onAbort: stopsAtOnce });
-  const { fake, harness, thread, offers, begin, say } = opened;
-  const turn = yield* begin("start them");
-  fake.runShells(...ids);
-  say("STARTED");
-  const terminal = yield* turn.awaitTerminal();
-  assert.strictEqual(terminal.status, "completed");
+  const { harness, thread, offers } = opened;
   const listed = () =>
     (thread.currentProviderThread().pendingBackgroundTasks ?? []).map(
       ({ description }) => description,
@@ -53,13 +48,22 @@ const openWithCommands = Effect.fnUntraced(function* (...ids: ReadonlyArray<stri
       .flatMap((item) => (item.type === "assistant_message" ? [item.text] : []));
   return {
     ...opened,
-    turn,
     listed,
     isPending: harness.session.hasPendingBackgroundWork!,
     followUp,
     isCurrent,
     texts,
   };
+});
+
+const openWithCommands = Effect.fnUntraced(function* (...ids: ReadonlyArray<string>) {
+  const opened = yield* openThread();
+  const { fake, begin, say } = opened;
+  const turn = yield* begin("start them");
+  fake.runShells(...ids);
+  say("STARTED");
+  assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+  return { ...opened, turn };
 });
 
 describe("GitHubCopilotAdapter commands that outlive their turn", () => {
@@ -151,6 +155,46 @@ describe("GitHubCopilotAdapter commands that outlive their turn", () => {
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
     );
   }
+});
+
+describe.skipIf(IS_BRIDGE)("GitHubCopilotAdapter work that ends after its turn", () => {
+  // A run hears of nothing once it has stopped listening, and overwrites what goes past it before.
+  it.effect("tells the run while that listens, and the thread after that", () =>
+    Effect.gen(function* () {
+      const { fake, harness, thread, begin, say } = yield* openThread();
+      const agent = { toolCallId: "agent", agentName: "explore", agentDisplayName: "Explore" };
+      const input = { description: "Look", prompt: "Find", mode: "background" };
+      const turn = yield* begin("look around");
+      fake.emit(event("tool.execution_start", { ...agent, toolName: "task", arguments: input }));
+      fake.emit(event("subagent.started", { ...agent, executionMode: "background" }));
+      fake.emit(event("session.error", { errorType: "query", message: "Rate limited" }));
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "failed");
+
+      const scopes = Effect.fnUntraced(function* (change: () => void) {
+        const start = harness.events().length;
+        change();
+        yield* settle;
+        return harness
+          .events()
+          .slice(start)
+          .flatMap((next) =>
+            next.type === "subagent.updated" || next.type === "provider_thread.updated"
+              ? [[next.type, next.sessionScoped === true]]
+              : [],
+          );
+      });
+      assert.deepEqual(yield* scopes(() => fake.emit(event("subagent.completed", agent))), [
+        ["subagent.updated", false],
+        ["provider_thread.updated", false],
+      ]);
+      assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, []);
+      const usage = { currentTokens: 10, tokenLimit: 100, messagesLength: 1 };
+      assert.deepEqual(yield* scopes(() => fake.emit(event("session.usage_info", usage))), [
+        ["provider_thread.updated", true],
+      ]);
+      say("LATE");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });
 
 const shell = (toolCallId: string) => ({ kind: "shell", toolCallId, fullCommandText: toolCallId });
@@ -272,6 +316,125 @@ describe("GitHubCopilotAdapter replies Copilot starts by itself", () => {
     );
   }
 
+  it.effect.skipIf(IS_BRIDGE)("shows the reply to a detached command that ended", () =>
+    Effect.gen(function* () {
+      const { fake, offers, begin, say, followUp, texts } = yield* openThread();
+      const turn = yield* begin("start the server");
+      fake.runDetachedShell("server");
+      say("STARTED", { idle: true });
+      yield* turn.awaitTerminal();
+      fake.runShells();
+      const kind = { type: "shell_detached_completed", shellId: "server", description: "Server" };
+      fake.emit(event("system.notification", { content: "", kind }));
+      yield* settle;
+      // Copilot may as well keep it for the next message.
+      assert.deepEqual(offers, []);
+      fake.emit(event("assistant.turn_start"));
+      say("IT DIED", { idle: true });
+      yield* settle;
+      assert.deepEqual(
+        offers.map(({ notification }) => notification?.summary),
+        ['Command "Server" finished'],
+      );
+      const next = yield* followUp();
+      assert.strictEqual((yield* next.awaitTerminal()).status, "completed");
+      assert.deepEqual(texts(next), ["IT DIED"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  // Copilot reads both together, and then answers only the command.
+  it.effect.skipIf(IS_BRIDGE)("waits three seconds for the reply to a command that is gone", () =>
+    Effect.gen(function* () {
+      const { fake, harness, thread, offers, say } = yield* openWithCommands("a");
+      fake.runShells();
+      const turn = yield* thread.startTurn("BLUE");
+      yield* pass(2);
+      assert.lengthOf(fake.sent, 1);
+      yield* pass(1);
+      fake.read((yield* fake.message(2)).messageId);
+      fake.emit(shellCompleted("a"));
+      say("A DONE", { idle: true });
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+      assert.deepEqual(offers, []);
+      assert.include(
+        harness.turnItems(turn).map((item) => (item.type === "system_notice" ? item.title : "")),
+        "A command finished as you sent this",
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.skipIf(IS_BRIDGE)("sends a message although the turn before goes idle late", () =>
+    Effect.gen(function* () {
+      const { fake, thread, begin, say } = yield* openWithCommands("server");
+      const failed = yield* begin("go");
+      fake.emit(event("session.error", { errorType: "query", message: "Rate limited" }));
+      yield* failed.awaitTerminal();
+      const check = fake.hold("permissionMode");
+      const turn = yield* thread.startTurn("again");
+      yield* Effect.promise(() => check.entered);
+      fake.emit(event("assistant.idle"));
+      yield* settle;
+      check.release();
+      fake.read((yield* fake.message(3)).messageId);
+      say("Done.");
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  describe.skipIf(IS_BRIDGE)("while a command of the turn runs", () => {
+    it.effect.each([
+      { name: "a skill", text: "/grilling", held: "invokeCommand", ran: "invoke:grilling:" },
+      { name: "a compaction", text: "/compact", held: "compact", ran: "compact" },
+    ] as const)("runs $name once when a command ends meanwhile", ({ text, held, ran }) =>
+      Effect.gen(function* () {
+        const { fake, thread, say, texts } = yield* openWithCommands("a");
+        const running = fake.hold(held);
+        const turn = yield* thread.startTurn(text);
+        yield* Effect.promise(() => running.entered);
+        fake.runShells();
+        fake.emit(shellCompleted("a"));
+        say("A DONE", { idle: true });
+        yield* settle;
+        running.release();
+        if (held === "invokeCommand") {
+          fake.read((yield* fake.message(2)).messageId);
+          say("GRILLED", { idle: true });
+        }
+        assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+        assert.strictEqual(texts(turn)[0], "A DONE");
+        yield* settle;
+        assert.lengthOf(
+          fake.calls.filter((call) => call === ran),
+          1,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+  });
+
+  it.effect.skipIf(IS_BRIDGE)("ends a reply that nobody will show before the next message", () =>
+    Effect.gen(function* () {
+      const { fake, harness, thread, offers, ask, say } = yield* openWithCommands("a");
+      fake.runShells();
+      fake.emit(shellCompleted("a"));
+      fake.emit(event("assistant.turn_start"));
+      const held = ask(shell("held"));
+      yield* settle;
+      const abort = fake.hold("abort");
+      yield* offers[0]!.onRunEndedWithoutStarting!();
+      assert.deepEqual(yield* Effect.promise(() => held), { kind: "reject" });
+      const turn = yield* thread.startTurn("next");
+      yield* settle;
+      assert.lengthOf(fake.sent, 1);
+      abort.release();
+      const { messageId } = yield* fake.message(2);
+      fake.read(messageId);
+      say("Next.", { idle: true });
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+      assert.strictEqual(harness.assistantText(turn), "Next.");
+      assert.lengthOf(offers, 1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("withdraws the offer on Stop", () =>
     Effect.gen(function* () {
       const { fake, turn, offers, ask, isCurrent, isPending } = yield* openWithCommands("a", "b");
@@ -344,28 +507,34 @@ describe("GitHubCopilotAdapter process exit", () => {
   );
 
   it.effect.each([
-    { name: "Copilot exited", isExit: true },
-    { name: "Copilot lost the session it was running", isExit: false },
-  ])("goes on with the same conversation in a new process after $name", ({ isExit }) =>
+    { name: "Copilot exited", loss: "exit" },
+    { name: "Copilot lost the session it was running", loss: "event" },
+    { name: "Copilot lost the session before it took the message", loss: "send" },
+  ] as const)("goes on with the same conversation in a new process after $name", ({ loss }) =>
     Effect.gen(function* () {
       const { fake, harness, thread, begin, say } = yield* openCopilot();
       const first = yield* begin("one");
       say("ONE", { idle: true });
       yield* first.awaitTerminal();
       const { nativeThreadRef } = thread.currentProviderThread();
-      const turn = yield* begin("two");
-      if (isExit) {
+      if (loss === "send") fake.override.send = () => Promise.reject(new Error(LOST));
+      const turn = yield* loss === "send" ? thread.startTurn("two") : begin("two");
+      if (loss === "exit") {
         fake.disconnect();
         yield* noticeExit;
-      } else fake.emit(event("session.error", { errorType: "internal", message: LOST }));
+      }
+      if (loss === "event") {
+        fake.emit(event("session.error", { errorType: "internal", message: LOST }));
+      }
       assert.strictEqual((yield* turn.awaitTerminal()).status, "failed");
 
+      delete fake.override.send;
       const next = yield* begin("three");
       say("THREE", { idle: true });
       assert.strictEqual((yield* next.awaitTerminal()).status, "completed");
       assert.strictEqual(harness.assistantText(next), "THREE");
       assert.strictEqual(fake.starts(), 2);
-      assert.lengthOf(fake.sent, 3);
+      assert.lengthOf(fake.sent, loss === "send" ? 2 : 3);
       assert.deepEqual(
         fake.calls.filter((call) => /^(create|resume):/.test(call)),
         ["create:copilot-session-1", "resume:copilot-session-1"],
