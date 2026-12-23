@@ -637,6 +637,7 @@ export function ThreadRelationshipsPanel(props: {
           nativeTaskRef: subagent.nativeTaskRef,
           nativeStatus: subagent.status,
           parked: subagent.status === "idle" && subagent.parked === true,
+          canStop: subagent.canStop,
           driver: subagent.driver,
           providerInstanceId: subagent.providerInstanceId,
           origin: subagent.origin,

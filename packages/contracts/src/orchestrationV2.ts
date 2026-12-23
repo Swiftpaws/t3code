@@ -1204,6 +1204,8 @@ export const OrchestrationV2Subagent = Schema.Struct({
    * thread open; clients show it as waiting.
    */
   parked: Schema.optional(Schema.Literal(true)),
+  /** A running provider-native child the user can stop on its own. */
+  canStop: Schema.optional(Schema.Literal(true)),
   progress: Schema.optional(Schema.String),
   workflow: Schema.optional(OrchestrationV2SubagentWorkflow),
   result: Schema.NullOr(Schema.String),
@@ -1217,16 +1219,21 @@ export const OrchestrationV2Subagent = Schema.Struct({
 export type OrchestrationV2Subagent = typeof OrchestrationV2Subagent.Type;
 
 /**
- * Only drivers with `stopSubagent` support (currently `claudeAgent` and `githubCopilot`) can stop a
- * provider-native subagent by its strong `nativeTaskRef`; other drivers emit strong refs for
- * tracking without supporting individual task cancellation.
+ * Whether Stop can reach one provider-native subagent. A strong `nativeTaskRef` alone does not say
+ * so, as most drivers use it only for tracking: the record declares it. Claude's records predate
+ * `canStop` and can always be stopped.
  */
 export function canStopNativeSubagent(
-  subagent: Pick<OrchestrationV2Subagent, "origin" | "driver" | "runId" | "nativeTaskRef">,
+  subagent: Pick<
+    OrchestrationV2Subagent,
+    "origin" | "driver" | "runId" | "nativeTaskRef" | "canStop"
+  >,
 ): boolean {
   return (
     subagent.origin === "provider_native" &&
-    (subagent.driver === "claudeAgent" || subagent.driver === "githubCopilot") &&
+    (subagent.canStop === true ||
+      subagent.driver === "claudeAgent" ||
+      subagent.driver === "githubCopilot") &&
     subagent.runId != null &&
     subagent.nativeTaskRef?.strength === "strong" &&
     subagent.nativeTaskRef.nativeId !== null
