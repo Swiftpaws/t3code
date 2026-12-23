@@ -84,6 +84,13 @@ const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const GitHubCopilotProviderCapabilities = {
   ...AcpProviderCapabilities,
   sessions: { ...AcpProviderCapabilities.sessions, supportsModelSwitchInSession: true },
+  // Read while no session is open, where nothing has been negotiated yet.
+  threads: {
+    ...AcpProviderCapabilities.threads,
+    canReadThreadSnapshot: true,
+    canForkThread: true,
+    canForkFromTurn: true,
+  },
   planning: { ...AcpProviderCapabilities.planning, emitsProposedPlan: true },
   subagents: {
     ...AcpProviderCapabilities.subagents,
@@ -327,6 +334,7 @@ function makeDefaultRuntime(options: GitHubCopilotAdapterOptions) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     return yield* makeCopilotSdkRuntime({
       ...runtimeInput,
+      instanceId: options.instanceId,
       endShells: (shells) =>
         endCopilotShells(shells).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

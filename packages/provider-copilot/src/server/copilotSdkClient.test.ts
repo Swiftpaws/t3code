@@ -1,8 +1,14 @@
 import { assert, it, vi } from "@effect/vitest";
 import { CopilotClient, type CopilotSession } from "@microsoft/copilot-sdk";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import {
   copilotShellProcesses,
+  endCopilotShells,
   importedInstructionSourceIds,
   makeCopilotSdkClient,
   normalizeMcpAppTool,
@@ -67,6 +73,44 @@ it("ends only a command's shell and what it started, not programs that share its
   const withShell = (createdAtMs: number) => [...processes, { pid: 10, parentPid: 1, createdAtMs }];
   assert.deepEqual(copilotShellProcesses(withShell(at(0)), [shell]), [10, 11, 12]);
   assert.deepEqual(copilotShellProcesses(withShell(at(600)), [shell]), []);
+});
+
+// Files are restored on the strength of this answer.
+it.effect.each([
+  { name: "ended", lists: ["10|1|0\n11|10|0"], killed: 0, isEnded: true },
+  { name: "gone by themselves", lists: ["11|10|0", "7|1|0"], killed: 128, isEnded: true },
+  { name: "still there", lists: ["11|10|0", "11|10|0"], killed: 1, isEnded: false },
+  { name: "unknown", lists: [""], killed: 0, isEnded: false },
+])("says whether what a command started has ended: $name", ({ lists, killed, isEnded }) => {
+  const remaining = [...lists];
+  const spawner = ChildProcessSpawner.make((command) => {
+    const isKill = command._tag === "StandardCommand" && command.command.endsWith("taskkill.exe");
+    const code = ChildProcessSpawner.ExitCode(isKill ? killed : 0);
+    return Effect.sync(() =>
+      ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.succeed(code),
+        exitStatus: Effect.succeed({ _tag: "Exited", code }),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        unref: Effect.succeed(Effect.void),
+        stdin: Sink.drain,
+        stdout: isKill ? Stream.empty : Stream.encodeText(Stream.make(remaining.shift() ?? "")),
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+      }),
+    );
+  });
+  return endCopilotShells([{ pid: 10, startedAt: "1970-01-01T00:00:00Z" }]).pipe(
+    Effect.map((ended) => {
+      assert.strictEqual(ended, isEnded);
+      assert.isEmpty(remaining);
+    }),
+    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    Effect.provideService(HostProcess.Platform, "win32"),
+  );
 });
 
 it.each([

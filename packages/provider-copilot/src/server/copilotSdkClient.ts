@@ -433,7 +433,19 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
       if (task === undefined) return false;
       return (await session.rpc.tasks.cancel({ id: task.id })).cancelled;
     },
-    tasks: async () => (await session.rpc.tasks.list()).tasks,
+    tasks: async () => {
+      const { tasks } = await session.rpc.tasks.list();
+      const isDetachedOpen = tasks.some(
+        (task) =>
+          task.type === "shell" &&
+          task.attachmentMode === "detached" &&
+          (task.status === "running" || task.status === "idle"),
+      );
+      if (!isDetachedOpen) return tasks;
+      // Copilot looks whether a detached command has ended only when asked to.
+      await session.rpc.tasks.refresh();
+      return (await session.rpc.tasks.list()).tasks;
+    },
     cancelTaskById: async (id) => (await session.rpc.tasks.cancel({ id })).cancelled,
   } satisfies CopilotSdkSession;
 }
@@ -672,28 +684,38 @@ const LIST_WINDOWS_PROCESSES =
 
 /**
  * On Windows Copilot ends at most a command's shell, so a dev server that shell started runs on. Such
- * a process still names the shell as its parent after the shell has gone.
+ * a process still names the shell as its parent after the shell has gone. Returns whether everything
+ * is known to have ended.
  */
 export const endCopilotShells = Effect.fnUntraced(
   function* (shells: ReadonlyArray<CopilotShellProcess>) {
-    if ((yield* HostProcess.Platform) !== "win32") return;
+    if ((yield* HostProcess.Platform) !== "win32") return true;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const env = yield* HostProcess.Environment;
-    const listed = yield* spawner.string(
-      ChildProcess.make(
-        windowsPowerShellPath(env),
-        ["-NoProfile", "-NonInteractive", "-Command", LIST_WINDOWS_PROCESSES],
-        { stdin: "ignore", stderr: "ignore" },
-      ),
-    );
-    const processes = listed.split(/\r?\n/).flatMap((line) => {
-      const [pid, parentPid, createdAtMs] = line.split("|").map(Number);
-      return pid === undefined || parentPid === undefined || createdAtMs === undefined
-        ? []
-        : [{ pid, parentPid, createdAtMs }];
-    });
-    const left = copilotShellProcesses(processes, shells);
-    if (left.length === 0) return;
+    const readLeft = spawner
+      .string(
+        ChildProcess.make(
+          windowsPowerShellPath(env),
+          ["-NoProfile", "-NonInteractive", "-Command", LIST_WINDOWS_PROCESSES],
+          { stdin: "ignore", stderr: "ignore" },
+        ),
+      )
+      .pipe(
+        Effect.flatMap((listed) => {
+          const processes = listed.split(/\r?\n/).flatMap((line) => {
+            const [pid, parentPid, createdAtMs] = line.split("|").map(Number);
+            return pid === undefined || parentPid === undefined || createdAtMs === undefined
+              ? []
+              : [{ pid, parentPid, createdAtMs }];
+          });
+          // A list that could not be read would pass for one where nothing is left.
+          return processes.length === 0
+            ? Effect.fail("no processes" as const)
+            : Effect.succeed(copilotShellProcesses(processes, shells));
+        }),
+      );
+    const left = yield* readLeft;
+    if (left.length === 0) return true;
     const taskkill = yield* spawner.spawn(
       ChildProcess.make(
         windowsSystem32Path(env, "taskkill.exe"),
@@ -701,10 +723,16 @@ export const endCopilotShells = Effect.fnUntraced(
         { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
       ),
     );
-    yield* taskkill.exitCode;
+    // taskkill also fails for a process that ended in the meantime.
+    return (yield* taskkill.exitCode) === 0 || (yield* readLeft).length === 0;
   },
   // With Copilot's own limits on Stop, this stays inside the 15 seconds the server gives it.
-  (effect) => effect.pipe(Effect.scoped, Effect.timeout("5 seconds"), Effect.ignore),
+  (effect) =>
+    effect.pipe(
+      Effect.scoped,
+      Effect.timeout("5 seconds"),
+      Effect.orElseSucceed(() => false),
+    ),
 );
 
 export function resolveQuotaResetDate(input: {

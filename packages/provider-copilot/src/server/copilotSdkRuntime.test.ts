@@ -186,7 +186,9 @@ function makeFakes() {
       return { mode, success: true };
     },
     history: async () => history,
-    disconnect: async () => undefined,
+    disconnect: async () => {
+      calls.push(`disconnect:${sessionId}`);
+    },
     truncate: async (eventId) => {
       calls.push(`truncate:${eventId}`);
     },
@@ -316,6 +318,10 @@ function makeFakes() {
     runShells: (...ids: ReadonlyArray<string>) => {
       tasks = ids.map(runningShell);
       listener(event("session.background_tasks_changed"));
+    },
+    runDetachedShell: (id: string) => {
+      tasks = [...tasks, { ...runningShell(id), attachmentMode: "detached" }];
+      listener(event("tool.execution_start", { toolCallId: id, arguments: { detach: true } }));
     },
     failTasks: (fails = true) => {
       tasksFail = fails;
@@ -1273,6 +1279,13 @@ const turnEnd = (id: string) => ({ ...event("assistant.turn_end"), id }) as Sess
 
 const ReplyDelta = Schema.Struct({ data: Schema.Struct({ deltaContent: Schema.String }) });
 
+/** For work that sets each of its timers only once the one before it is over. */
+const overTime = Effect.fn("overTime")(function* <A, E>(work: Effect.Effect<A, E>) {
+  const fiber = yield* work.pipe(Effect.forkChild({ startImmediately: true }));
+  yield* TestClock.adjust("1 second").pipe(Effect.repeat({ times: 13 }));
+  return yield* Fiber.join(fiber);
+});
+
 /** A runtime whose turns can end with commands running, and what it showed and reported. */
 const openWithCommands = Effect.fn("openWithCommands")(function* (
   options: Partial<Parameters<typeof makeCopilotSdkRuntime>[0]> = {},
@@ -1511,7 +1524,74 @@ it.effect.each([
     yield* Effect.promise(() => vi.waitFor(() => assert.include(t.shown, "STARTED")));
     assert.isUndefined(prompt.pollUnsafe());
     t.fakes.emit(event("session.idle"));
+    if (reason === "unread steer") {
+      yield* TestClock.adjust("2 seconds");
+      assert.isUndefined(prompt.pollUnsafe());
+      yield* TestClock.adjust("1 second");
+    }
     assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
+  }).pipe(Effect.scoped),
+);
+
+// regression: the turn ended first, so T3 Code sent the same message again
+it.effect("answers a steer that reached Copilot as it went idle in the same turn", () =>
+  Effect.gen(function* () {
+    const t = yield* openWithCommands();
+    const prompt = yield* startPrompt(t.runtime);
+    t.fakes.leaveUnread("also");
+    yield* copilotSdkSteering.send(t.runtime, "session-1", "also", []);
+    t.say("DONE");
+    t.fakes.emit(event("session.idle"));
+    t.fakes.emit(event("user.message", { messageId: "message:also" }));
+    yield* TestClock.adjust("1 minute");
+    assert.isUndefined(prompt.pollUnsafe());
+    t.say("ALSO");
+    t.fakes.emit(event("session.idle"));
+    assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
+    assert.include(t.shown, "ALSO");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ends a turn past events it cannot read", () =>
+  Effect.gen(function* () {
+    const fakes = makeFakes();
+    const runtime = yield* makeCopilotSdkRuntime({ cwd: "/repo", client: fakes.client });
+    const prompt = yield* startPrompt(runtime);
+    fakes.emit(event("assistant.service_tier_wait", { discardedMessageIds: 1 }));
+    fakes.emit(event("subagent.started", null));
+    fakes.emit(event("session.idle"));
+    assert.strictEqual((yield* Fiber.join(prompt)).stopReason, "end_turn");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("lists detached commands past an idle session, and ends them on Stop and rewind", () =>
+  Effect.gen(function* () {
+    let isEnded = false;
+    const t = yield* openWithCommands({ endShells: () => Effect.sync(() => isEnded) });
+    const run = Effect.fn("run")(function* (id: string) {
+      const prompt = yield* startPrompt(t.runtime);
+      t.fakes.runDetachedShell(id);
+      t.say("STARTED");
+      t.fakes.emit(event("session.idle"));
+      yield* Fiber.join(prompt);
+    });
+    yield* run("d");
+    assert.deepEqual(t.running(), ["run d"]);
+
+    // Copilot no longer lists it, but what it started is still there.
+    yield* t.runtime.cancel;
+    assert.include(t.fakes.calls, "cancel-task:d");
+    assert.deepEqual(t.running(), ["run d"]);
+    yield* Effect.flip(quietCopilotSdkSession(t.runtime));
+    isEnded = true;
+    yield* quietCopilotSdkSession(t.runtime);
+    assert.deepEqual(t.running(), []);
+
+    // Copilot need not say that one ended, and nothing waits for a reaction to it.
+    yield* run("e");
+    t.fakes.runShells();
+    yield* TestClock.adjust("10 seconds");
+    yield* Effect.promise(() => vi.waitFor(() => assert.deepEqual(t.running(), [])));
   }).pipe(Effect.scoped),
 );
 
@@ -1554,7 +1634,11 @@ it.effect("Stop ends the wait, the reaction and every command", () =>
   Effect.gen(function* () {
     const ended: Array<ReadonlyArray<number>> = [];
     const t = yield* openWithCommands({
-      endShells: (shells) => Effect.sync(() => void ended.push(shells.map(({ pid }) => pid))),
+      endShells: (shells) =>
+        Effect.sync(() => {
+          ended.push(shells.map(({ pid }) => pid));
+          return true;
+        }),
     });
     yield* t.leaveRunning("a", "b");
     t.fakes.runShells("b");
@@ -1595,7 +1679,9 @@ it.effect("Stop ends the wait, the reaction and every command", () =>
 
 it.effect("finishes Stop within the server's 15 seconds when nothing answers", () =>
   Effect.gen(function* () {
-    const t = yield* openWithCommands({ endShells: () => Effect.sleep("6 seconds") });
+    const t = yield* openWithCommands({
+      endShells: () => Effect.as(Effect.sleep("6 seconds"), true),
+    });
     yield* t.leaveRunning("a");
     t.fakes.hangTasks(true);
     const stop = yield* t.runtime.cancel.pipe(Effect.forkChild({ startImmediately: true }));
@@ -1619,17 +1705,25 @@ it.effect.each(["runtime", "session"] as const)(
       const calls = yield* Effect.gen(function* () {
         const t = yield* openWithCommands({
           endShells: (shells) =>
-            Effect.sync(() => void ended.push(...shells.map(({ pid }) => pid))),
+            Effect.sync(() => {
+              ended.push(...shells.map(({ pid }) => pid));
+              return true;
+            }),
         });
         const prompt = yield* startPrompt(t.runtime);
         t.fakes.runShells("a");
+        // Copilot starts one of these so that it goes on after the session.
+        if (closes === "runtime") t.fakes.runDetachedShell("d");
         // The thread's turn goes away before its runtime does.
         yield* Fiber.interrupt(prompt);
         if (closes === "session") yield* t.runtime.closeSession();
         return t.fakes.calls;
       }).pipe(Effect.scoped);
       // The reply first, or Copilot could go on and start another.
-      assert.deepEqual(calls.slice(-2), ["abort", "cancel-task:a"]);
+      assert.deepEqual(
+        calls.filter((call) => /^(abort|cancel-task)/.test(call)),
+        ["abort", "cancel-task:a"],
+      );
       assert.deepEqual(ended, ["a".charCodeAt(0)]);
     }),
 );
@@ -1793,13 +1887,15 @@ it.effect("rewinds to before a reaction, after stopping what still runs", () =>
     // Files are restored after this, so nothing may still write to them.
     yield* t.leaveRunning("b");
     t.fakes.refuseCancel();
-    yield* Effect.flip(quietCopilotSdkSession(t.runtime));
+    yield* overTime(Effect.flip(quietCopilotSdkSession(t.runtime)));
     assert.deepEqual(t.running(), ["run b"]);
 
-    // A session that is left takes its commands off the list.
+    // A session that is left takes its commands off the list, and its MCP servers with it.
     t.fakes.setHistory([]);
-    yield* t.runtime.loadSession("session-2");
+    yield* overTime(t.runtime.loadSession("session-2"));
     assert.deepEqual(t.running(), []);
+    assert.include(t.fakes.calls, "disconnect:session-1");
+    t.fakes.runShells();
   }).pipe(Effect.scoped),
 );
 
@@ -1841,11 +1937,12 @@ it.effect("does not list a left session's commands when its task list comes in l
     t.fakes.refuseCancel();
     t.fakes.emit(failed);
     yield* Effect.promise(() => list.entered);
-    yield* t.runtime.loadSession("session-2");
+    yield* overTime(t.runtime.loadSession("session-2"));
     list.release();
     t.say("NEXT");
     yield* Effect.promise(() => vi.waitFor(() => assert.include(t.shown, "NEXT")));
     assert.deepEqual(t.running(), []);
+    t.fakes.runShells();
     yield* Fiber.interrupt(failing);
   }).pipe(Effect.scoped),
 );
@@ -2255,7 +2352,12 @@ it.effect("forks another session using that session's own history", () =>
 
     yield* runtime.forkSession("source", undefined, copilotSdkForkFromTurn.forkMeta("u1"));
 
-    assert.deepEqual(fakes.calls, ["sessionHistory:source", "fork:source:u2", "reset-approvals"]);
+    assert.deepEqual(fakes.calls, [
+      "sessionHistory:source",
+      "fork:source:u2",
+      "reset-approvals",
+      "disconnect:session-1",
+    ]);
   }).pipe(Effect.scoped),
 );
 
@@ -2496,10 +2598,11 @@ it.effect("runs threads in the sandbox the user saved, with their own rules", ()
         commands: async () => [{ name: "sandbox", description: "Sandbox" }],
       }),
     };
-    const open = makeCopilotSdkRuntime({ cwd: "/repo", client }).pipe(
-      Effect.provideService(AgentScopeThreadId, "sandbox-thread"),
-    );
-    const runtime = yield* open;
+    const open = (instanceId: string) =>
+      makeCopilotSdkRuntime({ cwd: "/repo", client, instanceId }).pipe(
+        Effect.provideService(AgentScopeThreadId, "sandbox-thread"),
+      );
+    const runtime = yield* open("work");
     yield* runtime.start();
     assert.isUndefined(fakes.sessionConfig().permissions?.sandbox);
 
@@ -2535,8 +2638,10 @@ it.effect("runs threads in the sandbox the user saved, with their own rules", ()
     fakes.emit(event("session.sandbox_state_changed", { sessionOverride: true }));
     fakes.forgetSandbox();
     // As `/clear` does, or a session Copilot could not load.
-    const replaced = yield* Effect.flip((yield* open).newSession());
+    const replaced = yield* Effect.flip((yield* open("work")).newSession());
     assert.include(replaced.message, "could not turn this thread's sandbox back on");
+    // The choice was made for one Copilot account, not for the thread under another.
+    yield* (yield* open("home")).newSession();
     const failure = yield* Effect.flip(runtime.forkSession("session-2"));
     assert.include(failure.message, "could not turn this thread's sandbox back on");
     assert.strictEqual(fakes.calls.at(-1), "invoke:sandbox:enable session");

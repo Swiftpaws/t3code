@@ -30,7 +30,8 @@ it again.
 A turn ends when Copilot has answered, even if a command it started, such as a dev server, is still
 running. The thread lists those commands. When one ends, Copilot's reaction appears as a follow-up.
 **Stop** ends them, and so do going back to an earlier message, forking the thread and closing
-T3 Code. If a command cannot be ended, going back is refused and your files stay as they are.
+T3 Code. A command Copilot detached from its session goes on when you close T3 Code. If a command
+cannot be ended, it stays listed, going back is refused and your files stay as they are.
 **Permissions** can change once the commands have ended.
 
 If a command ends just as you send a message, Copilot can answer the command instead. T3 Code tells

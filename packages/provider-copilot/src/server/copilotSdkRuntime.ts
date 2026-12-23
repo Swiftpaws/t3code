@@ -87,6 +87,8 @@ const STOP_TIMEOUT = Duration.seconds(10);
 const TODOS_TIMEOUT = Duration.seconds(5);
 // Stop needs a few of these in a row, and the server waits 15 seconds for all of it.
 const TASKS_TIMEOUT = Duration.seconds(3);
+const STOP_CHECK_INTERVAL = Duration.millis(250);
+const STOP_CHECK_TIMEOUT = Duration.seconds(1);
 /** An answered turn stays open without this answer, so it gets longer. */
 const CLOSE_TIMEOUT = Duration.seconds(5);
 /** Copilot reacts to a finished command about a second after listing it as finished. */
@@ -431,8 +433,10 @@ export type CopilotSdkRuntimeOptions = Pick<
   /** Whether the session is working on a prompt it has received, which a steer can join. */
   readonly onSteerable?: (sessionId: string, steerable: boolean) => void;
   readonly onTermination?: (error: AcpErrors.AcpError) => Effect.Effect<void>;
-  /** Ends the shells of stopped commands and what they started, as far as Copilot leaves it. */
-  readonly endShells?: (shells: ReadonlyArray<CopilotShellProcess>) => Effect.Effect<void>;
+  /** Ends the shells of stopped commands and what they started. Returns whether all of it ended. */
+  readonly endShells?: (shells: ReadonlyArray<CopilotShellProcess>) => Effect.Effect<boolean>;
+  /** What this session remembers past its own runtime belongs to this provider instance. */
+  readonly instanceId?: string;
 };
 
 interface RunningCommand {
@@ -440,13 +444,16 @@ interface RunningCommand {
   readonly command: string;
   readonly pid?: number | undefined;
   readonly startedAt: string;
+  /** Copilot neither waits for it nor speaks up when it ends. */
+  readonly isDetached: boolean;
 }
 
 const CANCELLED_IDLE_GRACE = "250 millis";
 
 /**
- * The last `/sandbox … session` choice, by session and by thread. Copilot forgets it when a session
- * is reopened, and a thread can get a new session: `/clear`, a rewind, or one that failed to load.
+ * The last `/sandbox … session` choice, by session and by thread, for each provider instance.
+ * Copilot forgets it when a session is reopened, and a thread can get a new session: `/clear`, a
+ * rewind, or one that failed to load.
  */
 const sandboxChoices = new Map<string, "enable" | "disable">();
 
@@ -458,10 +465,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
 ): Effect.fn.Return<CopilotSdkSessionRuntime, never, Scope.Scope> {
   const scope = yield* Scope.Scope;
   const threadId = yield* AgentScopeThreadId;
+  const memoryKey = (id: string) => `${options.instanceId ?? ""}:${id}`;
   const rememberSandbox = (sessionId: string, choice: "enable" | "disable" | undefined) => {
-    for (const key of threadId === undefined ? [sessionId] : [sessionId, threadId]) {
-      if (choice === undefined) sandboxChoices.delete(key);
-      else sandboxChoices.set(key, choice);
+    for (const id of threadId === undefined ? [sessionId] : [sessionId, threadId]) {
+      if (choice === undefined) sandboxChoices.delete(memoryKey(id));
+      else sandboxChoices.set(memoryKey(id), choice);
     }
   };
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
@@ -504,6 +512,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   let commandReports: CopilotSdkCommandReports | undefined;
   /** The commands still running after the last turn that ended with some. */
   let runningCommands: ReadonlyArray<RunningCommand> = [];
+  /** Stopped, but something they started is still there. Copilot no longer lists these. */
+  const unendedCommands = new Map<string, RunningCommand>();
   let hasHadTasks = false;
   /** After Autopilot, Copilot keeps a command's result for the next message instead of reacting. */
   let commandsWake = true;
@@ -625,7 +635,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
 
   const announceUntrusted = Effect.suspend(() => {
     if (session?.untrusted !== true) return Effect.void;
-    const key = threadId ?? session.sessionId;
+    const key = memoryKey(threadId ?? session.sessionId);
     if (toldUntrusted.has(key)) return Effect.void;
     toldUntrusted.add(key);
     return emit(session.sessionId, UNTRUSTED_NOTICE);
@@ -689,7 +699,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   // A reaction has no message of its own, so a rewind can only find it by where the turn before
   // it ended.
   const nameTurnEnd = (prompt: ActivePrompt) =>
-    lastTurnEndId !== undefined && (prompt.reaction !== undefined || runningCommands.length > 0)
+    lastTurnEndId !== undefined && (prompt.reaction !== undefined || awaitedCommands().length > 0)
       ? emit(prompt.sessionId, copilotSdkTurnEnd(lastTurnEndId)).pipe(Effect.ignore)
       : Effect.void;
 
@@ -707,28 +717,36 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   const listTasks = (source: CopilotSdkSession, limit = TASKS_TIMEOUT) =>
     sdk("tasks/list", () => source.tasks()).pipe(Effect.timeout(limit));
 
-  const attachedShells = (tasks: ReadonlyArray<CopilotSdkTask>) =>
+  const openShells = (tasks: ReadonlyArray<CopilotSdkTask>) =>
     tasks.flatMap((task) =>
-      task.type === "shell" &&
-      task.attachmentMode === "attached" &&
-      (task.status === "running" || task.status === "idle")
-        ? [task]
+      task.type === "shell" && (task.status === "running" || task.status === "idle")
+        ? [{ ...task, isDetached: task.attachmentMode === "detached" }]
         : [],
     );
   const backgroundCommands = (
     tasks: ReadonlyArray<CopilotSdkTask>,
   ): ReadonlyArray<RunningCommand> =>
-    attachedShells(tasks).filter(({ executionMode }) => executionMode !== "sync");
+    openShells(tasks).filter(
+      ({ executionMode, isDetached }) => isDetached || executionMode !== "sync",
+    );
 
   const listCommands = (source: CopilotSdkSession) =>
     listTasks(source).pipe(Effect.map(backgroundCommands));
 
+  const withUnended = (commands: ReadonlyArray<RunningCommand>) => [
+    ...commands,
+    ...[...unendedCommands.values()].filter(({ id }) => !commands.some((one) => one.id === id)),
+  ];
+
   /** Every shell a Stop has to end, the one Copilot waits for included. */
   const listShells = (source: CopilotSdkSession) =>
     listTasks(source).pipe(
-      Effect.map((tasks): ReadonlyArray<RunningCommand> => attachedShells(tasks)),
-      Effect.orElseSucceed(() => runningCommands),
+      Effect.map((tasks): ReadonlyArray<RunningCommand> => withUnended(openShells(tasks))),
     );
+
+  /** The running commands whose end Copilot reacts to. */
+  const awaitedCommands = () =>
+    runningCommands.filter(({ id, isDetached }) => !isDetached && !unendedCommands.has(id));
 
   let watchingCommands = false;
   /** No prompt watches the connection until a turn shows it, and the commands go with it. */
@@ -739,7 +757,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       Effect.andThen(
         Effect.suspend(() =>
           activePrompt === undefined || activePrompt.reaction?.state === "held"
-            ? ping
+            ? ping.pipe(Effect.andThen(refreshDetached))
             : Effect.void,
         ),
       ),
@@ -759,10 +777,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
 
   const showCommands = Effect.fnUntraced(function* (
     source: CopilotSdkSession,
-    commands: ReadonlyArray<RunningCommand>,
+    listed: ReadonlyArray<RunningCommand>,
   ) {
     // A list read for a session that has been left can come in late.
     if (session !== source) return;
+    const commands = withUnended(listed);
     if (commands.length === 0 && runningCommands.length === 0) return;
     runningCommands = commands;
     yield* (
@@ -779,6 +798,13 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       Effect.flatMap((listed) => showCommands(source, listed)),
       Effect.ignore,
     );
+
+  /** Copilot need not say when a detached command ends. */
+  const refreshDetached: Effect.Effect<void> = Effect.suspend(() =>
+    session !== undefined && runningCommands.some(({ isDetached }) => isDetached)
+      ? refreshRunningCommands(session)
+      : Effect.void,
+  );
 
   const settleCommandEnd = () => {
     const settled = commandEnd;
@@ -829,19 +855,17 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     if (prompt.reaction !== undefined) activePrompt = undefined;
   };
 
-  /** Ends these commands, and goes on listing those Copilot could not end. */
+  /** Ends these commands, and goes on listing those that are not known to have ended. */
   const stopCommands = Effect.fnUntraced(function* (
     source: CopilotSdkSession,
     commands: ReadonlyArray<RunningCommand>,
   ) {
     settleCommandEnd();
-    const ended = new Set<string>();
     yield* Effect.forEach(
       commands,
       ({ id }) =>
         sdk("tasks/cancel", () => source.cancelTaskById(id)).pipe(
           Effect.timeout(TASKS_TIMEOUT),
-          Effect.map((cancelled) => cancelled && ended.add(id)),
           Effect.ignore,
         ),
       { concurrency: "unbounded", discard: true },
@@ -849,20 +873,36 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const shells = commands.flatMap(({ pid, startedAt }) =>
       pid === undefined ? [] : [{ pid, startedAt }],
     );
-    const [left] = yield* Effect.all(
+    const readLeft = listTasks(source).pipe(Effect.map(openShells));
+    const [listed, isEnded] = yield* Effect.all(
       [
-        listTasks(source).pipe(
-          Effect.map(attachedShells),
-          Effect.orElseSucceed(() => commands),
-        ),
-        shells.length === 0 ? Effect.void : (options.endShells?.(shells) ?? Effect.void),
+        readLeft.pipe(Effect.option),
+        shells.length === 0
+          ? Effect.succeed(true)
+          : (options.endShells?.(shells) ?? Effect.succeed(true)),
       ],
       { concurrency: "unbounded" },
     );
-    yield* showCommands(
-      source,
-      left.filter(({ id }) => !ended.has(id)),
-    );
+    for (const command of commands) {
+      if (isEnded || command.pid === undefined) unendedCommands.delete(command.id);
+      else unendedCommands.set(command.id, command);
+    }
+    const isStillListed = (open: ReadonlyArray<RunningCommand>) =>
+      commands.some(({ id }) => open.some((shell) => shell.id === id));
+    // The list was read while the shells were still being ended.
+    const left =
+      Option.isSome(listed) && isStillListed(listed.value)
+        ? yield* readLeft.pipe(
+            Effect.delay(STOP_CHECK_INTERVAL),
+            Effect.repeat({ while: isStillListed }),
+            Effect.timeout(STOP_CHECK_TIMEOUT),
+            Effect.orElseSucceed(() => listed.value),
+          )
+        : Option.getOrElse(listed, () => commands);
+    yield* showCommands(source, left);
+    if (!isEnded || isStillListed(left)) {
+      yield* Effect.logWarning("Not every Copilot command is known to have stopped.");
+    }
   });
 
   /** Returns whether Copilot no longer replies. After a failure the next call tries again. */
@@ -884,9 +924,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
    */
   const silence = Effect.fnUntraced(function* (source: CopilotSdkSession) {
     // Asked for first: once an abort has ended the commands, Copilot no longer lists them.
-    const listed = hasHadTasks
-      ? yield* listTasks(source).pipe(Effect.map(attachedShells), Effect.option)
-      : Option.some([]);
+    const listed = yield* listShells(source).pipe(Effect.option);
     const running = Option.getOrElse(listed, () => runningCommands);
     const replying = activePrompt;
     const aborted = yield* abortReply(source);
@@ -894,7 +932,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     // Another command can have ended meanwhile, and Copilot reacts to it.
     const isQuiet =
       activePrompt === undefined || activePrompt === replying || (yield* abortReply(source));
-    return Option.isSome(listed) && aborted && isQuiet && runningCommands.length === 0;
+    const isListed = Option.isSome(listed) || !hasHadTasks;
+    return isListed && aborted && isQuiet && runningCommands.length === 0;
   });
 
   const closePrompt = Effect.fnUntraced(function* (
@@ -912,12 +951,12 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const commands = left._tag === "Some" ? backgroundCommands(left.value.tasks) : [];
     const isOver =
       left._tag === "Some" &&
-      commands.length > 0 &&
+      commands.some(({ isDetached }) => !isDetached) &&
       left.value.mode !== "autopilot" &&
       prompt.started &&
       !prompt.backgroundAgentStarted &&
       !left.value.tasks.some(({ type, status }) => type === "agent" && status === "running") &&
-      [...prompt.steerIds].every((id) => prompt.readMessages.has(id));
+      !hasUnreadSteer(prompt);
     const stillOpen = () => activePrompt === prompt && session === source && !prompt.userCancelled;
     if (isOver && stillOpen()) {
       commandsWake = true;
@@ -955,6 +994,40 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     if (prompt === activePrompt) yield* settlePrompt(Effect.fail(error));
   });
 
+  /** Settling from the queue keeps a turn from ending ahead of its own output. */
+  const endPrompt = Effect.fnUntraced(function* (
+    source: CopilotSdkSession,
+    prompt: ActivePrompt,
+    event: Extract<SessionEvent, { type: "session.idle" | "session.autopilot_stopped" }>,
+  ) {
+    const isIdle = event.type === "session.idle";
+    const cancelled =
+      prompt.userCancelled ||
+      (isIdle ? event.data.aborted === true : event.data.reason === "aborted");
+    const capped = !isIdle && event.data.reason === "cap_reached";
+    const response = promptResponse(
+      cancelled ? "cancelled" : capped ? "max_turn_requests" : "end_turn",
+    );
+    if (commandReports !== undefined && hasHadTasks) {
+      commandsWake = isIdle;
+      // Stop reads the list itself, and the turn does not wait for that.
+      const left = prompt.userCancelled
+        ? runningCommands
+        : yield* listCommands(source).pipe(Effect.orElseSucceed(() => runningCommands));
+      // Autopilot can stop with any command running; an idle session has only detached ones.
+      yield* showCommands(source, isIdle ? left.filter(({ isDetached }) => isDetached) : left);
+    }
+    const summary = autopilotSummary.take();
+    if (!isIdle && event.data.reason === "task_complete" && !cancelled) {
+      for (const update of summary) yield* emit(prompt.sessionId, update);
+    }
+    yield* nameTurnEnd(prompt);
+    if (prompt === activePrompt) yield* settlePrompt(Effect.succeed(response));
+  });
+
+  const hasUnreadSteer = (prompt: ActivePrompt) =>
+    [...prompt.steerIds].some((id) => !prompt.readMessages.has(id));
+
   /** Tells a command that ended from one that only changed, and gives Copilot time to react. */
   const checkCommandEnd = Effect.fnUntraced(function* (source: CopilotSdkSession) {
     const checked = commandEnd;
@@ -964,7 +1037,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     if (commandEnd !== checked) return;
     if (
       listed._tag === "Some" &&
-      runningCommands.every(({ id }) => listed.value.some((command) => command.id === id))
+      awaitedCommands().every(({ id }) => listed.value.some((command) => command.id === id))
     ) {
       settleCommandEnd();
       yield* showCommands(source, listed.value);
@@ -1006,6 +1079,18 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     });
   });
 
+  /** An event this cannot read shows nothing, but still counts for the turn it belongs to. */
+  const readEvent = (event: SessionEvent, read: () => ReadonlyArray<AcpSchema.SessionUpdate>) =>
+    Effect.try({
+      try: () => [...read()],
+      catch: (cause) => requestError("session/update", cause),
+    }).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Could not read a Copilot event.", { type: event.type, cause }),
+      ),
+      Effect.orElseSucceed((): ReadonlyArray<AcpSchema.SessionUpdate> => []),
+    );
+
   const dispatch = Effect.fnUntraced(function* ({ source, event, ...queued }: QueuedEvent) {
     let prompt = queued.prompt;
     while (prompt?.joined !== undefined) prompt = prompt.joined;
@@ -1027,9 +1112,12 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       );
     }
     if (session !== source) return;
-    autopilotSummary.observe(event);
-    todoScope.observe(event);
-    for (const update of translate(event)) {
+    const read = yield* readEvent(event, () => {
+      autopilotSummary.observe(event);
+      todoScope.observe(event);
+      return translate(event);
+    });
+    for (const update of read) {
       if (
         (event.type === "abort" || event.type === "assistant.idle") &&
         update.sessionUpdate === "tool_call_update"
@@ -1052,7 +1140,12 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       };
     }
     if (event.type === "commands.changed") yield* refreshCommands.pipe(Effect.ignore);
-    if (event.type === "session.background_tasks_changed") yield* checkCommandEnd(source);
+    if (
+      event.type === "session.background_tasks_changed" ||
+      (event.type === "system.notification" && event.data.kind.type === "shell_detached_completed")
+    ) {
+      yield* checkCommandEnd(source);
+    }
     // Copilot has the result of any other agent before it answers.
     if (
       event.type === "subagent.started" &&
@@ -1139,6 +1232,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     if ((!messageId && !isReaction) || session !== source || prompt !== activePrompt) return;
     if (event.type === "user.message" && event.data.messageId !== undefined) {
       prompt.readMessages.add(event.data.messageId);
+      if (prompt.steerIds.has(event.data.messageId) && prompt.closing === undefined) {
+        options.onSteerable?.(sessionId, true);
+      }
       if (prompt.followsReaction && event.data.messageId === messageId) {
         yield* emit(sessionId, copilotSdkTurnEnd(event.id)).pipe(Effect.ignore);
       }
@@ -1191,36 +1287,26 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           method: "session/prompt",
         }),
       );
-    } else if (event.type === "session.idle" || event.type === "session.autopilot_stopped") {
-      // Settling here keeps a turn from ending ahead of its own queued output.
-      const abortedEvent =
-        event.type === "session.idle"
-          ? event.data.aborted === true
-          : event.data.reason === "aborted";
-      const cancelled = activePrompt?.userCancelled === true || abortedEvent;
-      const capped =
-        event.type === "session.autopilot_stopped" && event.data.reason === "cap_reached";
-      const response = promptResponse(
-        cancelled ? "cancelled" : capped ? "max_turn_requests" : "end_turn",
+    } else if (
+      event.type === "session.idle" &&
+      event.data.aborted !== true &&
+      !prompt.userCancelled &&
+      hasUnreadSteer(prompt)
+    ) {
+      // Copilot got it while going idle, and now answers it in a run of its own.
+      options.onSteerable?.(sessionId, false);
+      yield* Effect.sleep(REACTION_WAIT).pipe(
+        Effect.andThen(
+          Effect.suspend(() =>
+            prompt === activePrompt && hasUnreadSteer(prompt)
+              ? endPrompt(source, prompt, event)
+              : Effect.void,
+          ),
+        ),
+        Effect.forkIn(scope),
       );
-      if (commandReports !== undefined && hasHadTasks) {
-        commandsWake = event.type === "session.idle";
-        // Autopilot can stop with commands running; an idle session has none.
-        const left = commandsWake
-          ? []
-          : yield* listCommands(source).pipe(Effect.orElseSucceed(() => runningCommands));
-        yield* showCommands(source, left);
-      }
-      const summary = autopilotSummary.take();
-      if (
-        event.type === "session.autopilot_stopped" &&
-        event.data.reason === "task_complete" &&
-        !cancelled
-      ) {
-        for (const update of summary) yield* emit(sessionId, update);
-      }
-      yield* nameTurnEnd(prompt);
-      yield* settlePrompt(Effect.succeed(response));
+    } else if (event.type === "session.idle" || event.type === "session.autopilot_stopped") {
+      yield* endPrompt(source, prompt, event);
     }
     if (event.type === "session.error" && event.data.errorType === "hook") {
       // Copilot carries on after a hook it could not run, so the turn is not over.
@@ -1251,7 +1337,11 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   });
 
   yield* Queue.take(updates).pipe(
-    Effect.flatMap((entry) => dispatch(entry).pipe(Effect.ignore)),
+    Effect.flatMap((entry) =>
+      dispatch(entry).pipe(
+        Effect.ignoreCause({ log: "Warn", message: "Could not handle a Copilot event." }),
+      ),
+    ),
     Effect.forever,
     Effect.forkIn(scope),
   );
@@ -1293,9 +1383,15 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     const prompt = latestPrompt();
     if (event.type === "session.background_tasks_changed") {
       hasHadTasks = true;
-      if (prompt === undefined && commandsWake && runningCommands.length > 0) {
+      if (prompt === undefined && commandsWake && awaitedCommands().length > 0) {
         commandEnd ??= Deferred.makeUnsafe();
       }
+    }
+    if (
+      event.type === "tool.execution_start" &&
+      unknownRecord(event.data.arguments)?.detach === true
+    ) {
+      hasHadTasks = true;
     }
     if (event.agentId !== undefined) return;
     if (event.type === "system.notification" && event.data.kind.type === "shell_completed") {
@@ -1700,8 +1796,8 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       yield* boundedRpc(method, () => opened.applySandbox(sandbox));
     }
     const choice =
-      sandboxChoices.get(inheritFrom ?? opened.sessionId) ??
-      (threadId === undefined ? undefined : sandboxChoices.get(threadId));
+      sandboxChoices.get(memoryKey(inheritFrom ?? opened.sessionId)) ??
+      (threadId === undefined ? undefined : sandboxChoices.get(memoryKey(threadId)));
     if (choice !== undefined && !sessionChoice) {
       yield* boundedRpc(method, () => opened.invokeCommand("sandbox", `${choice} session`));
       const { enabled } = yield* boundedRpc(method, () => opened.sandboxState());
@@ -1741,10 +1837,12 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   });
 
   const adopt = Effect.fnUntraced(function* (next: CopilotSdkSession) {
-    const previousSessionId = session?.sessionId;
-    if (session !== undefined && previousSessionId !== next.sessionId) {
-      yield* silence(session);
-      yield* showCommands(session, []);
+    const previous = session;
+    const previousSessionId = previous?.sessionId;
+    if (previous !== undefined && previousSessionId !== next.sessionId) {
+      yield* silence(previous);
+      unendedCommands.clear();
+      yield* showCommands(previous, []);
       commandsWake = true;
       leftReplying = false;
     }
@@ -1769,6 +1867,13 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       off();
       options.onCommands?.(next.sessionId, []);
     };
+    if (previous !== undefined && previousSessionId !== next.sessionId) {
+      // Its MCP servers run until then. Waited for, as it could close a later resume of this session.
+      yield* sdk("session/close", () => previous.disconnect()).pipe(
+        Effect.timeout(CLOSE_TIMEOUT),
+        Effect.ignore,
+      );
+    }
     let currentMode =
       next.currentMode === undefined
         ? undefined
@@ -1864,7 +1969,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       replayedSummary.observe(event);
       const message = copilotSdkHistoryMessage(event);
       if (message !== undefined) yield* emit(sessionId, message);
-      for (const update of replay(event)) yield* emit(sessionId, update);
+      for (const update of yield* readEvent(event, () => replay(event))) {
+        yield* emit(sessionId, update);
+      }
     }
     for (const update of replayedSummary.take()) yield* emit(sessionId, update);
     return result;
@@ -1918,7 +2025,9 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         const [running] = yield* Effect.all(
           [
             // Asked for first: once the abort has ended the commands, Copilot no longer lists them.
-            commandReports === undefined ? Effect.succeed([]) : listShells(active),
+            commandReports === undefined
+              ? Effect.succeed([])
+              : listShells(active).pipe(Effect.orElseSucceed(() => runningCommands)),
             sdk("session/cancel", () => abortOnce(active)).pipe(
               Deferred.into(aborted),
               Effect.forkIn(scope, { startImmediately: true }),
@@ -2084,7 +2193,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
           agentId === undefined &&
           (type === "user.message" ||
             // A reaction to one of these can follow, and must not count as this turn's.
-            (runningCommands.length > 0 && type === "assistant.turn_end")),
+            (awaitedCommands().length > 0 && type === "assistant.turn_end")),
       ) ?? history[0];
     if (previous !== undefined) {
       yield* emit(active.sessionId, {
@@ -2537,7 +2646,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
     if (cancelCount !== cancelsAtStart) return yield* stopped;
     const current = makePrompt(active.sessionId, {
       messageId,
-      sentOverCommands: runningCommands.length > 0,
+      sentOverCommands: awaitedCommands().length > 0,
       followsReaction: reactions.count > 0,
     });
     activePrompt = current;
@@ -2573,13 +2682,15 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
         if (client.connected()) {
           [running] = yield* Effect.all(
             [
-              listShells(closing),
+              listShells(closing).pipe(Effect.orElseSucceed(() => runningCommands)),
               // A reply that goes on could start another command.
               abortReply(closing),
             ],
             { concurrency: "unbounded" },
           );
         }
+        // Copilot starts a command detached so that it outlives the session.
+        running = running.filter(({ isDetached }) => !isDetached);
         if (running.length > 0) yield* stopCommands(closing, running);
       }
       yield* sdk("session/close", () => client.stop()).pipe(
@@ -2649,6 +2760,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
             unsubscribe?.();
             unsubscribe = undefined;
             dropReactions();
+            unendedCommands.clear();
             session = undefined;
             promptUsage = undefined;
           }).pipe(Effect.andThen(Ref.set(started, undefined))),

@@ -52,7 +52,7 @@ merge conflict in its files, and before porting something that touches it. Paths
 - **Copilot's sandbox applies in threads** (`copilotSdkRuntime.ts`). Copilot leaves its saved
   sandbox setting to the host, so threads ran unconfined. A thread's own `/sandbox … session`
   choice is kept per thread as well as per session, because rewinds, forks, `/clear` and failed
-  loads start new sessions.
+  loads start new sessions. It holds for one provider instance, not for the thread under another.
 - **Approvals** (`copilotSdkEvents.ts`, `copilotSdkRuntime.ts`). Cards show the exact command,
   address or MCP call, not the model's description. Auto runs Copilot's Assisted review and
   accepts only what it approved; it used to answer every request with yes, like Full access.
@@ -77,7 +77,9 @@ merge conflict in its files, and before porting something that touches it. Paths
   for bash and cannot hold for Copilot's PowerShell on Windows.
 - **A steer joins the running turn** (`copilotSdkRuntime.ts`): Copilot's immediate mode, as in
   VS Code. It used to interrupt the turn, which killed the running tool. A follow-up sent before
-  Copilot has the first message waits in the queue; sent as a steer, Copilot ran it first.
+  Copilot has the first message waits in the queue; sent as a steer, Copilot ran it first. One that
+  arrives as Copilot goes idle is answered in a run of its own, so the turn stays open for it; ending
+  the turn made T3 Code send it a second time.
 - **A turn ends while its commands run** (`closePrompt` and `showReactions` in
   `copilotSdkRuntime.ts`). `session.idle` waits for every command, so a dev server kept a thread
   running for good; `assistant.idle` marks the end of the answer. Copilot replies once more when a
@@ -89,10 +91,14 @@ merge conflict in its files, and before porting something that touches it. Paths
   reaction has no user message to rewind to; one that showed a reaction first is named by its own
   message. Any rewind first ends what still runs, and is refused when that fails, because it
   restores files (`prepareRollback` in the shared ACP adapter).
-- **Stop ends what a command started, on Windows** (`endCopilotShells` in
-  `copilotSdkClient.ts`). Copilot ends only the command's shell there, foreground or background, so a
-  dev server kept its port after Stop. Windows reuses process numbers, so start times decide which
-  processes belong to that shell. Other systems are not checked.
+- **Stop, rewind and leaving a session end every command, and check that they did** (`stopCommands` in
+  `copilotSdkRuntime.ts`, `endCopilotShells` in `copilotSdkClient.ts`). On Windows Copilot ends only
+  the command's shell, foreground or background, so a dev server kept its port after Stop. Windows
+  reuses process numbers, so start times decide which processes belong to that shell. Copilot's
+  "cancelled" is not taken as proof: a command stays listed until it and what it started are gone,
+  and a rewind is refused until then. Other systems have only Copilot's word. Commands Copilot
+  starts detached count too, though it neither waits for them nor reports their end. Closing a
+  thread leaves those running, because outliving the session is what they are for.
 - **`/autopilot` stays on until it is sent again**, as in Copilot. It is the only way into Autopilot
   from T3 Code, so it is not blocked like `/plan`; the reply says that it stays on.
 - **Fusion drafts are not shown** (`isProvisionalCopilotText` in `copilotSdkEvents.ts`). A Fusion
