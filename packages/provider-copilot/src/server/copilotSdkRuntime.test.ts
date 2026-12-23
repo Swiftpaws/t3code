@@ -525,6 +525,38 @@ it.effect("times out an unresponsive CLI before a thread can hang on startup", (
   }).pipe(Effect.scoped),
 );
 
+it.effect("says once per thread that Copilot does not trust the folder", () =>
+  Effect.gen(function* () {
+    const shown: Array<string> = [];
+    const openAndAsk = Effect.gen(function* () {
+      const fakes = makeFakes();
+      const runtime = yield* makeCopilotSdkRuntime({
+        cwd: "/repo",
+        client: {
+          ...fakes.client,
+          createSession: async (config) => ({
+            ...(await fakes.client.createSession(config)),
+            untrusted: true,
+          }),
+        },
+      });
+      yield* runtime.handleSessionUpdate(({ update }) =>
+        Effect.sync(() => {
+          if (update.sessionUpdate === "notice") shown.push(update.title);
+        }),
+      );
+      yield* runtime.start();
+      fakes.setCommandResult({ kind: "text", text: "Done." });
+      yield* runtime.prompt({ prompt: [{ type: "text", text: "/usage" }] });
+      yield* runtime.prompt({ prompt: [{ type: "text", text: "/usage" }] });
+    }).pipe(Effect.scoped, Effect.provideService(AgentScopeThreadId, "untrusted-thread"));
+    yield* openAndAsk;
+    yield* openAndAsk;
+
+    assert.deepEqual(shown, ["Copilot does not trust this folder"]);
+  }),
+);
+
 it.effect("starts the client once across concurrent and subsequent session calls", () =>
   Effect.gen(function* () {
     const fakes = makeFakes();

@@ -8,6 +8,8 @@ import {
 } from "@microsoft/copilot-sdk";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- The SDK client is built synchronously, outside any Effect runtime.
 import * as NodeFS from "node:fs";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- As above.
+import * as NodePath from "node:path";
 
 import { unknownRecord } from "@t3tools/provider-acp/server/clientPolicy";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -127,6 +129,8 @@ export interface CopilotSdkSandboxState {
 }
 
 export interface CopilotSdkSession {
+  /** Copilot does not trust one of the session's folders, so the project's own setup is off. */
+  readonly untrusted?: boolean;
   readonly sessionId: string;
   readonly on: (handler: (event: SessionEvent) => void) => () => void;
   readonly send: (options: {
@@ -220,7 +224,7 @@ export interface CopilotSdkClient {
   readonly getQuota: () => Promise<CopilotSdkQuotaResult>;
   /** By default Copilot leaves out the commands that need a session; `all` lists those too. */
   readonly serverCommands: (all?: boolean) => Promise<ReadonlyArray<CopilotSdkCommand>>;
-  /** The skills a thread in `cwd` would load, read without opening a session. */
+  /** The skills a thread in `cwd` would load. */
   readonly discoverSkills: (cwd: string) => Promise<ReadonlyArray<CopilotSdkSkill>>;
   readonly listModels: () => Promise<CopilotSdkModelCatalog>;
   /** The user's own sandbox setting, or undefined when they never made a choice. */
@@ -737,6 +741,55 @@ export function makeCopilotSdkClient(input: {
       env: { ...definedEnvironment(input.env ?? {}), COPILOT_MCP_APPS: "true" },
     }),
   });
+  // Copilot expands `~`, but would look for a relative path inside the project.
+  const copilotHome = input.env?.COPILOT_HOME
+    ? NodePath.resolve(input.env.COPILOT_HOME)
+    : "~/.copilot";
+  /** Only a session can ask, so this opens a bare one. A check that fails counts as not trusted. */
+  const trusts = async (folder: string) => {
+    try {
+      const probe = await client.createSession({
+        workingDirectory: folder,
+        hooks: { enableRepositoryHooks: false, enableHostHooks: false },
+        tools: { availableTools: [] },
+      });
+      try {
+        // A trusted subfolder is not enough: hooks load from the whole repository.
+        const path = (await probe.rpc.metadata.snapshot()).workspace?.git_root ?? folder;
+        return (await probe.rpc.permissions.folderTrust.isTrusted({ path })).trusted;
+      } finally {
+        await probe.disconnect().catch(() => undefined);
+        await client.deleteSession(probe.sessionId).catch(() => undefined);
+      }
+    } catch {
+      return false;
+    }
+  };
+  const openSession = async (config: CopilotSdkSessionConfig, sessionId?: string) => {
+    const folders = [
+      config.workingDirectory ?? "",
+      ...(config.filesystem?.additionalDirectories ?? []),
+    ];
+    const untrusted = (await Promise.all(folders.map(trusts))).includes(false);
+    // Copilot leaves the trust check to the host. Discovery brings in the project's agents, which
+    // can start programs, and `lsp` starts whatever the project's `.github/lsp.json` names.
+    const options: SessionOptionsBase = untrusted
+      ? {
+          ...config,
+          enableConfigDiscovery: false,
+          hooks: { enableRepositoryHooks: false, directories: [`${copilotHome}/hooks`] },
+          skills: { directories: [`${copilotHome}/skills`, "~/.agents/skills"] },
+          agents: { directories: [`${copilotHome}/agents`] },
+          tools: { ...config.tools, excludedTools: ["lsp"] },
+          // Without discovery, Copilot leaves out its own GitHub server unless asked for it.
+          github: { mcp: {} },
+        }
+      : config;
+    const session = await (sessionId === undefined
+      ? client.createSession(options)
+      : client.resumeSession(sessionId, options));
+    return { ...wrapSession(await withoutImportedInstructions(session)), untrusted };
+  };
   return {
     start: () => client.start(),
     connected: () => {
@@ -776,8 +829,11 @@ export function makeCopilotSdkClient(input: {
     serverCommands: async (all) =>
       (await client.rpc.commands.list(all === true ? { includeUnavailable: true } : undefined))
         .commands,
-    discoverSkills: async (cwd) =>
-      (await client.rpc.skills.discover({ projectPaths: [cwd] })).skills,
+    discoverSkills: async (cwd) => {
+      const trusted = await trusts(cwd);
+      const { skills } = await client.rpc.skills.discover({ projectPaths: trusted ? [cwd] : [] });
+      return trusted ? skills : skills.filter((skill) => skill.source !== "plugin");
+    },
     listModels: () => client.rpc.models.list({}),
     savedSandbox: async () => {
       const saved = (await client.rpc.user.settings.get()).settings.sandbox;
@@ -797,10 +853,8 @@ export function makeCopilotSdkClient(input: {
       }
       return { ...policy, enabled };
     },
-    createSession: async (config) =>
-      wrapSession(await withoutImportedInstructions(await client.createSession(config))),
-    resumeSession: async (sessionId, config) =>
-      wrapSession(await withoutImportedInstructions(await client.resumeSession(sessionId, config))),
+    createSession: (config) => openSession(config),
+    resumeSession: (sessionId, config) => openSession(config, sessionId),
     fork: async (sessionId, toEventId) =>
       (
         await client.rpc.sessions.fork({

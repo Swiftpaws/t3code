@@ -1,6 +1,6 @@
 ---
 name: fork-research
-description: Research how other GitHub Copilot integrations behave (VS Code Copilot Chat, the Copilot CLI itself, Orca, sensslen's T3 Code provider and others) and propose what this fork's Copilot provider should adopt or fix. Use when the owner asks to research or compare Copilot integrations, or to check sensslen's branch for fixes. Produces proposals and changes no code until the owner approves. Fork-only; see FORK.md.
+description: Research how other GitHub Copilot integrations behave (VS Code Copilot Chat, the Copilot CLI itself, OpenClaw, IM.codes, Orca, Pi, sensslen's T3 Code provider and others) and propose what this fork's Copilot provider should adopt or fix. Use when the owner asks to research or compare Copilot integrations, or to check sensslen's branch for fixes. Produces proposals and changes no code until the owner approves. Fork-only; see FORK.md.
 ---
 
 # Research other Copilot integrations
@@ -16,7 +16,9 @@ Read `docs/fork/changes.md` first: what the fork carries, what it declined, and 
      git log --first-parent --oneline <reviewed>..refs/fork-check/sensslen
      ```
 
-   - Other integrations: their public docs, release notes and source.
+   - Other integrations: their public docs, release notes and source. VS Code, OpenClaw's plugin
+     (`openclaw/openclaw`, `extensions/copilot`) and IM.codes (`im4codes/imcodes`) use the same
+     SDK as this fork, so compare those first.
 2. For each behaviour worth comparing, note what they do, what the fork does (the code path), and
    a proposal: adopt, port a fix, or decline with a reason. Skip anything "Declined" covers unless
    its reason no longer holds.

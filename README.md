@@ -59,9 +59,9 @@ use the Copilot CLI, there's nothing new to install. What differs is how T3 Code
 | **Official**  | ACP, a shared language for all agents | The basics                 |
 | **This fork** | Copilot's own SDK, made by GitHub     | Copilot's full feature set |
 
-> [!WARNING]
-> A project can include scripts that Copilot runs automatically. Here they start without asking
-> you first, so only open projects you trust.
+> [!NOTE]
+> A project can include scripts that Copilot runs automatically. Here they stay off until Copilot
+> trusts the project: run `copilot` in its main folder once and choose to remember it.
 
 ## Get it
 

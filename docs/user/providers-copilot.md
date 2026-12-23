@@ -125,9 +125,9 @@ T3 Code session instructions are appended via the Copilot SDK `systemMessage` ho
 prepended to the first user message.
 
 Your own Copilot skills, custom agents and the hooks in your Copilot home (`~/.copilot/skills`,
-`~/.copilot/agents`, `~/.copilot/hooks`) load in T3 Code threads, as do a project's. So do GitHub's
-built-in MCP server and a project's `.mcp.json` when Copilot trusts the folder. Copilot extensions
-do not run in T3 Code.
+`~/.copilot/agents`, `~/.copilot/hooks`) load in T3 Code threads, as does GitHub's built-in MCP
+server. A project's own load when Copilot trusts the folder. Copilot extensions do not run in T3
+Code.
 
 Type `$` in the composer to pick a skill. Starting a message with a skill runs it; mentioned later
 in a message, the skill is left to the model to pick up. A skill named like one of Copilot's own
@@ -135,9 +135,21 @@ commands, such as `review`, is not listed, because Copilot runs its command inst
 After adding or editing a skill, send `/skills reload` in the open thread to refresh its skills.
 Copilot reports any loading errors or warnings in the thread.
 
-T3 Code does not ask whether you trust a project: its hooks, skills and agents run as soon as you
-start a thread there, even where the Copilot CLI would hold them back. A hook can approve tool
-calls on its own, including in Supervised mode, so open only projects you trust.
+### Trusting a project
+
+Until Copilot trusts a folder, its hooks, skills, agents and MCP servers stay off in T3 Code, and
+the thread tells you so. `AGENTS.md` and other instruction files still load. Language servers, your
+Copilot plugins and hooks in Copilot's `settings.json` are off there too.
+
+To trust a project, run `copilot` in its main folder on the computer T3 Code runs on, choose to
+remember the folder, then start a new thread. If you set `COPILOT_HOME` for T3 Code, set it there
+too. Its worktrees are then trusted as well. A thread with extra folders needs all of them trusted.
+
+Trust only projects you know: a hook can approve tool calls on its own, including in Supervised
+mode. Trusting just a subfolder of a repository is not enough, because its hooks come from the
+whole repository. Copilot's `/add-dir` and `/cwd` commands do not check trust, so use them only with
+projects you know. After you remove trust, an open thread keeps the project's setup until its
+session restarts.
 
 ## Rewind, forks, compaction, and commands
 

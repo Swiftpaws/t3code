@@ -20,6 +20,17 @@ merge conflict in its files, and before porting something that touches it. Paths
   warns below it. sensslen's `f93836f4a5` uses explicit skill folders and inline expansion
   instead; keep ours, because explicit folders skip personal hooks and agents, and inline
   expansion changes how ordinary messages are sent.
+- **A project runs nothing until Copilot trusts its folder** (`trusts` and `openSession` in
+  `copilotSdkClient.ts`, the notice in `copilotSdkRuntime.ts`). Copilot leaves this check to the
+  app: a project's hooks ran on the first message and could approve tool calls in Supervised mode.
+  Cut down from pull request 9 by io41, after how Pi does it. Turning off only the hooks is not
+  enough: a project's agents start MCP servers, and the `lsp` tool starts whatever
+  `.github/lsp.json` names. So discovery goes off, which also costs the user's plugins and
+  `settings.json` hooks there. Trusted folders keep the normal settings. The check asks about the
+  repository's main folder, because hooks load from there even when only a subfolder is trusted.
+  Left out on purpose: a separate message when the check fails, and a check on `/add-dir` and
+  `/cwd`, which only the user can send. A new SDK or CLI can add another way for a project to run
+  code, so try a hostile project again after an update.
 - **An instruction file is sent once** (`importedInstructionSourceIds` in `copilotSdkClient.ts`).
   Copilot loads a folder's `AGENTS.md` and also the `CLAUDE.md` beside it with its `@AGENTS.md`
   import expanded, so threads in such a repository paid for it twice. A source whose whole text
@@ -120,7 +131,7 @@ compatibility ranges are in `apps/server/src/provider/model-manifest.json`.
 
 Checked by `fork-update-sdk` and `fork-research` before proposing anything again.
 
-- A folder trust step before a project's hooks, skills and agents run.
+- A trust prompt or button in T3 Code: trust is given in the Copilot CLI, as Pi's is in Pi.
 - VS Code's other behaviours: always deferring MCP tools, a built-in tool allow-list, defaulting
   to the long context. No problem seen that they would fix.
 - Keeping one Copilot CLI running for skill reads: a read takes under a second.
@@ -150,7 +161,11 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   - Orca (`stablyai/orca` at `0fbbfbe`), plus Vibe Kanban, KiroCrew, OpenClaw and Emdash;
   - other T3 Code Copilot forks, and the automated review of upstream pull request 58691.
 
-- **Reviewed 2026-12-22:** Orca at `f1c767f`, Pi at `d9f5a45`, and VS Code's handling of Fusion.
+- **Reviewed 2026-12-22:** Orca at `f1c767f`, Pi (`earendil-works/pi`) at `d9f5a45`, and VS Code's
+  handling of Fusion. For folder trust only: VS Code at `52ebeee`, Orca at `a672c1e` and Pi at
+  `9df9d5d`. Pi is the closest model: it holds back what a project can run until the folder is
+  trusted, still loads `AGENTS.md`, and T3 Code's Pi provider says so in the thread.
+  OpenClaw at `31f3edc` and IM.codes at `92eeb96` had nothing to take for this.
 
 ## Known gaps
 

@@ -136,6 +136,14 @@ const COMMAND_ENDED_FIRST_NOTICE = {
   description: "Copilot may answer the command instead. If it does, send your message again.",
 } satisfies AcpSchema.SessionUpdate;
 
+const UNTRUSTED_NOTICE = {
+  sessionUpdate: "notice",
+  severity: "warning",
+  title: "Copilot does not trust this folder",
+  description:
+    "This project's hooks, skills, agents and MCP servers are off, and so are language servers and your plugins. To turn them on, run `copilot` on the server in the main folder of each project this thread uses, choose to remember it, then start a new thread.",
+} satisfies AcpSchema.SessionUpdate;
+
 const addUsage = (
   first: AcpSchema.PromptResponse["usage"],
   second: AcpSchema.PromptResponse["usage"],
@@ -442,6 +450,9 @@ const CANCELLED_IDLE_GRACE = "250 millis";
  */
 const sandboxChoices = new Map<string, "enable" | "disable">();
 
+/** Threads told that their folder is not trusted: sessions reopen too often to repeat it in each. */
+const toldUntrusted = new Set<string>();
+
 export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function* (
   options: CopilotSdkRuntimeOptions,
 ): Effect.fn.Return<CopilotSdkSessionRuntime, never, Scope.Scope> {
@@ -610,6 +621,14 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
       }),
       { discard: true },
     );
+  });
+
+  const announceUntrusted = Effect.suspend(() => {
+    if (session?.untrusted !== true) return Effect.void;
+    const key = threadId ?? session.sessionId;
+    if (toldUntrusted.has(key)) return Effect.void;
+    toldUntrusted.add(key);
+    return emit(session.sessionId, UNTRUSTED_NOTICE);
   });
 
   /** One read covers every change that came in before it. */
@@ -2314,7 +2333,7 @@ export const makeCopilotSdkRuntime = Effect.fn("makeCopilotSdkRuntime")(function
   const inShownTurn = <A, E>(run: Effect.Effect<A, E>) =>
     Effect.suspend(() => {
       inTurn = true;
-      return announceSignIns.pipe(Effect.andThen(run));
+      return announceUntrusted.pipe(Effect.andThen(announceSignIns), Effect.andThen(run));
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {

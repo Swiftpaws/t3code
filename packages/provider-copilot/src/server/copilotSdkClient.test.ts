@@ -1,8 +1,10 @@
-import { assert, it } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
+import { CopilotClient, type CopilotSession } from "@microsoft/copilot-sdk";
 
 import {
   copilotShellProcesses,
   importedInstructionSourceIds,
+  makeCopilotSdkClient,
   normalizeMcpAppTool,
 } from "./copilotSdkClient.ts";
 
@@ -65,4 +67,59 @@ it("ends only a command's shell and what it started, not programs that share its
   const withShell = (createdAtMs: number) => [...processes, { pid: 10, parentPid: 1, createdAtMs }];
   assert.deepEqual(copilotShellProcesses(withShell(at(0)), [shell]), [10, 11, 12]);
   assert.deepEqual(copilotShellProcesses(withShell(at(600)), [shell]), []);
+});
+
+it.each([
+  { name: "every project is trusted", trusted: ["/plain", "/repo"], untrusted: false },
+  { name: "only a subfolder is trusted", trusted: ["/plain", "/repo/docs"], untrusted: true },
+  { name: "the check fails", trusted: undefined, untrusted: true },
+])("holds back what a project can run unless Copilot trusts it: $name", async (scenario) => {
+  const session = (folder?: string) =>
+    ({
+      sessionId: "session",
+      rpc: {
+        metadata: {
+          snapshot: async () => ({
+            workspace: folder === "/repo/docs" ? { git_root: "/repo" } : null,
+          }),
+        },
+        permissions: {
+          folderTrust: {
+            isTrusted: async ({ path }: { path: string }) => {
+              if (scenario.trusted === undefined) throw new Error("unavailable");
+              return { trusted: scenario.trusted.includes(path) };
+            },
+          },
+        },
+      },
+      disconnect: async () => undefined,
+    }) as unknown as CopilotSession;
+  using create = vi
+    .spyOn(CopilotClient.prototype, "createSession")
+    .mockImplementation(async (config) => session(config.workingDirectory));
+  using resume = vi.spyOn(CopilotClient.prototype, "resumeSession").mockResolvedValue(session());
+  using _delete = vi.spyOn(CopilotClient.prototype, "deleteSession").mockResolvedValue(undefined);
+  const client = makeCopilotSdkClient({ command: "copilot", args: [], env: {} });
+  const config = {
+    workingDirectory: "/plain",
+    enableConfigDiscovery: true,
+    filesystem: { additionalDirectories: ["/repo/docs"] },
+    tools: { search: { enabled: true } },
+  };
+  const expected = scenario.untrusted
+    ? {
+        ...config,
+        enableConfigDiscovery: false,
+        hooks: { enableRepositoryHooks: false, directories: ["~/.copilot/hooks"] },
+        skills: { directories: ["~/.copilot/skills", "~/.agents/skills"] },
+        agents: { directories: ["~/.copilot/agents"] },
+        tools: { search: { enabled: true }, excludedTools: ["lsp"] },
+        github: { mcp: {} },
+      }
+    : config;
+
+  assert.strictEqual((await client.createSession(config)).untrusted, scenario.untrusted);
+  assert.deepEqual(create.mock.lastCall?.[0], expected);
+  assert.strictEqual((await client.resumeSession("old", config)).untrusted, scenario.untrusted);
+  assert.deepEqual(resume.mock.lastCall, ["old", expected]);
 });
