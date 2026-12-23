@@ -3,15 +3,24 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   type ChatAttachment,
   ChatAttachmentId,
+  EnvironmentId,
   type ModelSelection,
   RunId,
+  ThreadId,
 } from "@t3tools/contracts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
+  T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
@@ -89,9 +98,11 @@ describe("GitHubCopilotAdapter messages", () => {
       const listing = fake.hold("commands");
       fake.emit(event("commands.changed"));
       yield* Effect.promise(() => listing.entered);
-      const declined = yield* turn.steer("$grilling again").pipe(Effect.flip);
+      for (const text of ["$grilling again", "/plan again"]) {
+        const declined = yield* turn.steer(text).pipe(Effect.flip);
+        assert.strictEqual(declined._tag, "ProviderAdapterSteerDeclinedError");
+      }
       listing.release();
-      assert.strictEqual(declined._tag, "ProviderAdapterSteerDeclinedError");
       assert.lengthOf(fake.sent, 1);
 
       say("Built.", { idle: true });
@@ -148,8 +159,21 @@ describe("GitHubCopilotAdapter messages", () => {
 
   it.effect("shows Copilot's task list, and an MCP server that needs a sign-in", () =>
     Effect.gen(function* () {
-      const { fake, harness, begin } = yield* openCopilot();
+      // Copilot loads its servers while the session opens, and names them again later.
+      const loaded = (...names: ReadonlyArray<string>) =>
+        event("session.mcp_servers_loaded", {
+          servers: names.map((name) => ({ name, status: "needs-auth" })),
+        });
+      const { fake, harness, begin } = yield* openCopilot({
+        onOpen: (copilot) => copilot.emit(loaded("tracker")),
+      });
+      yield* settle;
       const turn = yield* begin("go");
+      const signIns = () =>
+        harness
+          .turnItems()
+          .flatMap((item) => (item.type === "system_notice" ? [item.mcpSignIn] : []));
+      assert.deepEqual(signIns(), [{ server: "tracker" }]);
       fake.setTodos([{ id: "t", title: "Read files", status: "in_progress" }]);
       fake.emit(event("session.todos_changed"));
       const { plan } = yield* harness.awaitEventOf("plan.updated");
@@ -157,24 +181,28 @@ describe("GitHubCopilotAdapter messages", () => {
         plan.kind === "todo_list" && plan.steps.map(({ text, status }) => [text, status]),
         [["Read files", "running"]],
       );
-      fake.emit(
-        event("session.mcp_servers_loaded", {
-          servers: [{ name: "tracker", status: "needs-auth" }],
-        }),
-      );
+      fake.emit(loaded("tracker", "wiki"));
       fake.emit(event("session.idle"));
       yield* turn.awaitTerminal();
-      const notices = harness
-        .turnItems()
-        .flatMap((item) => (item.type === "system_notice" ? [item.mcpSignIn] : []));
-      assert.deepEqual(notices, [{ server: "tracker" }]);
+      assert.deepEqual(signIns(), [{ server: "tracker" }, { server: "wiki" }]);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect("streams a command's output, and keeps it when the command leaves no result", () =>
+  it.effect("streams a reply and a command's output, and keeps it without a result", () =>
     Effect.gen(function* () {
       const { fake, harness, begin } = yield* openCopilot();
       const turn = yield* begin("go");
+      for (const [deltaContent, shown] of [
+        ["Buil", "Buil"],
+        ["ding", "Building"],
+        [" it", "Building it"],
+      ]) {
+        fake.emit(event("assistant.message_delta", { messageId: "m", deltaContent }));
+        yield* settle;
+        yield* TestClock.adjust("1 second");
+        yield* settle;
+        assert.strictEqual(harness.assistantText(turn), shown);
+      }
       const command = { toolCallId: "cmd-1" };
       fake.emit(
         event("tool.execution_start", {
@@ -200,7 +228,12 @@ describe("GitHubCopilotAdapter messages", () => {
 describe("GitHubCopilotAdapter prompts", () => {
   it.effect("tells Copilot its circumstances when they change, and only then", () =>
     Effect.gen(function* () {
-      const { fake, begin, say, thread } = yield* openCopilot();
+      const { fake, begin, say, thread } = yield* openCopilot({
+        models: [
+          { id: MODEL, name: "Model A" } as Model,
+          { id: "model-b", name: "Model B" } as Model,
+        ],
+      });
       const { attachments, paths } = yield* attach();
       const send = Effect.fnUntraced(function* (
         text: string,
@@ -238,13 +271,23 @@ describe("GitHubCopilotAdapter prompts", () => {
         `<external_note>B</external_note>\n\n${inMode("Plan", "four")}`,
       );
       assert.strictEqual(yield* send("five", { runtimePolicy: plan }), "five");
-      assert.strictEqual(yield* send("six"), inMode("Default", "six"));
+      assert.strictEqual(
+        yield* send("six", { modelSelection: { instanceId: INSTANCE_ID, model: "model-b" } }),
+        `${inMode("Default", "six")}\n\n[GitHub Copilot, model-b]`,
+      );
 
       const compacting = yield* thread.compact();
       yield* compacting.awaitTerminal();
       assert.strictEqual(
         yield* send("seven", { appContext: note("B") }),
         `<external_note>B</external_note>\n\n${inMode("Default", "seven")}\n\n[GitHub Copilot, model-a]`,
+      );
+      if (IS_BRIDGE) return;
+      // Copilot also makes room by itself, in a long turn.
+      fake.emit(event("session.compaction_complete", { success: true }));
+      assert.strictEqual(
+        yield* send("eight", { appContext: note("B") }),
+        `<external_note>B</external_note>\n\n${inMode("Default", "eight")}\n\n[GitHub Copilot, model-a]`,
       );
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
@@ -275,6 +318,8 @@ describe("GitHubCopilotAdapter prompts", () => {
         sent,
       );
       assert.match(harness.assistantText(), reply);
+      // Without this, rewinding to it would replace the session.
+      assert.strictEqual(harness.providerTurns()[0]?.nativeTurnRef?.strength, "strong");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -285,6 +330,7 @@ describe("GitHubCopilotAdapter prompts", () => {
       const context = "Conversation so far: hello.\n\nUser message:\n";
       yield* thread.turn(`${context}$grilling the plan`, { inlineContextLength: context.length });
       assert.include(fake.calls, "invoke:grilling:the plan");
+      assert.strictEqual(fake.sent[0]?.prompt, `${context.trim()}\n\nskill prompt`);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
@@ -299,6 +345,7 @@ describe("GitHubCopilotAdapter settings", () => {
       defaultReasoningEffort: "low",
       supportedContextTiers: ["default", "long_context"],
     } as Model,
+    { id: "model-c", name: "Model C", supportedReasoningEfforts: ["low", "high"] } as Model,
     { id: "auto", name: "Auto" } as Model,
   ];
   const tier = (id: string) => ({
@@ -336,26 +383,114 @@ describe("GitHubCopilotAdapter settings", () => {
       const settled = fake.calls.length;
       yield* thread.turn("two", { modelSelection: high });
       assert.lengthOf(fake.calls, settled + 1);
-      yield* thread.turn("three", { modelSelection: long, runtimePolicy: plan });
-      yield* thread.turn("four", { modelSelection: select("auto", { auto_tier: "max" }) });
+      yield* thread.turn("three", { modelSelection: long });
+      // As `/autopilot` leaves it.
+      fake.setMode("autopilot");
+      yield* thread.turn("four", { modelSelection: long, runtimePolicy: plan });
+      yield* thread.turn("five", { modelSelection: high });
+      yield* thread.turn("six", {
+        modelSelection: select("model-c", { reasoning_effort: "high" }),
+        runtimePolicy: { runtimeMode: "auto" },
+      });
+      assert.include(fake.calls, "permissions:assisted");
+      const auto = select("auto", { auto_tier: "max" });
+      yield* thread.turn("seven", { modelSelection: auto });
+
       const chosen = { modelId: "model-b", reasoningEffort: "high" };
+      const mode = IS_BRIDGE ? "interactive" : "autopilot";
+      const last = { modelId: "auto", autoTier: "max", contextTier: "default", mode };
       assert.deepEqual(seen, [
         { ...chosen, contextTier: "default", mode: "interactive" },
         { ...chosen, contextTier: "default", mode: "interactive" },
+        { ...chosen, contextTier: "long_context", mode: "interactive" },
         { ...chosen, contextTier: "long_context", mode: "plan" },
-        { modelId: "auto", autoTier: "max", contextTier: "default", mode: "interactive" },
+        { ...chosen, contextTier: "default", mode },
+        { ...chosen, modelId: "model-c", contextTier: "default", mode },
+        last,
       ]);
 
-      const refused = yield* thread
-        .startTurn("five", { modelSelection: select("gone") })
-        .pipe(Effect.flip);
-      // Lets the server keep what it could not deliver for the next attempt.
-      assert.isTrue(
-        refused._tag === "ProviderAdapterTurnStartError" && refused.refusedBeforePrompt,
-      );
+      const refuse = Effect.fnUntraced(function* (options: AdapterHarness.StartTurnOptions) {
+        const refused = yield* thread.startTurn("refused", options).pipe(Effect.flip);
+        // Lets the server keep what it could not deliver for the next attempt.
+        assert.isTrue(
+          refused._tag === "ProviderAdapterTurnStartError" && refused.refusedBeforePrompt,
+        );
+        return makeProviderFailure({ cause: refused }).message;
+      });
       // Only an error T3 Code knows by name shows its own text.
-      assert.include(makeProviderFailure({ cause: refused }).message, "Choose another model");
-      assert.lengthOf(fake.sent, 4);
+      assert.include(yield* refuse({ modelSelection: select("gone") }), "Choose another model");
+      assert.lengthOf(fake.sent, 7);
+      if (IS_BRIDGE) return;
+      // Copilot has the model by then, and not the mode.
+      fake.override.setMode = async () => {
+        throw new Error("Request session.mode.set failed with message: busy");
+      };
+      yield* refuse({ modelSelection: high, runtimePolicy: plan });
+      delete fake.override.setMode;
+      yield* thread.turn("eight", { modelSelection: auto });
+      assert.deepEqual(seen.at(-1), last);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("gives Copilot T3 Code's tools, the user's servers and the thread's folders", () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const threadId = ThreadId.make("thread:with-tools");
+      const secret = { name: "KEY", value: "k", sensitive: true };
+      const program = (yield* Path.Path).parse(process.execPath);
+      const PATH = { name: "PATH", value: program.dir, sensitive: false };
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("environment"),
+        threadId,
+        providerSessionId: "session",
+        providerInstanceId: INSTANCE_ID,
+        endpoint: "http://127.0.0.1/mcp",
+        authorizationHeader: "Bearer t3",
+        browserToolsAvailable: true,
+        capabilities: new Set(["preview"]),
+        tools: {
+          servers: [
+            {
+              name: "remote",
+              transport: { type: "http", url: "https://example.com/mcp", headers: [secret] },
+            },
+            {
+              name: "local",
+              transport: { type: "stdio", command: program.name, args: ["serve"], env: [PATH] },
+            },
+          ],
+          disabledSkills: [],
+          disabledAgentMcpServers: ["noisy"],
+          fingerprint: "1",
+        },
+      });
+      const { fake, environments } = yield* openCopilot({
+        open: {
+          threadId,
+          runtimePolicy: {
+            workspace: { folders: [], extraRoots: ["/shared"] },
+            environment: { GH_TOKEN: Redacted.make("gh") },
+          },
+        },
+      });
+      const { mcp, filesystem, systemMessage, tools } = fake.sessionConfig();
+      const { "t3-code": own, remote, local } = mcp?.servers ?? {};
+      assert.deepInclude(own, {
+        url: "http://127.0.0.1/mcp",
+        headers: { Authorization: "Bearer t3", "t3-tool-exposure": "deferred" },
+      });
+      assert.deepInclude(remote, { url: "https://example.com/mcp", headers: { KEY: "k" } });
+      // On Windows, Copilot starts a server only by its full path.
+      const found = local !== undefined && "command" in local ? local.command : undefined;
+      assert.strictEqual(found?.toLowerCase(), process.execPath.toLowerCase());
+      assert.deepInclude(local, { args: ["serve"], env: { PATH: program.dir } });
+      assert.deepEqual(mcp?.disabledServers, ["noisy"]);
+      assert.deepEqual(filesystem?.additionalDirectories, ["/shared"]);
+      assert.include(systemMessage?.content, T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim());
+      assert.include(systemMessage?.content, T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim());
+      if (IS_BRIDGE) return;
+      assert.isTrue(tools?.search?.enabled);
+      assert.deepInclude(environments[0], { GH_TOKEN: "gh", T3CODE_THREAD_ID: threadId });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
@@ -414,6 +549,7 @@ describe("GitHubCopilotAdapter events Copilot repeats or sends late", () => {
       const second = yield* thread.startTurn("two");
       const { messageId } = yield* fake.message(2);
       // Copilot has not read the message yet, so none of this is about it.
+      fake.runShells("server");
       fake.emit(sdkEvent("assistant.idle", {}));
       fake.emit(sdkEvent("session.idle", {}));
       fake.emit(
@@ -429,6 +565,7 @@ describe("GitHubCopilotAdapter events Copilot repeats or sends late", () => {
       say("Second.", { idle: true });
       assert.strictEqual((yield* second.awaitTerminal()).status, "completed");
       assert.strictEqual(harness.assistantText(second), "Second.");
+      assert.lengthOf(harness.turnItems(first), 1);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -567,9 +704,10 @@ describe("GitHubCopilotAdapter steering", () => {
   it.effect("is declined before Copilot has the prompt, and once its answer is complete", () =>
     Effect.gen(function* () {
       const { fake, harness, thread, say } = yield* openCopilot();
+      const preparing = fake.hold("permissionMode");
       const sending = fake.hold("send");
       const starting = yield* thread.startTurn("go").pipe(Effect.forkChild);
-      yield* Effect.promise(() => sending.entered);
+      yield* Effect.promise(() => preparing.entered);
       const { id: providerTurnId } = (yield* harness.awaitEventOf("provider_turn.updated"))
         .providerTurn;
       const steer = (text: string) =>
@@ -582,6 +720,9 @@ describe("GitHubCopilotAdapter steering", () => {
             message: AdapterHarness.turnMessage(text),
           }),
         );
+      assert.strictEqual((yield* steer("too early"))._tag, "ProviderAdapterSteerDeclinedError");
+      preparing.release();
+      yield* Effect.promise(() => sending.entered);
       assert.strictEqual((yield* steer("early"))._tag, "ProviderAdapterSteerDeclinedError");
       sending.release();
       const turn = yield* Fiber.join(starting);
@@ -643,23 +784,124 @@ describe("GitHubCopilotAdapter steering", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect.skipIf(IS_BRIDGE)("goes back to the server when Copilot never reads it", () =>
+  // The server sends one that failed or stays pending again, and one that was read never.
+  describe.skipIf(IS_BRIDGE)("native only", () => {
+    it.effect.each([
+      {
+        name: "is confirmed also when Copilot reads it late, as after a long command",
+        reads: true,
+        ends: "well",
+        outcome: ["Success", "completed"],
+      },
+      {
+        name: "goes back to the server when Copilot never reads it",
+        reads: false,
+        ends: "well",
+        outcome: ["Success", "pending"],
+      },
+      {
+        name: "goes back to the server when Copilot never reads it and a command still runs",
+        reads: false,
+        ends: "over a command",
+        outcome: ["Success", "pending"],
+      },
+      {
+        name: "goes back to the server when the turn fails before Copilot reads it",
+        reads: false,
+        ends: "at once",
+        outcome: ["Failure", undefined],
+      },
+    ])("$name", ({ reads, ends, outcome }) =>
+      Effect.gen(function* () {
+        const { fake, harness, begin, say, caughtUp } = yield* openCopilot();
+        const turn = yield* begin("go");
+        const steer = yield* turn.steer("pivot now").pipe(Effect.exit, Effect.forkChild);
+        const { messageId } = yield* fake.message(2);
+        yield* settle;
+        if (ends === "at once") {
+          fake.emit(event("session.error", { errorType: "query", message: "No model" }));
+        } else {
+          // Longer than the steer waits for Copilot to read it.
+          yield* TestClock.adjust("5 seconds");
+          if (reads) {
+            // While a command runs, a turn ends as soon as Copilot has nothing more to say.
+            fake.runShells("server");
+            say("Working.");
+            yield* caughtUp;
+            fake.read(messageId, "steering");
+          }
+          if (ends === "over a command") fake.runShells("server");
+          say("Done.", { idle: !reads && ends === "well" });
+          yield* caughtUp;
+          yield* TestClock.adjust("5 seconds");
+        }
+        yield* turn.awaitTerminal();
+        const { _tag } = yield* Fiber.join(steer);
+        assert.deepEqual([_tag, harness.eventsOf("steer.updated").at(-1)?.status], outcome);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+  });
+});
+
+describe("GitHubCopilotAdapter end of a turn", () => {
+  const stopped = (reason: string) => (requestId: string) =>
+    event("session.autopilot_stopped", { reason, requestId });
+
+  it.effect.each([
+    {
+      when: "a hook or policy blocks the message",
+      // Copilot never takes it up then.
+      isRead: false,
+      says: (originatingMessageId: string) =>
+        event("session.warning", {
+          warningType: "policy_blocked",
+          message: "Blocked.",
+          originatingMessageId,
+        }),
+      status: "failed",
+    },
+    { when: "Autopilot fails", isRead: true, says: stopped("error"), status: "failed" },
+    {
+      when: "Autopilot reaches its limit",
+      isRead: true,
+      says: stopped("cap_reached"),
+      status: "failed",
+    },
+    { when: "Autopilot is stopped", isRead: true, says: stopped("aborted"), status: "cancelled" },
+    {
+      when: "Copilot breaks off by itself",
+      isRead: true,
+      says: () => event("session.idle", { aborted: true }),
+      status: "cancelled",
+    },
+  ])("is $status when $when", ({ isRead, says, status }) =>
     Effect.gen(function* () {
-      const { fake, harness, begin, say, caughtUp } = yield* openCopilot();
-      const turn = yield* begin("go");
-      const steer = yield* turn.steer("pivot now").pipe(Effect.exit, Effect.forkChild);
-      yield* fake.message(2);
+      const { fake, thread } = yield* openCopilot();
+      const turn = yield* thread.startTurn("go");
+      const { messageId } = yield* fake.message(1);
+      if (isRead) fake.read(messageId);
+      fake.emit(says(messageId));
       yield* settle;
-      // Longer than the steer waits for Copilot to read it.
       yield* TestClock.adjust("5 seconds");
-      say("Done.", { idle: true });
-      yield* caughtUp;
-      yield* TestClock.adjust("5 seconds");
-      yield* turn.awaitTerminal();
-      const failed = (yield* Fiber.join(steer))._tag === "Failure";
-      const pending = harness.eventsOf("steer.updated").at(-1)?.status === "pending";
-      // The server sends it again for either, so not for both.
-      assert.notStrictEqual(failed, pending);
+      assert.strictEqual((yield* turn.awaitTerminal()).status, status);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("waits through a failed hook and Autopilot's pauses, and shows its summary", () =>
+    Effect.gen(function* () {
+      const { fake, harness, begin } = yield* openCopilot();
+      const turn = yield* begin("go");
+      fake.emit(event("session.error", { errorType: "hook", message: "exit 1" }));
+      fake.setMode("autopilot");
+      fake.runShells("server");
+      fake.emit(event("assistant.idle"));
+      fake.emit(event("session.idle", { mode: "autopilot" }));
+      yield* settle;
+      assert.deepEqual(harness.terminals(), []);
+      fake.emit(sdkEvent("session.task_complete", { success: true, summary: "All built." }));
+      fake.emit(stopped("task_complete")(turn.copilotMessageId));
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+      assert.strictEqual(harness.assistantText(turn), "All built.");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
@@ -701,14 +943,17 @@ describe("GitHubCopilotAdapter compaction", () => {
         running.resolve();
         return aborted.promise;
       };
-      fake.override.abortCompaction = async () =>
+      fake.override.abortCompaction = async () => {
+        fake.calls.push("abort-compaction");
         aborted.reject(
           new Error("Request session.history.compact failed with message: Compaction Cancelled"),
         );
+      };
       const turn = yield* thread.compact();
       yield* Effect.promise(() => running.promise);
       yield* turn.interrupt();
       assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
+      assert.include(fake.calls, "abort-compaction");
       assert.isFalse(compacted(harness.turnItems(turn)));
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
@@ -732,7 +977,7 @@ describe("GitHubCopilotAdapter process", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect("passes a tool's app, and a Stop for one agent, on to Copilot", () =>
+  it.effect("passes a tool's app, a sign-in and a Stop for one agent on to Copilot", () =>
     Effect.gen(function* () {
       const { fake, harness, thread, begin } = yield* openCopilot();
       yield* begin("go");
@@ -758,6 +1003,17 @@ describe("GitHubCopilotAdapter process", () => {
 
       yield* harness.session.stopSubagent!({ providerThread, nativeTaskId: "task-1" });
       assert.include(fake.calls, "cancel:task-1");
+
+      fake.override.mcpServerStatus = async () => "connected";
+      const signIn = yield* harness.session.mcpSignIn!.start({ providerThread, server });
+      assert.deepEqual(signIn, { authorizationUrl: null });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("ends with the session", () =>
+    Effect.gen(function* () {
+      const { fake } = yield* Effect.scoped(openCopilot());
+      assert.deepEqual([fake.starts(), fake.stops()], [1, 1]);
+    }).pipe(Effect.provide(testLayer)),
   );
 });

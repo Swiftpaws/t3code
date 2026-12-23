@@ -54,6 +54,7 @@ export const makeCopilotFixture = Effect.fnUntraced(function* (
     ...options,
   });
   const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+  const environments: Array<NodeJS.ProcessEnv> = [];
   const common = {
     instanceId: INSTANCE_ID,
     settings: SETTINGS,
@@ -71,13 +72,19 @@ export const makeCopilotFixture = Effect.fnUntraced(function* (
         selfInvocation: yield* resolveSelfInvocation(),
         makeRuntime: (input) => makeCopilotSdkRuntime({ ...input, client: fake.client }),
       })
-    : makeGitHubCopilotAdapter({ ...common, makeClient: () => fake.client });
-  return { fake, adapter, offers };
+    : makeGitHubCopilotAdapter({
+        ...common,
+        makeClient: (environment) => {
+          environments.push(environment);
+          return fake.client;
+        },
+      });
+  return { fake, adapter, offers, environments };
 });
 
 /** An open thread, with what most tests do to Copilot and to a turn. */
 export const openCopilot = Effect.fnUntraced(function* (options: CopilotFixtureOptions = {}) {
-  const { fake, adapter, offers } = yield* makeCopilotFixture(options);
+  const { fake, adapter, offers, environments } = yield* makeCopilotFixture(options);
   const harness = yield* AdapterHarness.open(adapter, {
     cwd: "/repo",
     model: MODEL,
@@ -143,7 +150,19 @@ export const openCopilot = Effect.fnUntraced(function* (options: CopilotFixtureO
     return Effect.promise(() => listing.entered).pipe(Effect.andThen(settle));
   });
 
-  return { fake, adapter, offers, harness, thread, begin, say, ask, card, caughtUp };
+  return {
+    fake,
+    adapter,
+    offers,
+    environments,
+    harness,
+    thread,
+    begin,
+    say,
+    ask,
+    card,
+    caughtUp,
+  };
 });
 
 /** `onAbort` of a Copilot that stops at once. */

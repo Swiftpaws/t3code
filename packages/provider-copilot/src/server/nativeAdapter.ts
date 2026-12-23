@@ -1644,7 +1644,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       yield* locked(
         Effect.suspend(() => {
           forget(thread);
-          thread.commandsWake = false;
           thread.isStopped = true;
           return refuseCards;
         }),
@@ -1975,7 +1974,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           : yield* runCommand(thread, current, command, composed.message);
       if (message === undefined) return;
       const pause = {};
-      const messageId = yield* whenQuiet(thread, current, (isNow) =>
+      yield* whenQuiet(thread, current, (isNow) =>
         thread.session
           .send(message, () => {
             if (!isNow()) return false;
@@ -1983,6 +1982,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
             pauses.add(pause);
             current.sendPause = pause;
             current.phase = "sending";
+            thread.commandsWake = true;
             current.isReaction = false;
             current.isSilent = false;
             current.sentOverCommands = thread.isReactionLate || awaitedCommands(thread).length > 0;
@@ -2000,9 +2000,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
             ),
           ),
       );
-      if (messageId === undefined && !current.isInterrupted) {
-        return yield* protocolError("Copilot did not take the message.");
-      }
     });
 
     const startDispatch = (thread: OpenThread, current: Turn) =>
@@ -2090,10 +2087,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           displayPrompt: message.text.slice(inlineContextLength).trim(),
           images: composed.images,
         };
-      }
-      if (outcome.type === "model") {
-        yield* thread.session.configure({ model: outcome.model });
-        thread.applied = undefined;
       }
       const text =
         t3OwnedCommand(name) === "permissions"
@@ -2224,7 +2217,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       yield* locked(
         Effect.sync(() => {
           thread.commands = left;
-          thread.commandsWake = false;
           thread.isStopped = true;
         }),
       );
@@ -2289,7 +2281,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
             const decide = Effect.suspend(() => endIfOnlyCommandsRun(thread, current, false));
             return yield* soon(thread, current, REACTION_WAIT, decide);
           }
-          thread.commandsWake = true;
           thread.commands = left.value.tasks.commands;
           yield* endReply(thread, current, { status: "completed" });
         }),
@@ -2643,10 +2634,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           ),
         );
       }
-      const finishIdle = Effect.suspend(() => {
-        thread.commandsWake = true;
-        return endReply(thread, current, { status: "completed" }, isDetached);
-      });
+      const finishIdle = endReply(thread, current, { status: "completed" }, isDetached);
       if (!hasUnreadSteer(current)) return yield* finishIdle;
       // Copilot got it while going idle, and answers it in a run of its own.
       current.isClosing = true;
@@ -2700,7 +2688,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       if (current.isInterrupted) return yield* Deferred.succeed(current.silenced, undefined);
       const error = thread.session.explain(data);
       if (error._tag === "CopilotProcessLostError") return yield* lose(thread, error);
-      thread.commandsWake = true;
       yield* endReply(thread, current, { status: "failed", failure: failureOf(error) });
     });
 

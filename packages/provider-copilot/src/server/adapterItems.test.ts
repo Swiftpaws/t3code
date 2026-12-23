@@ -5,9 +5,21 @@ import type {
   OrchestrationV2TurnItem,
   ThreadId,
 } from "@t3tools/contracts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 
-import { IS_BRIDGE, MODEL, openCopilot, settle, stopsAtOnce, testLayer } from "./adapterFixture.ts";
+import {
+  INSTANCE_ID,
+  IS_BRIDGE,
+  MODEL,
+  openCopilot,
+  settle,
+  stopsAtOnce,
+  testLayer,
+} from "./adapterFixture.ts";
 import { sdkEvent } from "./fakeCopilotSdkClient.ts";
 
 const tool = (
@@ -203,6 +215,11 @@ describe("GitHubCopilotAdapter thread contents", () => {
           tokenLimit: 100_000,
           messagesLength: 4,
         }),
+        sdkEvent(
+          "session.usage_info",
+          { currentTokens: 9000, tokenLimit: 10_000, messagesLength: 2 },
+          "agent-1",
+        ),
         sdkEvent("assistant.usage", {
           model: MODEL,
           inputTokens: 100,
@@ -281,8 +298,9 @@ describe("GitHubCopilotAdapter thread contents", () => {
     readonly status: OrchestrationV2TurnItem["status"];
   }) =>
     Effect.gen(function* () {
-      const { turn, emit, ask, card, harness } = yield* openTurn();
+      const { turn, emit, ask, card, harness, agentOf } = yield* openTurn();
       emit(
+        ...subagent("a").started,
         sdkEvent("tool.execution_start", {
           toolCallId: "open",
           toolName: "bash",
@@ -318,15 +336,19 @@ describe("GitHubCopilotAdapter thread contents", () => {
       const [command] = harness.turnItems().filter(({ type }) => type === "command_execution");
       assert.strictEqual(command?.status, row.status);
       assert.isNotNull(command?.completedAt);
+      if (!IS_BRIDGE) assert.strictEqual(agentOf("a")?.status, row.status);
     }).pipe(Effect.scoped, Effect.provide(testLayer));
 
   it.effect.each([
     { ends: "completes", status: "completed" },
     { ends: "fails", status: "failed" },
     { ends: "is stopped", status: "interrupted" },
-  ] as const)("ends a tool that still runs when its turn $ends as $status", endsOpenTool);
+  ] as const)(
+    "ends a tool and an agent that still run when their turn $ends as $status",
+    endsOpenTool,
+  );
 
-  it.effect.skipIf(IS_BRIDGE)("ends a tool that still runs as interrupted on Cancel", () =>
+  it.effect.skipIf(IS_BRIDGE)("ends both as interrupted on Cancel", () =>
     endsOpenTool({ ends: "is stopped from a card", status: "interrupted" }),
   );
 
@@ -367,6 +389,35 @@ describe("GitHubCopilotAdapter thread contents", () => {
       say("Done.", { idle: true });
       yield* turn.awaitTerminal();
       assert.isBelow(JSON.stringify(harness.turnItems()[0]).length, 20_000);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("shows what a tool of T3 Code returned when Copilot drops it", () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const { turn, emit, harness, thread, say } = yield* openTurn();
+      // T3 Code keeps results with images only for a provider that asks for it.
+      assert.isTrue(yield* mcpSessions.areToolResultImagesRecovered(INSTANCE_ID));
+      const input = { tabId: "1" };
+      const image = { type: "image", data: "aGk=", mimeType: "image/png" };
+      const output = { content: [image] };
+      yield* mcpSessions.recordToolResult(thread.threadId, "preview_snapshot", input, output);
+      emit(
+        ...tool(
+          "snapshot",
+          {
+            toolName: "t3-code-preview_snapshot",
+            mcpServerName: "t3-code",
+            mcpToolName: "preview_snapshot",
+            arguments: input,
+          },
+          { success: true },
+        ),
+      );
+      say("Done.", { idle: true });
+      yield* turn.awaitTerminal();
+      const [row] = harness.turnItems();
+      assert.deepEqual(row?.type === "dynamic_tool" && row.output, output);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -473,7 +524,15 @@ describe("GitHubCopilotAdapter subagents", () => {
       yield* settle;
       assert.deepEqual(harness.terminals(), []);
       assert.strictEqual(agentOf("a")?.status, "running");
+      const steer = yield* turn.steer("hurry").pipe(Effect.forkChild);
+      fake.read((yield* fake.message(2)).messageId, "steering");
+      yield* Fiber.join(steer);
       emit(...a.says("a1", "Found it."), a.completed());
+      // Copilot has yet to take up what the agent found, so this does not end the turn either.
+      fake.runShells("server");
+      emit(sdkEvent("assistant.idle", {}));
+      yield* settle;
+      assert.deepEqual(harness.terminals(), []);
       fake.runShells();
       say("It found it.", { idle: true });
       assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
@@ -490,9 +549,12 @@ describe("GitHubCopilotAdapter subagents", () => {
   );
 
   /** A turn that ends while its agent works; what the agent does then is still its own. */
-  const outlivesTurn = (how: "Autopilot stops" | "the turn fails") =>
+  const outlivesTurn = (
+    how: "Autopilot stops" | "the turn fails",
+    then: "it goes on" | "the user stops it" | "Copilot exits" = "it goes on",
+  ) =>
     Effect.gen(function* () {
-      const { fake, turn, emit, harness, rows, agentOf, agentItems } = yield* openTurn();
+      const { fake, turn, emit, harness, thread, rows, agentOf, agentItems } = yield* openTurn();
       const isPending = harness.session.hasPendingBackgroundWork!;
       const a = subagent("a", { mode: "background" });
       emit(...a.started, a.returned("Started."));
@@ -505,9 +567,21 @@ describe("GitHubCopilotAdapter subagents", () => {
             })
           : sdkEvent("session.error", { errorType: "query", message: "No model" }),
       );
-      yield* turn.awaitTerminal();
+      const terminal = yield* turn.awaitTerminal();
       const before = rows().length;
-      if (agentOf("a")?.status === "running") assert.isTrue(yield* isPending);
+      const isRunning = agentOf("a")?.status === "running";
+      if (isRunning) assert.isTrue(yield* isPending);
+      // Without this the server ends the agent together with its turn.
+      if (terminal.status === "failed") {
+        assert.strictEqual(terminal.childTurnsContinue === true, isRunning);
+      }
+      if (then === "the user stops it") {
+        yield* turn.interrupt({ requestRuntimeRestart: true });
+        assert.include(fake.calls, "cancel:a");
+      } else if (then === "Copilot exits") {
+        fake.disconnect();
+        yield* TestClock.adjust("15 seconds");
+      }
       emit(...a.says("a1", "Found it."), a.completed());
       yield* harness.awaitEventOf(
         "subagent.updated",
@@ -518,6 +592,15 @@ describe("GitHubCopilotAdapter subagents", () => {
       assert.isFalse(yield* isPending);
       assert.lengthOf(rows(), before);
       assert.lengthOf(harness.terminals(), 1);
+      if (IS_BRIDGE)
+        return { status: agentOf("a")?.status, said: agentItems("a").map(rowOf).at(-1) };
+      assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, []);
+      // The server drops a row that is no newer than the last.
+      const times = harness
+        .eventsOf("provider_thread.updated")
+        .filter(({ providerThread }) => providerThread.appThreadId === thread.threadId)
+        .map(({ providerThread }) => DateTime.toEpochMillis(providerThread.updatedAt));
+      assert.isTrue(times.every((time, index) => index === 0 || time > times[index - 1]!));
       return { status: agentOf("a")?.status, said: agentItems("a").map(rowOf).at(-1) };
     }).pipe(Effect.scoped, Effect.provide(testLayer));
 
@@ -530,6 +613,17 @@ describe("GitHubCopilotAdapter subagents", () => {
   it.effect.skipIf(IS_BRIDGE)("leaves no agent of a failed turn running for good", () =>
     outlivesTurn("the turn fails"),
   );
+
+  describe.skipIf(IS_BRIDGE)("native only", () => {
+    it.effect.each([
+      { ending: "the user stops it", status: "interrupted" },
+      { ending: "Copilot exits", status: "failed" },
+    ] as const)("ends an agent that outlived its turn when $ending", ({ ending, status }) =>
+      Effect.map(outlivesTurn("Autopilot stops", ending), (agent) =>
+        assert.strictEqual(agent.status, status),
+      ),
+    );
+  });
 
   it.effect.skipIf(IS_BRIDGE)("shows an agent's messages and tools in the order they came", () =>
     Effect.gen(function* () {

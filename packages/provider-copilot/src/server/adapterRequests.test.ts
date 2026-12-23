@@ -5,9 +5,10 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
 import { IS_BRIDGE, openCopilot, settle, stopsAtOnce, testLayer } from "./adapterFixture.ts";
-import { fakeSdkEvent as event } from "./fakeCopilotSdkClient.ts";
+import { type FakeCopilotVoice, fakeSdkEvent as event } from "./fakeCopilotSdkClient.ts";
 
 type Invocation = Partial<Parameters<PermissionHandler>[1]>;
+type Interaction = NonNullable<ReturnType<FakeCopilotVoice["sessionConfig"]>["interaction"]>;
 
 const shell = (toolCallId: string) => ({ kind: "shell", toolCallId, fullCommandText: toolCallId });
 
@@ -244,17 +245,38 @@ describe("GitHubCopilotAdapter approvals", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect("puts Copilot's question to the user and returns the answer", () =>
+  it.effect.each([
+    {
+      what: "question",
+      asks: ({ onUserInputRequest }: Interaction) =>
+        onUserInputRequest!(
+          { question: "Which color?", choices: ["red", "blue"], allowFreeform: true },
+          { sessionId: "copilot-session-1" },
+        ),
+      answers: { answer: "blue" },
+      reply: { answer: "blue", wasFreeform: false },
+    },
+    {
+      what: "form",
+      asks: ({ onElicitationRequest }: Interaction) =>
+        onElicitationRequest!({
+          sessionId: "copilot-session-1",
+          message: "Which color?",
+          requestedSchema: {
+            type: "object",
+            properties: { color: { type: "string", enum: ["red", "blue"] } },
+            required: ["color"],
+          },
+        }),
+      answers: { color: "blue" },
+      reply: { action: "accept", content: { color: "blue" } },
+    },
+  ])("puts Copilot's $what to the user and returns the answer", ({ asks, answers, reply }) =>
     Effect.gen(function* () {
       let answer: unknown;
       const { harness, thread } = yield* openCopilot({
         onSend: ({ messageId }, copilot) => {
-          void Promise.resolve(
-            copilot.sessionConfig().interaction!.onUserInputRequest!(
-              { question: "Which color?", choices: ["red", "blue"], allowFreeform: true },
-              { sessionId: "copilot-session-1" },
-            ),
-          ).then((response) => {
+          void Promise.resolve(asks(copilot.sessionConfig().interaction!)).then((response) => {
             answer = response;
             copilot.answer(messageId, "Done.");
           });
@@ -262,7 +284,7 @@ describe("GitHubCopilotAdapter approvals", () => {
       });
       const turn = yield* thread.startTurn("one");
       const { id: requestId } = yield* turn.awaitRequest();
-      yield* turn.respond({ requestId, answers: { answer: "blue" } });
+      yield* turn.respond({ requestId, answers });
       yield* turn.awaitTerminal();
       const asked = harness
         .turnItems()
@@ -271,7 +293,7 @@ describe("GitHubCopilotAdapter approvals", () => {
         asked.map(({ question, options }) => [question, options.map(({ label }) => label)]),
         [["Which color?", ["red", "blue"]]],
       );
-      assert.deepEqual(answer, { answer: "blue", wasFreeform: false });
+      assert.deepEqual(answer, reply);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -300,6 +322,8 @@ describe("GitHubCopilotAdapter approvals", () => {
       const answer = ask(shell("rm x"));
       const { requestId, threadId } = yield* card("rm x");
       assert.strictEqual(threadId, thread.threadId);
+      // Lets the user say why they decline.
+      assert.deepInclude(harness.requests()[0]?.responseCapability, { supportsFeedback: true });
       yield* turn.respond({ requestId, decision: "decline" });
       const result = yield* Effect.promise(() => answer);
       // Without a reason Copilot ends the whole turn instead of carrying on.
@@ -340,8 +364,26 @@ describe("GitHubCopilotAdapter approvals", () => {
       yield* turn.respond({ requestId: keptId, decision: "accept" });
       assert.deepEqual(yield* Effect.promise(() => kept), { kind: "approve-once" });
       assert.notInclude(fake.calls, "abort");
+
+      const form = fake.sessionConfig().interaction!.onElicitationRequest!({
+        sessionId: "copilot-session-1",
+        requestId: "form",
+        message: "Name?",
+        requestedSchema: { type: "object", properties: { name: { type: "string" } } },
+      });
+      yield* turn.awaitRequest(({ kind }) => kind === "user_input");
+      fake.emit(event("elicitation.completed", { requestId: "form" }));
+      assert.deepEqual(yield* Effect.promise(async () => form), { action: "cancel" });
+
       say("Done.", { idle: true });
       assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+      // The answered one is the server's to close.
+      const kinds = harness.requests().map(({ id, status }) => [id === keptId, status]);
+      assert.deepEqual(kinds, [
+        [true, "pending"],
+        [false, "cancelled"],
+        [false, "cancelled"],
+      ]);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -470,7 +512,9 @@ describe("GitHubCopilotAdapter Stop", () => {
         ({ turnItem }) =>
           turnItem.type === "user_input_request" && turnItem.questions[0]?.id === "name",
       );
-      const stop = yield* turn.interrupt(USER_STOP).pipe(Effect.forkChild);
+      const stop = yield* Effect.all([turn.interrupt(USER_STOP), turn.interrupt(USER_STOP)], {
+        concurrency: "unbounded",
+      }).pipe(Effect.forkChild);
 
       assert.deepEqual(yield* Effect.promise(() => approval), { kind: "reject" });
       assert.isTrue(yield* Effect.promise(() => question));
@@ -498,6 +542,7 @@ describe("GitHubCopilotAdapter Stop", () => {
       const { fake, harness, begin, ask } = yield* openCopilot({ onAbort: stopsAtOnce });
       const turn = yield* begin("go");
       fake.runShells("dev-server");
+      fake.runForegroundShell("build");
       yield* settle;
       const abort = fake.hold("abort");
       const stop = yield* turn.interrupt(USER_STOP).pipe(Effect.forkChild);
@@ -516,6 +561,7 @@ describe("GitHubCopilotAdapter Stop", () => {
       yield* TestClock.adjust("3 seconds");
       yield* settle;
       assert.include(fake.calls, "cancel-task:dev-server");
+      assert.include(fake.calls, "cancel-task:build");
       assert.deepEqual(harness.terminals(), []);
 
       abort.release();
@@ -614,7 +660,9 @@ describe("GitHubCopilotAdapter Stop", () => {
 
   it.effect("does not send a message stopped while it was prepared", () =>
     Effect.gen(function* () {
-      const { fake, harness, thread, begin, say } = yield* openCopilot({ onAbort: stopsAtOnce });
+      // Copilot has nothing to stop, so it says nothing either.
+      const { fake, harness, thread, begin, say } = yield* openCopilot();
+      const abort = fake.hold("abort");
       const check = fake.hold("permissionMode");
       const starting = yield* thread.startTurn("go").pipe(Effect.forkChild);
       yield* Effect.promise(() => check.entered);
@@ -626,8 +674,10 @@ describe("GitHubCopilotAdapter Stop", () => {
           ...USER_STOP,
         })
         .pipe(Effect.forkChild);
-      yield* settle;
+      yield* Effect.promise(() => abort.entered);
       check.release();
+      yield* settle;
+      abort.release();
       yield* Fiber.join(stop);
       yield* Fiber.await(starting);
       const terminal = yield* harness.awaitEventOf("turn.terminal");
@@ -636,6 +686,56 @@ describe("GitHubCopilotAdapter Stop", () => {
       if (!IS_BRIDGE) assert.isTrue(terminal.promptDropped);
       assert.lengthOf(fake.sent, 0);
 
+      const next = yield* begin("next");
+      // Copilot has not been told yet how T3 Code works.
+      assert.include(fake.sent[0]?.prompt, "<t3_code_instructions>");
+      say("Next.", { idle: true });
+      assert.strictEqual((yield* next.awaitTerminal()).status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.skipIf(IS_BRIDGE)("stops a message on its way only once Copilot has it", () =>
+    Effect.gen(function* () {
+      const { fake, harness, thread } = yield* openCopilot({ onAbort: stopsAtOnce });
+      const sending = fake.hold("send");
+      const starting = yield* thread.startTurn("go").pipe(Effect.forkChild);
+      yield* Effect.promise(() => sending.entered);
+      const { providerTurn } = yield* harness.awaitEventOf("provider_turn.updated");
+      const stop = yield* harness.session
+        .interruptTurn({
+          providerThread: thread.currentProviderThread(),
+          providerTurnId: providerTurn.id,
+          ...USER_STOP,
+        })
+        .pipe(Effect.forkChild);
+      yield* settle;
+      assert.notInclude(fake.calls, "abort");
+      sending.release();
+      yield* Fiber.join(stop);
+      yield* Fiber.await(starting);
+      assert.include(fake.calls, "abort");
+      assert.strictEqual((yield* harness.awaitEventOf("turn.terminal")).status, "interrupted");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.skipIf(IS_BRIDGE)("ends a turn stopped just as Copilot had finished", () =>
+    Effect.gen(function* () {
+      // Copilot has nothing left to stop, so it says nothing.
+      const { fake, begin, say } = yield* openCopilot();
+      const turn = yield* begin("go");
+      fake.runShells("server");
+      yield* settle;
+      const listing = fake.hold("tasks");
+      say("Done.");
+      yield* Effect.promise(() => listing.entered);
+      const stop = yield* turn.interrupt(USER_STOP).pipe(Effect.forkChild);
+      yield* settle;
+      yield* TestClock.adjust("1 second");
+      yield* settle;
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
+      yield* Fiber.join(stop);
+
+      // The list Copilot never came back with holds nothing up.
       const next = yield* begin("next");
       say("Next.", { idle: true });
       assert.strictEqual((yield* next.awaitTerminal()).status, "completed");

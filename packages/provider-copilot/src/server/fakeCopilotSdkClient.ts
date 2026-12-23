@@ -46,6 +46,8 @@ export interface FakeSdkClientOptions {
   readonly onSend?: (message: FakeSentMessage, copilot: FakeCopilotVoice) => void;
   readonly onAbort?: (copilot: FakeCopilotVoice) => void;
   readonly onCreate?: () => Promise<void>;
+  /** Runs once T3 Code listens to a session, while it is still being opened. */
+  readonly onOpen?: (copilot: FakeCopilotVoice) => void;
   readonly onResume?: () => Promise<void>;
   /** Managed policy keeps Assisted off, so Copilot stays in Manual. */
   readonly refusesAssisted?: boolean;
@@ -71,6 +73,7 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
   let nextSession = 1;
   let sessionConfig: SessionConfig | undefined;
   let starts = 0;
+  let stops = 0;
   let connected = true;
   let sandbox = { enabled: false, sessionChoice: false };
   let model: Awaited<ReturnType<CopilotSdkSession["currentModel"]>> = { modelId: "model-a" };
@@ -129,6 +132,7 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
         current = sessionId;
         const handlers = listeners.get(sessionId) ?? new Set();
         listeners.set(sessionId, handlers.add(handler));
+        options.onOpen?.(voice);
         return () => void handlers.delete(handler);
       },
       send: async (options_) => {
@@ -137,6 +141,10 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
         sent.push(message);
         options.onSend?.(message, voice);
         Deferred.doneUnsafe(sentGate(sent.length - 1), Exit.succeed(message));
+        // What the message sets off can reach T3 Code before the answer to this call.
+        for (let hop = 0; hop < 5; hop += 1) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
         return message.messageId;
       },
       abort: async () => {
@@ -288,7 +296,10 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
     },
     sessionHistory: async (sessionId) => [...historyOf(sessionId)],
     generateText: async () => "",
-    stop: async () => undefined,
+    stop: async () => {
+      connected = false;
+      stops += 1;
+    },
     forceStop: async () => undefined,
   };
 
@@ -314,6 +325,8 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
     message: (number: number) => Deferred.await(sentGate(number - 1)),
     /** How many Copilot processes were started. */
     starts: () => starts,
+    /** How many of them were told to stop. */
+    stops: () => stops,
     disconnect: () => {
       connected = false;
     },
@@ -346,6 +359,18 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
           attachmentMode: "attached",
         })),
       ),
+    /** One Copilot waits for, as `bash` runs them unless told otherwise. */
+    runForegroundShell: (id: string) =>
+      setTasks([
+        ...tasks,
+        {
+          ...task(id),
+          type: "shell",
+          command: `run ${id}`,
+          attachmentMode: "attached",
+          executionMode: "sync",
+        },
+      ]),
     runDetachedShell: (id: string) =>
       setTasks([
         ...tasks,
