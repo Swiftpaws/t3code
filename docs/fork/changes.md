@@ -71,10 +71,6 @@ merge conflict in its files, and before porting something that touches it. Paths
 - **MCP servers sign in from the thread** (`mcpSignIn.ts`,
   `apps/web/src/components/chat/McpSignInAction.tsx`), and a server turned off in T3 Code does not
   start. The sign-in refuses a second redirect address and never goes through a proxy.
-- **Review guides investigate read-only** (`investigationPolicy.ts`): only plain `git diff`, `log`
-  and `show`, and only files inside the checkout. Not switched on: the driver does not declare
-  `investigatesCheckout`, so T3 Code gives review guides to another provider. The rules are written
-  for bash and cannot hold for Copilot's PowerShell on Windows.
 - **A steer joins the running turn** (`copilotSdkRuntime.ts`): Copilot's immediate mode, as in
   VS Code. It used to interrupt the turn, which killed the running tool. A follow-up sent before
   Copilot has the first message waits in the queue; sent as a steer, Copilot ran it first. One that
@@ -143,6 +139,9 @@ compatibility ranges are in `apps/server/src/provider/model-manifest.json`.
 
 Checked by `fork-update-sdk` and `fork-research` before proposing anything again.
 
+- Review guides by Copilot: they need a shell limited to reading. Rules for that were written for
+  bash and never switched on, because they cannot hold for Copilot's PowerShell on Windows. T3 Code
+  gives review guides to another provider.
 - A trust prompt or button in T3 Code: trust is given in the Copilot CLI, as Pi's is in Pi.
 - VS Code's other behaviours: always deferring MCP tools, a built-in tool allow-list, defaulting
   to the long context. No problem seen that they would fix.

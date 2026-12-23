@@ -1,7 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderInstanceId } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -24,9 +23,6 @@ import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 const decodeSettings = Schema.decodeSync(GitHubCopilotSettings);
 const settings = decodeSettings({ binaryPath: process.execPath });
 const freeTitleSettings = decodeSettings({ binaryPath: process.execPath, freeThreadTitles: true });
-const posixSettings = Schema.decodeSync(GitHubCopilotSettings)({
-  binaryPath: process.execPath.replaceAll("\\", "/"),
-});
 
 it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
   it.effect("reads the model's JSON reply and sends the selected model", () =>
@@ -64,79 +60,6 @@ it.layer(NodeServices.layer)("GitHub Copilot text generation", (it) => {
       assert.strictEqual(model, "claude-haiku-4.5");
       assert.isTrue(yield* Effect.promise(() => utility!('{"title":"Fix it"}')));
       assert.isFalse(yield* Effect.promise(() => utility!("Sure, here is a title: Fix it")));
-    }),
-  );
-
-  it.effect("gives a review guide read access and the investigation time limit", () =>
-    Effect.gen(function* () {
-      let sent:
-        | { readonly investigate?: boolean; readonly utility?: unknown; readonly timeoutMs: number }
-        | undefined;
-      const generation = makeGitHubCopilotTextGeneration({
-        settings: posixSettings,
-        environment: {},
-        fileSystem: yield* FileSystem.FileSystem,
-        path: yield* Path.Path,
-        makeClient: () =>
-          ({
-            generateText: async (input: NonNullable<typeof sent>) => {
-              sent = input;
-              return '{"stops":[]}';
-            },
-          }) as unknown as CopilotSdkClient,
-      });
-
-      yield* generation
-        .generateReviewGuide({
-          cwd: "/repo",
-          projectCwd: "/repo",
-          number: 1,
-          title: "t",
-          description: "",
-          baseBranch: "main",
-          baseCommit: "abc",
-          settledReview: "",
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("githubCopilot"),
-            model: "claude-haiku-4.5",
-          },
-        })
-        .pipe(Effect.ignore, Effect.provideService(HostProcess.Platform, "darwin"));
-
-      assert.isTrue(sent?.investigate);
-      assert.isUndefined(sent?.utility);
-      assert.strictEqual(sent?.timeoutMs, 900_000);
-    }),
-  );
-
-  it.effect("refuses review guides on Windows, where the read-only rules do not apply", () =>
-    Effect.gen(function* () {
-      const generation = makeGitHubCopilotTextGeneration({
-        settings,
-        environment: {},
-        fileSystem: yield* FileSystem.FileSystem,
-        path: yield* Path.Path,
-        makeClient: () => assert.fail("must not start the CLI"),
-      });
-
-      const failure = yield* generation
-        .generateReviewGuide({
-          cwd: "/repo",
-          projectCwd: "/repo",
-          number: 1,
-          title: "t",
-          description: "",
-          baseBranch: "main",
-          baseCommit: "abc",
-          settledReview: "",
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("githubCopilot"),
-            model: "claude-haiku-4.5",
-          },
-        })
-        .pipe(Effect.flip, Effect.provideService(HostProcess.Platform, "win32"));
-
-      assert.include(failure.detail, "cannot investigate");
     }),
   );
 

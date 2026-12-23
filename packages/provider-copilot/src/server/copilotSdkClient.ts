@@ -20,12 +20,6 @@ import * as Effect from "effect/Effect";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import {
-  INVESTIGATION_TOOLS,
-  copilotInvestigationDecision,
-  copilotInvestigationToolDecision,
-} from "./investigationPolicy.ts";
-
 /**
  * The message for a CLI the SDK refused at startup, or undefined for any other failure. The SDK
  * accepts one protocol version, and the CLI reports its own, so the message names what to update.
@@ -244,8 +238,6 @@ export interface CopilotSdkClient {
     readonly reasoningEffort?: string | undefined;
     readonly prompt: string;
     readonly timeoutMs: number;
-    /** Lets the model read the checkout, limited by `copilotInvestigationToolDecision`. */
-    readonly investigate?: boolean;
     readonly skipInstructions?: boolean;
     /** Background work such as a title: a free utility model answers first when its reply passes this. */
     readonly utility?: (reply: string) => Promise<boolean>;
@@ -485,7 +477,6 @@ export async function generateCopilotText(
     readonly reasoningEffort?: string | undefined;
     readonly prompt: string;
     readonly timeoutMs: number;
-    readonly investigate?: boolean;
     /** A title needs nothing from the project's instruction files. */
     readonly skipInstructions?: boolean;
     /** Names of the MCP servers a session here would start. */
@@ -518,25 +509,10 @@ export async function generateCopilotText(
       ...(input.skipInstructions === true
         ? { instructions: { skipCustomInstructions: true } }
         : {}),
-      tools: { availableTools: input.investigate === true ? INVESTIGATION_TOOLS : [] },
-      permissions: {
-        onRequest: (request) =>
-          input.investigate === true
-            ? copilotInvestigationDecision(request, input.cwd)
-            : { kind: "reject" },
-      },
-      hooks: {
-        // Background requests such as a title would otherwise run the hooks a second time.
-        enableRepositoryHooks: false,
-        enableHostHooks: false,
-        ...(input.investigate === true
-          ? {
-              handlers: {
-                onPreToolUse: (tool) => copilotInvestigationToolDecision(tool, input.cwd),
-              },
-            }
-          : {}),
-      },
+      tools: { availableTools: [] },
+      permissions: { onRequest: () => ({ kind: "reject" }) },
+      // Background requests such as a title would otherwise run the hooks a second time.
+      hooks: { enableRepositoryHooks: false, enableHostHooks: false },
     };
     const session = await (reasoningEffort === undefined
       ? client.createSession(config)

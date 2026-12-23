@@ -3,10 +3,9 @@ import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textG
 import {
   decodeJsonReply,
   fromRunner,
-  investigationUnsupported,
   type Request,
+  withoutInvestigation,
 } from "@t3tools/provider-core/server/textGenerationOperations";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
@@ -36,10 +35,6 @@ export function makeGitHubCopilotTextGeneration(input: {
 }): ProviderTextGeneration {
   const makeClient = input.makeClient ?? makeCopilotSdkClient;
   const run = Effect.fnUntraced(function* <S extends Schema.Top>(request: Request<S>) {
-    // The read-only rules are written for bash; Copilot's Windows shell is PowerShell.
-    if (request.investigate !== undefined && (yield* HostProcess.Platform) === "win32") {
-      return yield* investigationUnsupported(request.operation, PROVIDER);
-    }
     const binary = input.settings.binaryPath || "copilot";
     const command = yield* resolveCommandPath(binary, { env: input.environment }).pipe(
       Effect.provideService(FileSystem.FileSystem, input.fileSystem),
@@ -56,7 +51,6 @@ export function makeGitHubCopilotTextGeneration(input: {
       args: [],
       env: input.environment,
     });
-    const timeoutMs = request.investigate?.timeoutMs ?? TIMEOUT_MS;
     // Off unless the user turns it on: the free model adds a wait when it is slow or unusable.
     const utilityTimeoutMs =
       request.operation === "generateThreadTitle" && input.settings.freeThreadTitles
@@ -74,8 +68,7 @@ export function makeGitHubCopilotTextGeneration(input: {
             ? undefined
             : getModelSelectionStringOptionValue(request.modelSelection, "reasoning_effort"),
           prompt: request.prompt,
-          timeoutMs,
-          investigate: request.investigate !== undefined,
+          timeoutMs: TIMEOUT_MS,
           skipInstructions: request.operation === "generateThreadTitle",
           // GitHub serves session naming from free utility models, so a title usually costs no quota.
           ...(utilityTimeoutMs !== undefined
@@ -107,7 +100,7 @@ export function makeGitHubCopilotTextGeneration(input: {
       ),
       Effect.timeoutOrElse({
         // The free model's wait comes on top, so the selected model keeps its full reply time.
-        duration: timeoutMs + STARTUP_TIMEOUT_MS + (utilityTimeoutMs ?? 0),
+        duration: TIMEOUT_MS + STARTUP_TIMEOUT_MS + (utilityTimeoutMs ?? 0),
         orElse: () =>
           Effect.fail(
             new TextGenerationError({
@@ -119,5 +112,5 @@ export function makeGitHubCopilotTextGeneration(input: {
     );
     return yield* decodeJsonReply(request, PROVIDER, reply);
   });
-  return fromRunner("GitHubCopilotTextGeneration", run);
+  return fromRunner("GitHubCopilotTextGeneration", withoutInvestigation(PROVIDER, run));
 }

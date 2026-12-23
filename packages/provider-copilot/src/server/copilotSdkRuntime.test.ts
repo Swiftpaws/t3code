@@ -2376,7 +2376,7 @@ it.effect("refuses to fork from a turn its session does not have", () =>
   }).pipe(Effect.scoped),
 );
 
-it("keeps background text sessions bare, with read-only tools only for an investigation", async () => {
+it("keeps background text sessions bare", async () => {
   const configs: Array<Parameters<CopilotClient["createSession"]>[0]> = [];
   const client = {
     start: async () => undefined,
@@ -2400,14 +2400,13 @@ it("keeps background text sessions bare, with read-only tools only for an invest
   });
   await generateCopilotText(client, {
     ...input,
-    investigate: true,
     mcpServers: async () => Promise.reject(new Error("no list")),
   }).then(
     () => assert.fail("expected server discovery to fail"),
     (error) => assert.include(String(error), "no list"),
   );
   assert.lengthOf(configs, 1);
-  await generateCopilotText(client, { ...input, investigate: true, mcpServers: async () => [] });
+  await generateCopilotText(client, { ...input, mcpServers: async () => [] });
 
   assert.deepEqual(configs[0]?.tools?.availableTools, []);
   assert.deepEqual(configs[0]?.skills, { enabled: false });
@@ -2416,8 +2415,6 @@ it("keeps background text sessions bare, with read-only tools only for an invest
   assert.deepEqual(configs[1]?.mcp, { disabledServers: [] });
   assert.isUndefined(configs[1]?.instructions);
   assert.deepEqual(configs[0]?.hooks, { enableRepositoryHooks: false, enableHostHooks: false });
-  assert.deepEqual(configs[1]?.tools?.availableTools, ["view", "grep", "glob", "bash"]);
-  assert.isDefined(configs[1]?.hooks?.handlers?.onPreToolUse);
 });
 
 it("answers background text on a utility model and falls back to the chosen model", async () => {
