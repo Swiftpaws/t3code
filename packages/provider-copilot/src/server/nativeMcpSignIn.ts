@@ -14,8 +14,12 @@ const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 /** Copilot's listener is gone by then, and another program may hold its port. */
 const SIGN_IN_LIFETIME_MS = 10 * 60_000;
 
+type SignInSession = Pick<CopilotSession, "sessionId"> & {
+  readonly mcp: Pick<CopilotSession["mcp"], "status" | "signIn">;
+};
+
 interface PendingSignIn {
-  readonly session: CopilotSession;
+  readonly session: SignInSession;
   readonly redirectUri: string;
   readonly state: string;
   readonly expiresAt: number;
@@ -67,7 +71,7 @@ const deliver = (callback: URL) =>
  * reconnects the server; its listener may sit on another machine than the user's browser.
  */
 export function makeCopilotMcpSignIn(
-  currentSession: () => CopilotSession | undefined,
+  currentSession: () => SignInSession | undefined,
 ): ProviderAdapter.ProviderAdapterMcpSignIn {
   const pending = new Map<string, PendingSignIn>();
 

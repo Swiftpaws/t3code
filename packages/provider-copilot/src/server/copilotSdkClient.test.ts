@@ -1,5 +1,5 @@
 import { assert, it, vi } from "@effect/vitest";
-import { CopilotClient, type CopilotSession } from "@microsoft/copilot-sdk";
+import { CopilotClient, type CopilotSession, type Model } from "@microsoft/copilot-sdk";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Sink from "effect/Sink";
@@ -7,8 +7,11 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import {
+  type CopilotSdkModelCatalog,
   copilotShellProcesses,
+  copilotWindowsExecutable,
   endCopilotShells,
+  generateCopilotText,
   importedInstructionSourceIds,
   makeCopilotSdkClient,
   normalizeMcpAppTool,
@@ -166,4 +169,191 @@ it.each([
   assert.deepEqual(create.mock.lastCall?.[0], expected);
   assert.strictEqual((await client.resumeSession("old", config)).untrusted, scenario.untrusted);
   assert.deepEqual(resume.mock.lastCall, ["old", expected]);
+});
+
+it("swaps npm's Windows shim for the binary behind it", () => {
+  const root = "C:\\npm\\prefix";
+  const nested = `${root}\\node_modules\\@github\\copilot\\node_modules\\@github\\copilot-win32-x64\\copilot.exe`;
+  const hoisted = `${root}\\node_modules\\@github\\copilot-win32-x64\\copilot.exe`;
+  const projectBin = "C:\\repo\\node_modules\\.bin";
+  const projectNested = `C:\\repo\\node_modules\\@github\\copilot\\node_modules\\@github\\copilot-win32-x64\\copilot.exe`;
+  const projectHoisted = `C:\\repo\\node_modules\\@github\\copilot-win32-x64\\copilot.exe`;
+  const resolve = (command: string, ...present: Array<string>) =>
+    copilotWindowsExecutable(command, "x64", (path) => present.includes(path));
+
+  assert.strictEqual(resolve(`${root}\\copilot.cmd`, nested), nested);
+  assert.strictEqual(resolve(`${root}\\copilot.CMD`, hoisted), hoisted);
+  assert.strictEqual(resolve(`${projectBin}\\copilot.cmd`, projectNested), projectNested);
+  assert.strictEqual(resolve(`${projectBin}\\copilot.cmd`, projectHoisted), projectHoisted);
+  assert.strictEqual(resolve(`${root}\\copilot.cmd`), `${root}\\copilot.cmd`);
+  assert.strictEqual(resolve("C:\\tools\\copilot.exe"), "C:\\tools\\copilot.exe");
+});
+
+it("keeps background text sessions bare", async () => {
+  const configs: Array<Parameters<CopilotClient["createSession"]>[0]> = [];
+  const client = {
+    start: async () => undefined,
+    createSession: async (config: (typeof configs)[number]) => {
+      configs.push(config);
+      return {
+        sessionId: "text",
+        sendAndWait: async () => undefined,
+        disconnect: async () => undefined,
+      } as unknown as CopilotSession;
+    },
+    deleteSession: async () => undefined,
+    stop: async () => [],
+  };
+  const input = { cwd: "/repo", model: "m", prompt: "p", timeoutMs: 1 };
+
+  await generateCopilotText(client, {
+    ...input,
+    skipInstructions: true,
+    mcpServers: async () => ["mine"],
+  });
+  await generateCopilotText(client, {
+    ...input,
+    mcpServers: async () => Promise.reject(new Error("no list")),
+  }).then(
+    () => assert.fail("expected server discovery to fail"),
+    (error) => assert.include(String(error), "no list"),
+  );
+  assert.lengthOf(configs, 1);
+  await generateCopilotText(client, { ...input, mcpServers: async () => [] });
+
+  assert.deepEqual(configs[0]?.tools?.availableTools, []);
+  assert.deepEqual(configs[0]?.skills, { enabled: false });
+  assert.deepEqual(configs[0]?.mcp, { disabledServers: ["mine"] });
+  assert.deepEqual(configs[0]?.instructions, { skipCustomInstructions: true });
+  assert.deepEqual(configs[1]?.mcp, { disabledServers: [] });
+  assert.isUndefined(configs[1]?.instructions);
+  assert.deepEqual(configs[0]?.hooks, { enableRepositoryHooks: false, enableHostHooks: false });
+});
+
+it("answers background text on a utility model and falls back to the chosen model", async () => {
+  const asked: Array<string | undefined> = [];
+  const efforts: Array<string | undefined> = [];
+  const replies: Record<string, string | Error> = { free: "from free", m: "from m" };
+  const client = {
+    start: async () => undefined,
+    createSession: async (config: Parameters<CopilotClient["createSession"]>[0]) => {
+      const effort = config.inference?.reasoningEffort;
+      if (effort === "offline") throw new Error("Connection closed.");
+      if (effort === "stale") throw new Error("Reasoning effort is not supported.");
+      asked.push(config.model);
+      efforts.push(effort);
+      return {
+        sessionId: "text",
+        sendAndWait: async () => {
+          const reply = replies[config.model ?? ""];
+          if (reply instanceof Error) throw reply;
+          return { data: { content: reply } };
+        },
+        disconnect: async () => undefined,
+      } as unknown as CopilotSession;
+    },
+    deleteSession: async () => undefined,
+    stop: async () => [],
+  };
+  const input = { cwd: "/repo", model: "m", prompt: "p", timeoutMs: 1 };
+  const catalog = (models: ReadonlyArray<Partial<Model>>) => ({
+    list: async () => ({ models }) as CopilotSdkModelCatalog,
+    accept: async (reply: string) => reply !== "unusable",
+  });
+  const utilityModels = catalog([
+    { id: "paid" },
+    { id: "blocked", utility: true, policy: { state: "disabled", terms: "" } },
+    { id: "free", utility: true },
+  ]);
+
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from free");
+  replies.free = new Error("rate limited");
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
+  replies.free = " ";
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
+  assert.strictEqual(await generateCopilotText(client, input, catalog([{ id: "paid" }])), "from m");
+  const unavailable = {
+    ...utilityModels,
+    list: async () => {
+      throw new Error("models unavailable");
+    },
+  };
+  assert.strictEqual(await generateCopilotText(client, input, unavailable), "from m");
+  replies.free = "unusable";
+  assert.strictEqual(await generateCopilotText(client, input, utilityModels), "from m");
+  assert.deepEqual(asked, ["free", "free", "m", "free", "m", "m", "m", "free", "m"]);
+  // The level chosen in Settings is for the chosen model, and one it lacks does not stop the text.
+  efforts.length = 0;
+  const withEffort = (reasoningEffort: string) =>
+    generateCopilotText(client, { ...input, reasoningEffort }, utilityModels);
+  assert.strictEqual(await withEffort("low"), "from m");
+  assert.strictEqual(await withEffort("stale"), "from m");
+  assert.deepEqual(efforts, [undefined, "low", undefined, undefined]);
+  assert.match(String(await withEffort("offline").catch(String)), /Connection closed/);
+});
+
+it("asks the chosen model when the utility model catalog never answers", async () => {
+  vi.useFakeTimers();
+  try {
+    const asked: Array<string | undefined> = [];
+    const client = {
+      start: async () => undefined,
+      createSession: async (config: Parameters<CopilotClient["createSession"]>[0]) => {
+        asked.push(config.model);
+        return {
+          sessionId: "text",
+          sendAndWait: async () => ({ data: { content: `from ${config.model}` } }),
+          disconnect: async () => undefined,
+        } as unknown as CopilotSession;
+      },
+      deleteSession: async () => undefined,
+      stop: async () => [],
+    };
+    const catalog = Promise.withResolvers<CopilotSdkModelCatalog>();
+    let reply: string | undefined;
+    void generateCopilotText(
+      client,
+      { cwd: "/repo", model: "m", prompt: "p", timeoutMs: 180_000 },
+      {
+        list: () => catalog.promise,
+        accept: async () => true,
+      },
+    ).then((text) => {
+      reply = text;
+    });
+
+    // The utility stage, catalog lookup included, gets no more than its 30 s.
+    await vi.advanceTimersByTimeAsync(30_000);
+    catalog.resolve({ models: [{ id: "free", utility: true }] } as CopilotSdkModelCatalog);
+    await vi.runAllTimersAsync();
+
+    assert.deepEqual(asked, ["m"]);
+    assert.strictEqual(reply, "from m");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("stops the client when a text generation session cannot start", async () => {
+  let stopped = false;
+  const generated = generateCopilotText(
+    {
+      start: async () => undefined,
+      createSession: async () => {
+        throw new Error("no session");
+      },
+      deleteSession: async () => undefined,
+      stop: async () => {
+        stopped = true;
+        return [];
+      },
+    },
+    { cwd: "/repo", model: "m", prompt: "p", timeoutMs: 1 },
+  );
+
+  await generated.then(
+    () => assert.fail("expected generation to fail"),
+    (error) => assert.include(String(error), "no session"),
+  );
+  assert.isTrue(stopped);
 });
