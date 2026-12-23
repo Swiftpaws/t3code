@@ -1,4 +1,4 @@
-import type { Model, PermissionRequest, SessionEvent } from "@microsoft/copilot-sdk";
+import type { PermissionRequest, SessionEvent } from "@microsoft/copilot-sdk";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, vi } from "@effect/vitest";
@@ -26,7 +26,6 @@ import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -37,8 +36,8 @@ import * as Stream from "effect/Stream";
 
 import { GitHubCopilotSettings } from "../settings.ts";
 import { makeGitHubCopilotAdapter } from "./adapter.ts";
-import type { CopilotSdkClient, CopilotSdkSession } from "./copilotSdkClient.ts";
 import { makeCopilotSdkRuntime } from "./copilotSdkRuntime.ts";
+import { fakeSdkEvent as event, makeFakeSdkClient } from "./fakeCopilotSdkClient.ts";
 
 const SETTINGS = Schema.decodeSync(GitHubCopilotSettings)({});
 const INSTANCE_ID = ProviderInstanceId.make("copilot-instance-1");
@@ -51,9 +50,6 @@ const RUNTIME_POLICY: ProviderAdapter.ProviderAdapterRuntimePolicy = {
   interactionMode: "default",
   runtimeMode: "auto",
 };
-
-const event = (type: string, data: unknown = {}, agentId?: string) =>
-  ({ type, data, ...(agentId === undefined ? {} : { agentId }) }) as unknown as SessionEvent;
 
 const makeTestLayer = () => {
   const hostLayer = Layer.effect(
@@ -105,180 +101,6 @@ const makeTestLayer = () => {
 };
 
 const AFTER_RESTART = "still there?";
-
-function makeFakeSdkClient() {
-  const calls: Array<string> = [];
-  const firstSend = Deferred.makeUnsafe<void>();
-  const sendAfterRestart = Deferred.makeUnsafe<void>();
-  const steerSent = Deferred.makeUnsafe<void>();
-  let listener: (next: SessionEvent) => void = () => undefined;
-  let sessionConfig: Parameters<CopilotSdkClient["createSession"]>[0] | undefined;
-  let connected = true;
-  let todos: Awaited<ReturnType<CopilotSdkSession["todos"]>> = [];
-  let compaction = async () => ({ success: true });
-  let abortCompaction = () => undefined;
-  let tasks: Awaited<ReturnType<CopilotSdkSession["tasks"]>> = [];
-  let commandsGate: { entered: () => void; released: Promise<void> } | undefined;
-  const session: CopilotSdkSession = {
-    sessionId: "copilot-session-1",
-    on: (handler) => {
-      listener = handler;
-      return () => undefined;
-    },
-    send: async ({ prompt, mode }) => {
-      calls.push(`send:${prompt}`);
-      if (mode === "immediate") Deferred.doneUnsafe(steerSent, Exit.void);
-      Deferred.doneUnsafe(prompt.includes(AFTER_RESTART) ? sendAfterRestart : firstSend, Exit.void);
-      return `msg:${prompt}`;
-    },
-    abort: async () => {
-      calls.push("abort");
-    },
-    currentModel: async () => ({ modelId: "model-a" }),
-    currentMode: async () => "interactive",
-    switchModel: async ({ modelId }) => {
-      calls.push(`model:${modelId}`);
-      return { modelId };
-    },
-    setReasoningEffort: async () => undefined,
-    setAutoTier: async () => undefined,
-    setMode: async () => undefined,
-    permissionMode: async () => sessionConfig?.permissions?.mode ?? "manual",
-    setPermissionMode: async (mode) => ({ mode, success: true }),
-    history: async () => [{ ...event("session.start"), id: "start" }],
-    disconnect: async () => undefined,
-    truncate: async (eventId) => {
-      calls.push(`truncate:${eventId}`);
-    },
-    compact: () => {
-      calls.push("compact");
-      return compaction();
-    },
-    abortCompaction: async () => abortCompaction(),
-    reloadSkills: async () => ({ errors: [], warnings: [] }),
-    commands: async () => {
-      commandsGate?.entered();
-      await commandsGate?.released;
-      return [{ name: "grilling", kind: "skill", description: "" }];
-    },
-    resetSessionApprovals: async () => {
-      calls.push("reset-approvals");
-      return { success: true };
-    },
-    sandboxState: async () => ({ enabled: false, sessionChoice: false }),
-    applySandbox: async ({ enabled }) => ({ enabled, sessionChoice: false }),
-    schedules: async () => [{ id: 3, prompt: "say hi", nextRunAt: "2026-01-01T00:00:00Z" }],
-    stopSchedule: async (id) => {
-      calls.push(`stop-schedule:${id}`);
-      return id === 3;
-    },
-    invokeCommand: async (name, input) => {
-      calls.push(`invoke:${name}:${input ?? ""}`);
-      return { kind: "agent-prompt", prompt: "skill prompt", displayPrompt: `/${name}` };
-    },
-    mcpServerStatus: async () => undefined,
-    signInToMcpServer: async () => undefined,
-    todos: async () => todos,
-    mcpAppTools: async (server) => [{ name: `${server}:weather`, inputSchema: { type: "object" } }],
-    callMcpAppTool: async ({ server, tool, arguments: toolArguments }) => ({
-      content: [{ type: "text", text: `${server}:${tool}:${JSON.stringify(toolArguments)}` }],
-    }),
-    readMcpAppResource: async (server, uri) => ({
-      contents: [{ uri, text: `resource:${server}` }],
-    }),
-    cancelTask: async (toolCallId) => {
-      calls.push(`cancel:${toolCallId}`);
-      return true;
-    },
-    tasks: async () => tasks,
-    cancelTaskById: async (id) => {
-      calls.push(`cancel-task:${id}`);
-      tasks = tasks.filter((task) => task.id !== id);
-      return true;
-    },
-  };
-
-  const client: CopilotSdkClient = {
-    start: async () => {
-      connected = true;
-    },
-    connected: () => connected,
-    ping: async () => undefined,
-    authStatus: async () => ({ isAuthenticated: true }),
-    getQuota: async () => ({ quotaSnapshots: {} }),
-    serverCommands: async () => [],
-    discoverSkills: async () => [],
-    savedSandbox: async () => undefined,
-    listModels: async () => ({ models: [{ id: "model-a", name: "Model A" } as Model] }),
-    createSession: async (config) => {
-      sessionConfig = config;
-      return session;
-    },
-    resumeSession: async (sessionId) => {
-      calls.push(`resume:${sessionId}`);
-      return session;
-    },
-    fork: async () => "copilot-session-2",
-    sessionHistory: async () => [],
-    generateText: async () => "",
-    stop: async () => undefined,
-    forceStop: async () => undefined,
-  };
-
-  return {
-    calls,
-    client,
-    firstSend,
-    sendAfterRestart,
-    steerSent,
-    disconnect: () => {
-      connected = false;
-    },
-    setTodos: (next: typeof todos) => {
-      todos = next;
-    },
-    holdCommands: () => {
-      const entered = Promise.withResolvers<void>();
-      const released = Promise.withResolvers<void>();
-      commandsGate = { entered: entered.resolve, released: released.promise };
-      return { entered: entered.promise, release: released.resolve };
-    },
-    refuseCompaction: () => {
-      compaction = async () => {
-        throw new Error("Request session.history.compact failed with message: Nothing to compact.");
-      };
-    },
-    holdCompaction: () => {
-      const entered = Promise.withResolvers<void>();
-      const aborted = Promise.withResolvers<never>();
-      compaction = () => {
-        entered.resolve();
-        return aborted.promise;
-      };
-      abortCompaction = () => {
-        aborted.reject(
-          new Error("Request session.history.compact failed with message: Compaction Cancelled"),
-        );
-        return undefined;
-      };
-      return entered.promise;
-    },
-    emit: (next: SessionEvent) => listener(next),
-    runShells: (...ids: ReadonlyArray<string>) => {
-      tasks = ids.map((id) => ({
-        type: "shell",
-        id,
-        description: id,
-        command: `run ${id}`,
-        status: "running",
-        attachmentMode: "attached",
-        startedAt: "2026-01-01T00:00:00Z",
-      }));
-      listener(event("session.background_tasks_changed"));
-    },
-    sessionConfig: () => sessionConfig!,
-  };
-}
 
 function makeTurnInput(
   threadId: ThreadId,
@@ -344,7 +166,7 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
       "wires steering, approval feedback, compaction, MCP apps, and task cancellation through makeAcpAdapter",
       () =>
         Effect.gen(function* () {
-          const fake = makeFakeSdkClient();
+          const fake = makeFakeSdkClient({ afterRestart: AFTER_RESTART });
           let runtimes = 0;
           const adapter = yield* makeGitHubCopilotAdapter({
             instanceId: INSTANCE_ID,
@@ -852,7 +674,7 @@ it.layer(makeTestLayer(), { excludeTestServices: true })(
 
     it.effect("follows up on commands that outlive their turn, and stops them", () =>
       Effect.gen(function* () {
-        const fake = makeFakeSdkClient();
+        const fake = makeFakeSdkClient({ afterRestart: AFTER_RESTART });
         const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
         const adapter = yield* makeGitHubCopilotAdapter({
           instanceId: INSTANCE_ID,
