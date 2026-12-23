@@ -47,6 +47,6 @@ Report each check. If all pass:
 3. Install it with the installer's `/S`. It replaces the official app and uses its data folder; the
    owner allows that here, despite AGENTS.md's rule on the live install. If you run inside T3 Code,
    installing ends this session: report first, and leave step 4 to the owner.
-4. In the installed app: Settings > About names the release and the commit just built, without
-   "Uncommitted changes"; the Copilot provider's page shows the CLI version, the pinned SDK and the
-   on-demand MCP switch, one Copilot reply streams, and the `/` menu has a single `/model`.
+4. In the installed app: Settings > About names the release and the commit just built; the
+   Copilot provider's page shows the CLI version, the pinned SDK and the on-demand MCP switch, one
+   Copilot reply streams, and the `/` menu has a single `/model`.

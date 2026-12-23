@@ -18,7 +18,7 @@ import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
 import { desktopFrontendPlugin } from "./vite/desktopFrontend";
-import { readForkBuild } from "./vite/forkBuild";
+import { readForkCommit } from "./vite/forkBuild";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
@@ -485,8 +485,8 @@ export default defineConfig(({ command, mode }) => {
       ),
       "import.meta.env.VITE_RELEASE_CHANNEL": JSON.stringify(configuredReleaseChannel),
       "import.meta.env.APP_VERSION": JSON.stringify(configuredAppVersion),
-      "import.meta.env.FORK_BUILD": JSON.stringify(
-        command === "build" && !builtDev ? readForkBuild() : null,
+      "import.meta.env.FORK_COMMIT": JSON.stringify(
+        command === "build" && !builtDev ? readForkCommit() : "",
       ),
     },
     resolve: {
