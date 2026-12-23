@@ -9,14 +9,6 @@ export const visibleAutoTiers = (
 ): ReadonlyArray<CopilotSdkAutoTier> =>
   (auto?.tiers ?? []).filter((tier) => tier.status.enabled && tier.status.pickerVisible !== false);
 
-export const currentAutoTier = (
-  current: { readonly autoTier?: string; readonly pendingAutoTier?: string | null },
-  auto: CopilotSdkModelCatalog["auto"],
-) =>
-  current.pendingAutoTier === null
-    ? auto?.defaultTier
-    : (current.pendingAutoTier ?? current.autoTier ?? auto?.defaultTier);
-
 const formatTokens = (tokens: number) =>
   tokens >= 1_000_000
     ? `${Number((tokens / 1_000_000).toFixed(1))}M`

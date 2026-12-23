@@ -54,6 +54,7 @@ import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 // By path, because the SDK does not export its manifest. The pin can be ahead of what is installed.
 import sdkManifest from "../../node_modules/@microsoft/copilot-sdk/package.json" with { type: "json" };
 import type { GitHubCopilotSettings } from "../settings.ts";
+import { t3OwnedCommand } from "./commands.ts";
 import {
   copilotLaunchCommand,
   copilotProtocolMismatchMessage,
@@ -65,12 +66,7 @@ import {
   type CopilotSdkQuotaResult,
   type CopilotSdkSkill,
 } from "./copilotSdkClient.ts";
-import {
-  copilotContextTiers,
-  isCopilotAutoModel,
-  visibleCopilotAutoTiers,
-  t3OwnedCopilotCommand,
-} from "./copilotSdkEvents.ts";
+import { contextTiers, isAutoModel, visibleAutoTiers } from "./models.ts";
 
 class GitHubCopilotProbeError extends Schema.TaggedError<GitHubCopilotProbeError>()(
   "GitHubCopilotProbeError",
@@ -172,7 +168,7 @@ export function gitHubCopilotUsageLimits(
 export function gitHubCopilotModels(
   catalog: CopilotSdkModelCatalog,
 ): ReadonlyArray<ServerProviderModel> {
-  const autoTiers = visibleCopilotAutoTiers(catalog.auto);
+  const autoTiers = visibleAutoTiers(catalog.auto);
   const autoTierDescriptor =
     autoTiers.length === 0
       ? undefined
@@ -189,7 +185,7 @@ export function gitHubCopilotModels(
   return catalog.models.flatMap((model) => {
     if (model.policy !== undefined && model.policy.state !== "enabled") return [];
     const efforts = model.supportedReasoningEfforts ?? [];
-    const contextTiers = copilotContextTiers(model);
+    const windows = contextTiers(model);
     const optionDescriptors = [
       ...(efforts.length === 0
         ? []
@@ -204,16 +200,14 @@ export function gitHubCopilotModels(
               })),
             }),
           ]),
-      ...(isCopilotAutoModel(model.id) && autoTierDescriptor !== undefined
-        ? [autoTierDescriptor]
-        : []),
-      ...(contextTiers.length === 0
+      ...(isAutoModel(model.id) && autoTierDescriptor !== undefined ? [autoTierDescriptor] : []),
+      ...(windows.length === 0
         ? []
         : [
             buildSelectOptionDescriptor({
               id: "context_tier",
               label: "Context",
-              options: contextTiers.map((tier) => ({
+              options: windows.map((tier) => ({
                 value: tier.id,
                 label: tier.label,
                 description: tier.description,
@@ -248,7 +242,7 @@ export function gitHubCopilotSlashCommands(
           command.kind !== "skill" &&
           command.name !== COMPACT_SLASH_COMMAND.name &&
           command.name !== "model" &&
-          t3OwnedCopilotCommand(command.name) === undefined,
+          t3OwnedCommand(command.name) === undefined,
       )
       .map((command) => ({
         name: command.name,

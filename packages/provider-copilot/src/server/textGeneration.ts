@@ -19,7 +19,7 @@ import {
   makeCopilotSdkClient,
   DEFAULT_UTILITY_TIMEOUT_MS,
 } from "./copilotSdkClient.ts";
-import { isCopilotAutoModel } from "./copilotSdkEvents.ts";
+import { isAutoModel } from "./models.ts";
 
 const PROVIDER = "GitHub Copilot";
 const TIMEOUT_MS = 180_000;
@@ -64,7 +64,7 @@ export function makeGitHubCopilotTextGeneration(input: {
         client.generateText({
           cwd: request.cwd,
           model: request.modelSelection.model,
-          reasoningEffort: isCopilotAutoModel(request.modelSelection.model)
+          reasoningEffort: isAutoModel(request.modelSelection.model)
             ? undefined
             : getModelSelectionStringOptionValue(request.modelSelection, "reasoning_effort"),
           prompt: request.prompt,
