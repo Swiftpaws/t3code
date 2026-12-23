@@ -1,15 +1,24 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react";
 
-import { APP_VERSION } from "../../branding";
+import { APP_VERSION, FORK_BUILD } from "../../branding";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { InlineButton } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
+const UNCOMMITTED_CHANGES = msg("Uncommitted changes");
+
 export function AboutVersionTitle() {
   const gt = useGT();
   const messages = useMessages();
+  const build = [
+    APP_VERSION,
+    FORK_BUILD?.commit,
+    FORK_BUILD?.modified ? messages(UNCOMMITTED_CHANGES) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const { copyToClipboard } = useCopyToClipboard<void>({
     target: {
       target: "version",
@@ -32,15 +41,15 @@ export function AboutVersionTitle() {
       <span>
         <T>Version</T>
       </span>
-      <code className="text-2xs font-medium">
+      <code className="min-w-0 text-2xs font-medium [--inline-button-text-align:start] [--inline-button-white-space:normal]">
         <SharedTooltipTrigger
           render={
             <InlineButton
               tone="muted"
-              aria-label={gt`Copy version ${{ version: APP_VERSION }}`}
-              onClick={() => copyToClipboard(APP_VERSION, undefined)}
+              aria-label={gt`Copy version ${{ version: build }}`}
+              onClick={() => copyToClipboard(build, undefined)}
             >
-              {APP_VERSION}
+              {build}
             </InlineButton>
           }
           label={

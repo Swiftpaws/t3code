@@ -113,6 +113,12 @@ merge conflict in its files, and before porting something that touches it. Paths
   charges were read are read again), `ProviderTurnStartService` and `Orchestrator` in `apps/server` (a
   session the provider rewound itself keeps its history instead of starting empty), and in the web
   app, emptied task lists and the **Turn on** button beside a turned-off MCP server.
+- **Settings names the exact build.** About shows the commit after the version, and whether it had
+  uncommitted changes (`apps/web/vite/forkBuild.ts`): the T3 Code version alone is the same for every
+  build of the fork between two releases. The Copilot provider's page shows the bundled SDK beside
+  the installed CLI (`sdkVersion` in the provider snapshot), so a remote server reports its own.
+- **The release manifests name the merged release.** Upstream bumps them just after tagging, so a
+  merged tag still names the release before it, and so would a build of the fork.
 - **`README.md` is the fork's own.** Upstream's read as the official app and its downloads, which
   lack this provider. When a release changes upstream's README, keep ours.
 

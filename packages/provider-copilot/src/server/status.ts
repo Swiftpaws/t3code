@@ -50,6 +50,8 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 
+// By path, because the SDK does not export its manifest. The pin can be ahead of what is installed.
+import sdkManifest from "../../node_modules/@microsoft/copilot-sdk/package.json" with { type: "json" };
 import type { GitHubCopilotSettings } from "../settings.ts";
 import {
   copilotLaunchCommand,
@@ -297,8 +299,8 @@ const snapshot = (
   probe: ProviderProbeResult,
   listed: ReadonlyArray<ServerProviderModel> = BUILT_IN_MODELS,
   slashCommands: ReadonlyArray<ServerProviderSlashCommand> = [COMPACT_SLASH_COMMAND],
-) =>
-  buildServerProvider({
+): ServerProviderDraft => ({
+  ...buildServerProvider({
     driver: DRIVER_KIND,
     presentation: PRESENTATION,
     enabled: settings.enabled,
@@ -306,7 +308,9 @@ const snapshot = (
     models: providerModelsFromSettings(listed, settings.customModels, EMPTY_CAPABILITIES),
     slashCommands,
     probe,
-  });
+  }),
+  sdkVersion: sdkManifest.version,
+});
 
 export const buildInitialGitHubCopilotProviderSnapshot = Effect.fn(
   "GitHubCopilotProvider.buildInitialSnapshot",

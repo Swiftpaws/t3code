@@ -1132,7 +1132,10 @@ const SETTINGS_SEARCH_ITEMS = [
     id: "app-version",
     title: msg("Version"),
     to: "/settings/about",
-    searchTerms: [msg("about check for updates download install upgrade release")],
+    searchTerms: [
+      msg("about check for updates download install upgrade release"),
+      msg("build commit"),
+    ],
   },
   {
     id: "update-track",
@@ -1261,6 +1264,7 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     searchTerms: [
       msg("ChatGPT account"),
+      "sdk version",
       msg(
         "agents cli codex claude cursor grok fx kiro opencode antigravity google github copilot sign in sign out install subscription instances authentication api key models configuration binary path config directory codex_home shadow home endpoint arguments environment variables display name accent color custom favorite hidden auto compact native sessions import resume",
       ),

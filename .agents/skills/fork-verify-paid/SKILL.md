@@ -43,10 +43,10 @@ isolated dev state:
 Report each check. If all pass:
 
 1. Back up the T3 Code data folder (`~/.t3/userdata`) by copying it.
-2. Set `T3CODE_DESKTOP_VERSION` to the release version, or the build reports the previous one.
-3. Run `vp run dist:desktop:win:x64`.
-4. Install it with the installer's `/S`. It replaces the official app and uses its data folder; the
+2. Run `vp run dist:desktop:win:x64`.
+3. Install it with the installer's `/S`. It replaces the official app and uses its data folder; the
    owner allows that here, despite AGENTS.md's rule on the live install. If you run inside T3 Code,
-   installing ends this session: report first, and leave step 5 to the owner.
-5. In the installed app: Settings shows the Copilot CLI version and the on-demand MCP switch, one
-   Copilot reply streams, and the `/` menu has a single `/model`.
+   installing ends this session: report first, and leave step 4 to the owner.
+4. In the installed app: Settings > About names the release and the commit just built, without
+   "Uncommitted changes"; the Copilot provider's page shows the CLI version, the pinned SDK and the
+   on-demand MCP switch, one Copilot reply streams, and the `/` menu has a single `/model`.

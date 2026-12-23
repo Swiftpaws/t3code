@@ -329,6 +329,8 @@ export const ServerProvider = Schema.Struct({
   // Version reported by the installed CLI for a local provider with a separate
   // server. Null means unknown; absence keeps legacy snapshots on `version`.
   installedVersion: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  /** The SDK bundled in the server that drives the CLI. */
+  sdkVersion: Schema.optionalKey(TrimmedNonEmptyString),
   status: ServerProviderState,
   auth: ServerProviderAuth,
   checkedAt: IsoDateTime,

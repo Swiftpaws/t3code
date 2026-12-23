@@ -1320,7 +1320,7 @@ export function ProviderInstanceCard({
   }
 
   const editorHeaderAction = (
-    <div className="flex shrink-0 items-center gap-1.5">
+    <div className="flex flex-wrap items-center justify-end gap-1.5">
       {driverOption?.badgeLabel ? (
         <Badge variant="warning" size="sm" className="shrink-0">
           {driverOption.badgeLabel}
@@ -1328,6 +1328,11 @@ export function ProviderInstanceCard({
       ) : null}
       {versionCodeNode}
       {versionAdvisoryNode}
+      {liveProvider?.sdkVersion ? (
+        <code className="text-xs text-muted-foreground">
+          {versionLabel ? "· " : null}SDK {liveProvider.sdkVersion}
+        </code>
+      ) : null}
       <span
         inert={readOnly}
         aria-disabled={readOnly || undefined}
