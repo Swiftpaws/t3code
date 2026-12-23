@@ -10,6 +10,13 @@ type SentMessage = Parameters<CopilotSdkSession["send"]>[0];
 export const fakeSdkEvent = (type: string, data: unknown = {}, agentId?: string) =>
   ({ type, data, ...(agentId === undefined ? {} : { agentId }) }) as unknown as SessionEvent;
 
+/** An event as the SDK types it, so an SDK update that changes its shape fails the type check. */
+export const sdkEvent = <Type extends SessionEvent["type"]>(
+  type: Type,
+  data: Extract<SessionEvent, { readonly type: Type }>["data"],
+  agentId?: string,
+) => fakeSdkEvent(type, data, agentId);
+
 export interface FakeSdkClientOptions {
   /** Runs as Copilot takes a message. Without it a turn stays open until the test emits. */
   readonly onSend?: (message: SentMessage & { readonly messageId: string }) => void;
@@ -87,9 +94,14 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
     },
     setReasoningEffort: async () => undefined,
     setAutoTier: async () => undefined,
-    setMode: async () => undefined,
+    setMode: async (mode) => {
+      calls.push(`mode:${mode}`);
+    },
     permissionMode: async () => sessionConfig?.permissions?.mode ?? "manual",
-    setPermissionMode: async (mode) => ({ mode, success: true }),
+    setPermissionMode: async (mode) => {
+      calls.push(`permissions:${mode}`);
+      return { mode, success: true };
+    },
     history: async () => [...historyOf(sessionId)],
     disconnect: async () => undefined,
     truncate: async (eventId) => {
@@ -227,13 +239,14 @@ export function makeFakeSdkClient(options: FakeSdkClientOptions = {}) {
     },
     emit,
     /** Answers a message the way Copilot does, with ids a rewind or fork can find. */
-    answer: (messageId: string, text: string) => {
+    answer: (messageId: string, text: string, work: ReadonlyArray<SessionEvent> = []) => {
       const id = (name: string) => `${current}:${messageId}:${name}`;
       const part = (name: string, type: string, data: unknown = {}) =>
         emit({ ...fakeSdkEvent(type, data), id: id(name) } as SessionEvent);
       const answer = { messageId: `answer:${messageId}` };
       part("user", "user.message", { messageId, content: messageId, delivery: "idle" });
       part("start", "assistant.turn_start");
+      for (const next of work) emit(next);
       emit(fakeSdkEvent("assistant.message_delta", { ...answer, deltaContent: text }));
       part("message", "assistant.message", {
         ...answer,
