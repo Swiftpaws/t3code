@@ -378,6 +378,7 @@ it.effect("force stops a CLI that never finishes its handshake", () =>
           forced = true;
         },
       }),
+      {},
     ).pipe(Effect.forkChild);
 
     yield* TestClock.adjust("30 seconds");
@@ -401,6 +402,7 @@ it.effect("force stops a CLI that will not shut down", () =>
           forced = true;
         },
       }),
+      {},
     ).pipe(Effect.forkChild);
 
     yield* Deferred.await(stopping);

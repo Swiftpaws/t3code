@@ -17,6 +17,7 @@ import {
   parseGenericCliVersion,
   type ProviderProbeResult,
   providerModelsFromSettings,
+  resolveProviderProbeTimeoutMs,
   type ServerProviderDraft,
   spawnAndCollect,
 } from "@t3tools/provider-core/server/snapshotProbe";
@@ -351,6 +352,7 @@ const ACCOUNT_PROBE_TIMEOUT_MS = 30_000;
 
 const withCopilotSdkProbe = <A>(
   client: CopilotSdkClient,
+  environment: NodeJS.ProcessEnv,
   run: (client: CopilotSdkClient) => Promise<A>,
 ) => {
   const probe = <B>(action: () => Promise<B>) =>
@@ -367,14 +369,19 @@ const withCopilotSdkProbe = <A>(
   );
   // A CLI that never finishes its handshake leaves `start` pending, and only `forceStop` ends it.
   return probe(() => run(client)).pipe(
-    Effect.timeoutOption(ACCOUNT_PROBE_TIMEOUT_MS),
+    Effect.timeoutOption(
+      resolveProviderProbeTimeoutMs("copilot", ACCOUNT_PROBE_TIMEOUT_MS, environment),
+    ),
     Effect.onExit((exit) => (Exit.isSuccess(exit) && Option.isSome(exit.value) ? stop : forceStop)),
   );
 };
 
 /** Reads everything without opening a session, so a status check leaves no Copilot history. */
-export const readGitHubCopilotAccount = (client: CopilotSdkClient) =>
-  withCopilotSdkProbe(client, async (sdk) => {
+export const readGitHubCopilotAccount = (
+  client: CopilotSdkClient,
+  environment: NodeJS.ProcessEnv,
+) =>
+  withCopilotSdkProbe(client, environment, async (sdk) => {
     await sdk.start();
     const auth = await sdk.authStatus();
     if (!auth.isAuthenticated) {
@@ -393,8 +400,8 @@ export const readGitHubCopilotAccount = (client: CopilotSdkClient) =>
     return { auth, models, commands, quota };
   });
 
-export const readGitHubCopilotQuota = (client: CopilotSdkClient) =>
-  withCopilotSdkProbe(client, async (sdk) => {
+export const readGitHubCopilotQuota = (client: CopilotSdkClient, environment: NodeJS.ProcessEnv) =>
+  withCopilotSdkProbe(client, environment, async (sdk) => {
     await sdk.start();
     const auth = await sdk.authStatus();
     if (!auth.isAuthenticated) return { auth, quota: undefined, models: undefined };
@@ -448,7 +455,9 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
 
     const command = settings.binaryPath || "copilot";
     const versionResult = yield* runCopilotVersion(command, environment).pipe(
-      Effect.timeoutOption(VERSION_PROBE_TIMEOUT_MS),
+      Effect.timeoutOption(
+        resolveProviderProbeTimeoutMs("copilot", VERSION_PROBE_TIMEOUT_MS, environment),
+      ),
       Effect.result,
     );
     if (Result.isFailure(versionResult) || Option.isNone(versionResult.success)) {
@@ -492,6 +501,7 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
         args: [],
         env: environment,
       }),
+      environment,
     ).pipe(Effect.result);
     if (Result.isFailure(account) || Option.isNone(account.success)) {
       const mismatch = Result.isFailure(account)
@@ -550,6 +560,7 @@ export const checkGitHubCopilotUsageLimits = Effect.fn("checkGitHubCopilotUsageL
   const launch = yield* resolveCopilotLaunch(settings, environment);
   const result = yield* readGitHubCopilotQuota(
     makeClient({ command: launch, args: [], env: environment }),
+    environment,
   ).pipe(Effect.result);
   if (Result.isFailure(result) || Option.isNone(result.success)) {
     return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
@@ -575,6 +586,7 @@ export const checkGitHubCopilotSkills = Effect.fn("checkGitHubCopilotSkills")(fu
   const launch = yield* resolveCopilotLaunch(settings, environment);
   const found = yield* withCopilotSdkProbe(
     makeClient({ command: launch, args: [], env: environment }),
+    environment,
     async (sdk) => {
       await sdk.start();
       // Every command, including the ones a client only sees inside a session.
