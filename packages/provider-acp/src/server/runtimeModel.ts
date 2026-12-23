@@ -614,7 +614,7 @@ function retainedToolCallOutputTail(text: string): string | undefined {
   return text.slice(-TOOL_CALL_CONTENT_MAX_CHARS).replace(/^[\uDC00-\uDFFF]/u, "");
 }
 
-export function boundToolCallOutputText(text: string): string {
+function boundToolCallOutputText(text: string): string {
   const tail = retainedToolCallOutputTail(text);
   return tail === undefined ? text : `${TOOL_CALL_CONTENT_TRUNCATION_MARKER}${tail}`;
 }

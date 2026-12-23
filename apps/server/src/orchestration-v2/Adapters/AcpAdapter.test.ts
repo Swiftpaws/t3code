@@ -4073,28 +4073,6 @@ describe("AcpAdapter", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect("refuses any rollback while the agent cannot stop its own work", () =>
-    Effect.gen(function* () {
-      const acp = yield* openAcpHarness({
-        flavor: {
-          prepareRollback: () =>
-            Effect.fail(EffectAcpErrors.AcpRequestError.internalError("still running")),
-        },
-      });
-      const checkpointId = CheckpointId.make("checkpoint-acp-rollback-refused");
-      const providerThread = acp.thread.currentProviderThread();
-      const cause = yield* acp.harness.session
-        .rollbackThread({
-          providerThread,
-          providerThreadTurns: [],
-          target: { type: "thread_start", checkpointId, appRunOrdinal: 0 },
-        })
-        .pipe(Effect.flip);
-      assert.include(String(cause.cause), "still running");
-      assert.isTrue(cause._tag === "ProviderAdapterRollbackThreadError" && cause.workStillRunning);
-    }).pipe(Effect.provide(layerTest)),
-  );
-
   it.effect("closes the ACP runtime when the agent never answers session/close", () =>
     Effect.gen(function* () {
       const closeCalled = yield* Deferred.make<void>();
