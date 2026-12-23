@@ -3,6 +3,7 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   RunAttemptId,
@@ -11,6 +12,7 @@ import {
   TurnItemId,
   VcsProcessExitError,
 } from "@t3tools/contracts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -191,7 +193,33 @@ const lockedIndexMessage =
 const rollbackCheckpointId = CheckpointId.make("checkpoint:effect-worker-rollback");
 const rollbackScopeId = CheckpointScopeId.make("checkpoint-scope:effect-worker-rollback");
 
-it.effect("reports a rollback blocked by a held Git index lock only after the last attempt", () =>
+it.effect.each([
+  {
+    blockedBy: "a held Git index lock",
+    message: lockedIndexMessage,
+    cause: new CheckpointService.CheckpointRestoreError({
+      scopeId: rollbackScopeId,
+      checkpointId: rollbackCheckpointId,
+      cause: new VcsProcessExitError({
+        operation: "GitVcsDriverCore.restoreCheckpoint",
+        command: "git",
+        cwd: "/private/repo",
+        exitCode: 128,
+        detail: lockedIndexMessage,
+        failureKind: "command-failed",
+      }),
+    }),
+  },
+  {
+    blockedBy: "a command the agent cannot stop",
+    message: CheckpointRollbackService.ROLLBACK_WORK_RUNNING_MESSAGE,
+    cause: new ProviderAdapter.ProviderAdapterRollbackThreadError({
+      driver: ProviderDriverKind.make("test"),
+      providerThreadId,
+      workStillRunning: true,
+    }),
+  },
+])("reports a rollback blocked by $blockedBy only after the last attempt", ({ message, cause }) =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;
     const timestamp = DateTime.formatIso(now);
@@ -204,18 +232,7 @@ it.effect("reports a rollback blocked by a held Git index lock only after the la
             threadId,
             providerThreadId,
             checkpointId: rollbackCheckpointId,
-            cause: new CheckpointService.CheckpointRestoreError({
-              scopeId: rollbackScopeId,
-              checkpointId: rollbackCheckpointId,
-              cause: new VcsProcessExitError({
-                operation: "GitVcsDriverCore.restoreCheckpoint",
-                command: "git",
-                cwd: "/private/repo",
-                exitCode: 128,
-                detail: lockedIndexMessage,
-                failureKind: "command-failed",
-              }),
-            }),
+            cause,
           }),
         ),
       decorateThreads: (threads) => ({
@@ -229,8 +246,8 @@ it.effect("reports a rollback blocked by a held Git index lock only after the la
     yield* Effect.gen(function* () {
       const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
       const rollback: EffectOutbox.OrchestrationEffectV2 = {
-        id: "effect:rollback:git-lock",
-        commandId: CommandId.make("command:rollback:git-lock"),
+        id: "effect:rollback:blocked",
+        commandId: CommandId.make("command:rollback:blocked"),
         threadId,
         request: {
           type: "provider-thread.rollback",
@@ -252,7 +269,7 @@ it.effect("reports a rollback blocked by a held Git index lock only after the la
       assert.deepEqual(yield* Ref.get(failures), []);
       yield* Effect.flip(executor.execute(rollback, { willRetry: false }));
     }).pipe(Effect.provide(layer));
-    assert.deepEqual(yield* Ref.get(failures), [lockedIndexMessage]);
+    assert.deepEqual(yield* Ref.get(failures), [message]);
   }),
 );
 
