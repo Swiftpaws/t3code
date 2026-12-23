@@ -25,6 +25,7 @@ import {
   resolveProviderMaintenanceCapabilitiesEffect,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
@@ -98,7 +99,11 @@ export const GitHubCopilotDriver: ProviderDriver<
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
-    const effectiveConfig = { ...config, enabled } satisfies GitHubCopilotSettings;
+    const effectiveConfig = {
+      ...config,
+      enabled,
+      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+    } satisfies GitHubCopilotSettings;
     const host = yield* ProviderHost.ProviderHost;
     const httpClient = yield* HttpClient.HttpClient;
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
@@ -139,6 +144,9 @@ export const GitHubCopilotDriver: ProviderDriver<
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),
+      // A read that failed or timed out says nothing about the account, so it is soon tried again.
+      retryCheckSoon: (provider) =>
+        provider.enabled && provider.status === "warning" && provider.auth.status === "unknown",
       recoverUsageOnInterval: true,
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
@@ -173,7 +181,7 @@ export const GitHubCopilotDriver: ProviderDriver<
       accentColor,
       environment,
       enabled,
-      config,
+      config: effectiveConfig,
     }).pipe(
       Effect.mapError(
         (cause) =>
@@ -199,8 +207,14 @@ export const GitHubCopilotDriver: ProviderDriver<
           ? snapshot.getSnapshot
           : Effect.gen(function* () {
               const machineSnapshot = yield* snapshot.getSnapshot;
-              if (!machineSnapshot.installed || machineSnapshot.auth.status !== "authenticated") {
-                return machineSnapshot;
+              if (machineSnapshot.status === "error") return machineSnapshot;
+              // An empty list would be kept for minutes, so before a check succeeds there is none.
+              if (machineSnapshot.auth.status !== "authenticated") {
+                return yield* new ProviderDriverError({
+                  driver: DRIVER_KIND,
+                  instanceId,
+                  detail: "GitHub Copilot has not been read yet.",
+                });
               }
               const skills = yield* checkGitHubCopilotSkills(effectiveConfig, processEnv, cwd).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
