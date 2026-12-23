@@ -8708,11 +8708,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A goal command keeps the run it was sent at; the goal handling below queues it.
     let dispatchMode =
       goalCommand === null
-        ? resolveMessageDispatch(projection, command, modelSelection.instanceId)
-        : resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent, {
-            hasAttachments: command.attachments.length > 0,
-            providerInstanceId: modelSelection.instanceId,
-          });
+        ? resolveMessageDispatch(projection, command)
+        : resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent);
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);

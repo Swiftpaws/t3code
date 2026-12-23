@@ -1231,9 +1231,7 @@ export function canStopNativeSubagent(
 ): boolean {
   return (
     subagent.origin === "provider_native" &&
-    (subagent.canStop === true ||
-      subagent.driver === "claudeAgent" ||
-      subagent.driver === "githubCopilot") &&
+    (subagent.canStop === true || subagent.driver === "claudeAgent") &&
     subagent.runId != null &&
     subagent.nativeTaskRef?.strength === "strong" &&
     subagent.nativeTaskRef.nativeId !== null

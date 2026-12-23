@@ -116,16 +116,11 @@ export function resolveMessageDispatch(
     Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     "dispatchMode" | "deliveryIntent" | "text" | "attachments"
   >,
-  providerInstanceId?: OrchestrationV2Run["providerInstanceId"],
 ): MessageDispatchMode {
   const mode = resolveMessageDispatchIntent(
     projection,
     message.dispatchMode,
     message.deliveryIntent,
-    {
-      hasAttachments: message.attachments.length > 0,
-      ...(providerInstanceId === undefined ? {} : { providerInstanceId }),
-    },
   );
   // A provider runs a steered command in place of the turn's task, so commands wait.
   return mode.type === "steer_active" && isSlashCommand(message)
@@ -138,10 +133,6 @@ export function resolveMessageDispatchIntent(
   projection: OrchestrationV2ThreadProjection,
   requestedMode: MessageDispatchMode,
   deliveryIntent?: "auto" | "steer" | "restart",
-  message?: {
-    readonly hasAttachments: boolean;
-    readonly providerInstanceId?: OrchestrationV2Run["providerInstanceId"];
-  },
 ): MessageDispatchMode {
   const mode = resolveDeliveryIntent(projection, requestedMode, deliveryIntent);
   if (mode.type !== "steer_active") return mode;
@@ -151,17 +142,12 @@ export function resolveMessageDispatchIntent(
   if (targetMessage !== undefined && isNativeMaintenanceCommand(targetMessage)) {
     return { type: "queue_after_active" };
   }
-  // A provider that can neither steer this message nor restart its turn takes it after the turn.
+  // A provider that can neither steer nor restart its turn takes the message after the turn.
   const turns =
     target === undefined || !isActiveRun(target)
       ? undefined
       : providerTurnCapabilities(projection, target);
-  const canSteerMessage =
-    turns?.supportsActiveSteering === true &&
-    (message?.providerInstanceId === undefined ||
-      message.providerInstanceId === target?.providerInstanceId) &&
-    !(message?.hasAttachments === true && turns.activeSteeringAcceptsAttachments === false);
-  return turns !== undefined && !canSteerMessage && providerSwitchWaitsForTurn(turns)
+  return turns !== undefined && !turns.supportsActiveSteering && providerSwitchWaitsForTurn(turns)
     ? { type: "queue_after_active" }
     : mode;
 }

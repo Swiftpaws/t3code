@@ -264,12 +264,6 @@ describe("resolveSubagentStopTarget", () => {
       input: { threadId: native.threadId, subagentId: native.id },
     });
     expect(
-      resolveSubagentStopTarget({ ...native, driver: ProviderDriverKind.make("githubCopilot") }),
-    ).toEqual({
-      kind: "subagent",
-      input: { threadId: native.threadId, subagentId: native.id },
-    });
-    expect(
       resolveSubagentStopTarget({
         ...native,
         driver: ProviderDriverKind.make("codex"),
