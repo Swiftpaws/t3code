@@ -511,6 +511,9 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         Effect.asVoid,
       );
 
+    // Untraced below: what handles one of the thousands of events a reply has, and the parts of an
+    // operation that has a span already.
+
     const updateSession = Effect.fnUntraced(function* (
       change: Partial<Pick<OrchestrationV2ProviderSession, "status" | "model" | "lastError">>,
     ) {
@@ -756,6 +759,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     ) {
       const { transcript, input: turnInput } = current;
       const now = yield* DateTime.now;
+      // Stored threads hold this id, from when Copilot ran over ACP.
       const nativeId = `${current.nativeId}:plan:legacy`;
       const nativeItemRef = weakRef(nativeId);
       const nodeId = nodeIdOf(nativeId);
@@ -814,8 +818,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         },
       });
     });
-
-    // Subagents, each of which has a thread of its own
 
     const writeSubagent = Effect.fnUntraced(function* (
       subagent: Subagent,
@@ -1067,8 +1069,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       );
     };
 
-    // Questions and approvals
-
     const showCard = Effect.fnUntraced(function* (
       current: Turn,
       card: Pick<Card, "copilotRequestId" | "refuse" | "withdraw" | "respond"> & {
@@ -1283,8 +1283,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       });
     });
 
-    // The end of a turn
-
     const failureOf = (error: CopilotFailure) => {
       const { message, _tag } = error;
       if (_tag !== "CopilotSessionError") {
@@ -1410,8 +1408,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       status: "pending" | "completed",
     ) => emit({ type: "steer.updated", driver, threadId, runId, messageId, status });
 
-    // The order in which Copilot is heard
-
     const hear = (inbox: OpenThread["inbox"], heard: Heard) => {
       inbox.push(heard);
       refresh();
@@ -1503,8 +1499,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       thread.suspectedCommandEnd = undefined;
     };
 
-    // Starting a turn
-
     const makeProviderThread = (
       threadId: ThreadId,
       nativeId: string,
@@ -1585,7 +1579,10 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       copilot?.connection === connection && !copilot.isBroken && connection.connected();
 
     /** Copilot's process, started anew when the last one is gone. */
-    const connect = Effect.fnUntraced(function* (threadId: ThreadId, policy: RuntimePolicy) {
+    const connect = Effect.fn("GitHubCopilotAdapter.connect")(function* (
+      threadId: ThreadId,
+      policy: RuntimePolicy,
+    ) {
       if (copilot !== undefined) {
         const { connection, isUsed, isBroken, scope: old } = copilot;
         if (!isBroken && (!isUsed || connection.connected())) return connection;
@@ -1616,7 +1613,11 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       return connection;
     });
 
-    /** Closes the thread's session, with everything that belongs to it. Copilot is not asked. */
+    // `stop` ends a turn, `quieten` what runs between turns, and `leave` the session, each by asking
+    // Copilot. `finish` for a turn, `drop` for a session and `lose` for a process that is gone only
+    // record the end.
+
+    /** Closes the thread's session, with everything that belongs to it. */
     const drop = Effect.fnUntraced(function* (thread: OpenThread) {
       if (openThread !== thread) return;
       forget(thread);
@@ -1638,7 +1639,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     };
 
     /** Ends whatever still runs, so nothing speaks up in a session that is left or rewound. */
-    const quieten = Effect.fnUntraced(function* (thread: OpenThread) {
+    const quieten = Effect.fn("GitHubCopilotAdapter.quieten")(function* (thread: OpenThread) {
       const wasHeld = held !== undefined;
       yield* locked(
         Effect.suspend(() => {
@@ -1680,7 +1681,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       yield* locked(drop(thread));
     });
 
-    const openNative = Effect.fnUntraced(function* (
+    const openNative = Effect.fn("GitHubCopilotAdapter.openNative")(function* (
       threadId: ThreadId,
       policy: RuntimePolicy,
       nativeId: string | undefined,
@@ -2167,8 +2168,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       });
     };
 
-    // Stop
-
     const stop = (thread: OpenThread, current: Turn, reason?: string) =>
       Effect.suspend(() => {
         if (current.isInterrupted) return Effect.void;
@@ -2240,8 +2239,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         STOPPED_IDLE_WAIT,
         Effect.asVoid(Deferred.succeed(current.silenced, undefined)),
       );
-
-    // Commands that outlive the turn
 
     const readCommands = (thread: OpenThread) =>
       thread.session.tasks.pipe(
@@ -2384,8 +2381,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       refuseWaiting(thread);
       return decideAfter(Effect.ignore(thread.session.abort));
     };
-
-    // What Copilot's events mean
 
     const hasUnreadSteer = ({ steers }: Turn) => [...steers.values()].some(({ isRead }) => !isRead);
 
@@ -2961,8 +2956,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         }),
       );
 
-    // Copilot's process
-
     /** Copilot is gone, with everything it ran. The next use starts it again. */
     const lose = Effect.fnUntraced(function* (
       thread: OpenThread,
@@ -3014,8 +3007,6 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         ),
       );
     });
-
-    // What the server asks for
 
     const sessionOf = (providerThread: OrchestrationV2ProviderThread) =>
       openThread !== undefined &&
@@ -3087,7 +3078,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       );
     });
 
-    const steerTurn = Effect.fnUntraced(function* (
+    const steerTurn = Effect.fn("GitHubCopilotAdapter.steerTurn")(function* (
       steerInput: ProviderAdapter.ProviderAdapterSteerInput,
     ) {
       const { message, providerTurnId, appContext } = steerInput;
@@ -3159,7 +3150,7 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       );
     });
 
-    const interruptTurn = Effect.fnUntraced(function* ({
+    const interruptTurn = Effect.fn("GitHubCopilotAdapter.interruptTurn")(function* ({
       providerThread,
       providerTurnId,
       requestRuntimeRestart,
@@ -3528,10 +3519,8 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
       compactThread: Effect.fn("GitHubCopilotAdapter.compactThread")((turnInput) =>
         startPermit.withPermits(1)(startTurn(turnInput, true)),
       ),
-      steerTurn: Effect.fn("GitHubCopilotAdapter.steerTurn")((steerInput) => steerTurn(steerInput)),
-      interruptTurn: Effect.fn("GitHubCopilotAdapter.interruptTurn")((interruptInput) =>
-        interruptTurn(interruptInput),
-      ),
+      steerTurn,
+      interruptTurn,
       stopSubagent: Effect.fn("GitHubCopilotAdapter.stopSubagent")(function* ({
         providerThread,
         nativeTaskId,

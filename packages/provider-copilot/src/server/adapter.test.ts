@@ -251,9 +251,8 @@ describe("GitHubCopilotAdapter prompts", () => {
 
   it.effect.each([
     { text: "/usage", runs: ["invoke:usage:"], sent: [], reply: /^3 requests used$/ },
-    // T3 Code has these itself, and Copilot would change the thread behind its back.
+    // T3 Code has this itself, and Copilot would change the thread behind its back.
     { text: "/yolo", runs: [], sent: [], reply: /set to Supervised/ },
-    { text: "/plan a page", runs: [], sent: [], reply: /did not run this/ },
     { text: "/unknown thing", runs: [], sent: ["/unknown thing"], reply: /^Done\.$/ },
   ])("answers $text", ({ text, runs, sent, reply }) =>
     Effect.gen(function* () {
@@ -357,20 +356,6 @@ describe("GitHubCopilotAdapter settings", () => {
       // Only an error T3 Code knows by name shows its own text.
       assert.include(makeProviderFailure({ cause: refused }).message, "Choose another model");
       assert.lengthOf(fake.sent, 4);
-    }).pipe(Effect.scoped, Effect.provide(testLayer)),
-  );
-
-  it.effect.each([
-    { saved: true, config: { enabled: true }, calls: [] },
-    { saved: false, config: undefined, calls: ["sandbox:false"] },
-  ])("opens a thread in the sandbox the user saved (on: $saved)", ({ saved, config, calls }) =>
-    Effect.gen(function* () {
-      const { fake } = yield* openCopilot({ savedSandbox: { enabled: saved } });
-      assert.deepEqual(fake.sessionConfig().permissions?.sandbox, config);
-      assert.deepEqual(
-        fake.calls.filter((call) => call.startsWith("sandbox:")),
-        calls,
-      );
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });

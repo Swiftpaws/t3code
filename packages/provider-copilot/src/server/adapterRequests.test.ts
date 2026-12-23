@@ -101,6 +101,7 @@ interface ModeCase {
   /** What Copilot's own review says of every request. */
   readonly review?: Invocation;
   readonly refusesAssisted?: boolean;
+  readonly isPlanning?: boolean;
   /** The requests a person decides. */
   readonly asks: ReadonlyArray<string>;
   /** How long "Always allow" says it lasts, where it is offered. */
@@ -116,6 +117,12 @@ const MODES: ReadonlyArray<ModeCase> = [
   {
     thread: "Full access",
     runtimeMode: "full-access",
+    asks: ["managed policy", ...OUTSIDE],
+  },
+  {
+    thread: "Full access in Plan mode",
+    runtimeMode: "full-access",
+    isPlanning: true,
     asks: ["managed policy", ...OUTSIDE],
   },
   {
@@ -163,12 +170,16 @@ const MODES: ReadonlyArray<ModeCase> = [
 describe("GitHubCopilotAdapter approvals", () => {
   it.effect.each(MODES)("asks a person exactly where one has to decide: $thread", (mode) =>
     Effect.gen(function* () {
-      const { harness, begin, ask } = yield* openCopilot({
+      const { runtimeMode, isPlanning = false, refusesAssisted = false } = mode;
+      const { fake, harness, begin, ask } = yield* openCopilot({
         onAbort: stopsAtOnce,
-        refusesAssisted: mode.refusesAssisted === true,
-        open: { runtimeMode: mode.runtimeMode },
+        refusesAssisted,
+        open: { runtimeMode, interactionMode: isPlanning ? "plan" : "default" },
       });
       const turn = yield* begin("go");
+      const permissions = runtimeMode === "auto" ? "assisted" : "manual";
+      assert.strictEqual(fake.sessionConfig().permissions?.mode, permissions);
+      assert.strictEqual(fake.calls.includes("mode:plan"), isPlanning);
       const seen = new Set<string>();
       const nextCard = harness
         .awaitEventOf(
@@ -230,6 +241,37 @@ describe("GitHubCopilotAdapter approvals", () => {
       const cancelled = yield* put("outside the sandbox", "cancel");
       assert.deepEqual(cancelled.result, { kind: "reject" });
       assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("puts Copilot's question to the user and returns the answer", () =>
+    Effect.gen(function* () {
+      let answer: unknown;
+      const { harness, thread } = yield* openCopilot({
+        onSend: ({ messageId }, copilot) => {
+          void Promise.resolve(
+            copilot.sessionConfig().interaction!.onUserInputRequest!(
+              { question: "Which color?", choices: ["red", "blue"], allowFreeform: true },
+              { sessionId: "copilot-session-1" },
+            ),
+          ).then((response) => {
+            answer = response;
+            copilot.answer(messageId, "Done.");
+          });
+        },
+      });
+      const turn = yield* thread.startTurn("one");
+      const { id: requestId } = yield* turn.awaitRequest();
+      yield* turn.respond({ requestId, answers: { answer: "blue" } });
+      yield* turn.awaitTerminal();
+      const asked = harness
+        .turnItems()
+        .flatMap((item) => (item.type === "user_input_request" ? item.questions : []));
+      assert.deepEqual(
+        asked.map(({ question, options }) => [question, options.map(({ label }) => label)]),
+        [["Which color?", ["red", "blue"]]],
+      );
+      assert.deepEqual(answer, { answer: "blue", wasFreeform: false });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -499,12 +541,12 @@ describe("GitHubCopilotAdapter Stop", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  for (const [name, answersAbort] of [
-    ["goes on after the abort", true],
-    ["never answers the abort", false],
-  ] as const) {
+  describe.skipIf(IS_BRIDGE)("native only", () => {
     // The server offers Force stop on this error, and only then.
-    it.effect.skipIf(IS_BRIDGE && !answersAbort)(`says so when Copilot ${name}`, () =>
+    it.effect.each([
+      { name: "goes on after the abort", answersAbort: true },
+      { name: "never answers the abort", answersAbort: false },
+    ])("says so when Copilot $name", ({ answersAbort }) =>
       Effect.gen(function* () {
         const { fake, harness, begin } = yield* openCopilot();
         const turn = yield* begin("go");
@@ -519,7 +561,7 @@ describe("GitHubCopilotAdapter Stop", () => {
         assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
     );
-  }
+  });
 
   describe.skipIf(IS_BRIDGE)("while Copilot does not answer", () => {
     it.effect.each([

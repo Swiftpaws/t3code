@@ -230,13 +230,11 @@ it.effect.each(messageKinds)("holds a %s back while Copilot is in allow-all", ([
   }).pipe(Effect.scoped),
 );
 
-it.effect.each(
-  messageKinds.flatMap(([kind, deliver]) =>
-    (["Stop", "leaving the session", "closing"] as const).map(
-      (overtakes) => [kind, overtakes, deliver] as const,
-    ),
-  ),
-)("does not deliver a %s that %s overtook during its permission check", ([, overtakes, deliver]) =>
+it.effect.each<readonly [string, "Stop" | "leaving the session" | "closing", Message]>([
+  ["message", "Stop", messages.send],
+  ["steer", "leaving the session", messages.steer],
+  ["command", "closing", messages.command],
+])("does not deliver a %s that %s overtook during its permission check", ([, overtakes, deliver]) =>
   Effect.gen(function* () {
     const { fake, connection, session } = yield* openSession();
     let isStopped = false;

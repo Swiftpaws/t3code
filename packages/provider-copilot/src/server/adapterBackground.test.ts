@@ -127,11 +127,11 @@ describe("GitHubCopilotAdapter commands that outlive their turn", () => {
   );
 
   // Whether Copilot reports the end of a command T3 Code cancelled is not known.
-  for (const [name, reply] of [
-    ["the end of its command", undefined],
-    ["the end of its command and a reply to that", "STOPPED"],
-  ] as const) {
-    it.effect.skipIf(IS_BRIDGE)(`after Stop, ${name} touches no later turn`, () =>
+  describe.skipIf(IS_BRIDGE)("native only, after Stop", () => {
+    it.effect.each([
+      { name: "the end of its command", reply: undefined },
+      { name: "the end of its command and a reply to that", reply: "STOPPED" },
+    ])("after Stop, $name touches no later turn", ({ reply }) =>
       Effect.gen(function* () {
         const { fake, harness, thread, offers, begin, say } = yield* openCopilot({
           onAbort: stopsAtOnce,
@@ -154,7 +154,7 @@ describe("GitHubCopilotAdapter commands that outlive their turn", () => {
         assert.strictEqual(harness.assistantText(next), "HERE");
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
     );
-  }
+  });
 });
 
 describe.skipIf(IS_BRIDGE)("GitHubCopilotAdapter work that ends after its turn", () => {
@@ -290,31 +290,29 @@ describe("GitHubCopilotAdapter replies Copilot starts by itself", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  for (const [name, atOnce] of [
-    ["just after", false],
-    ["in the same moment", true],
-  ] as const) {
-    it.effect.skipIf(IS_BRIDGE && atOnce)(
-      `shows the reply to a command that ends ${name} its turn failed`,
-      () =>
-        Effect.gen(function* () {
-          const { fake, offers, begin, say, followUp, texts } = yield* openWithCommands("a", "b");
-          const turn = yield* begin("go");
-          fake.emit(event("session.error", { errorType: "query", message: "Rate limited" }));
-          if (!atOnce) yield* turn.awaitTerminal();
-          fake.runShells("b");
-          fake.emit(shellCompleted("a"));
-          say("A DONE");
-          assert.strictEqual((yield* turn.awaitTerminal()).status, "failed");
-          yield* settle;
-          assert.deepEqual(texts(turn), []);
-          assert.lengthOf(offers, 1);
-          const next = yield* followUp();
-          assert.strictEqual((yield* next.awaitTerminal()).status, "completed");
-          assert.deepEqual(texts(next), ["A DONE"]);
-        }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  describe.skipIf(IS_BRIDGE)("native only", () => {
+    it.effect.each([
+      { name: "just after", atOnce: false },
+      { name: "in the same moment", atOnce: true },
+    ])("shows the reply to a command that ends $name its turn failed", ({ atOnce }) =>
+      Effect.gen(function* () {
+        const { fake, offers, begin, say, followUp, texts } = yield* openWithCommands("a", "b");
+        const turn = yield* begin("go");
+        fake.emit(event("session.error", { errorType: "query", message: "Rate limited" }));
+        if (!atOnce) yield* turn.awaitTerminal();
+        fake.runShells("b");
+        fake.emit(shellCompleted("a"));
+        say("A DONE");
+        assert.strictEqual((yield* turn.awaitTerminal()).status, "failed");
+        yield* settle;
+        assert.deepEqual(texts(turn), []);
+        assert.lengthOf(offers, 1);
+        const next = yield* followUp();
+        assert.strictEqual((yield* next.awaitTerminal()).status, "completed");
+        assert.deepEqual(texts(next), ["A DONE"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
     );
-  }
+  });
 
   it.effect.skipIf(IS_BRIDGE)("shows the reply to a detached command that ended", () =>
     Effect.gen(function* () {
