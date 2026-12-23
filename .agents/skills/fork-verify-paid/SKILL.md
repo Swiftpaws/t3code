@@ -44,13 +44,13 @@ Start both at the same time:
 
 ## 3. Report
 
-The script ends with the block: `OK` or `NOT OK` with what was tested, then a line for each check
-that failed, was skipped or did not finish. Until you fill it in, it says `NOT OK` and
+The script ends with the block: `OK` or `NOT OK` with what was tested, then a line for each problem
+and each check that was skipped or did not finish. Until you fill it in, it says `NOT OK` and
 `app: not checked`.
 
 - The app was fine: remove the `app` line. If no other line is left, change `NOT OK` to `OK`.
-- The app was not fine, or time ran out: write on that line what you expected and what happened, or
-  what is left unchecked. Leave out names, accounts, paths and links.
+- The app was not fine, or time ran out: write on that line the model, what you expected and what
+  happened, or what is left unchecked. Leave out names, accounts, paths and links.
 - Change no other line. A skipped check is not a pass.
 
 The block is your whole final message. The log it names above stays on this machine; read it only

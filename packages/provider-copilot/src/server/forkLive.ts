@@ -76,17 +76,30 @@ import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 
 const TURN_TIMEOUT = "150 seconds";
 const INSTANCE_ID = ProviderInstanceId.make("copilot-fork-check");
-/** How one paid check went. `detail` reaches the owner alone, so it has to explain itself. */
+const PAID_KEYS = [
+  "models",
+  "custom",
+  "options",
+  "title",
+  "reaction",
+  "fusion-high",
+  "fusion-max",
+] as const;
+/** How one paid check went. The problems are all the owner gets, so each has to explain itself. */
 interface PaidResult {
   readonly outcome: "PASS" | "FAIL" | "SKIP";
-  readonly detail?: string | undefined;
+  readonly problems: ReadonlyArray<string>;
 }
 /** What a `--paid` run tells `fork-check.ts`, which has the last word if this process dies. */
 export type PaidMessage =
   | { readonly type: "line"; readonly text: string }
   | { readonly type: "copilot"; readonly version: string }
   | { readonly type: "login"; readonly login: string }
-  | { readonly type: "checks"; readonly keys: ReadonlyArray<string> }
+  | {
+      readonly type: "checks";
+      /** `models` is known once Copilot listed what it offers. */
+      readonly checks: ReadonlyArray<{ readonly key: string; readonly models?: string }>;
+    }
   | ({ readonly type: "result"; readonly key: string } & PaidResult)
   | { readonly type: "done" };
 /** Resolves once the message is on its way; without a listener there is nothing to wait for. */
@@ -118,7 +131,13 @@ function readFlags() {
   if (values.paid !== true && (values.plan === true || values.only !== undefined)) {
     throw new Error("--plan and --only need --paid");
   }
-  return values;
+  if (values.binary === "") throw new Error("--binary needs a path");
+  const only = values.only?.split(",");
+  const unknown = only?.filter((key) => !PAID_KEYS.some((known) => known === key)) ?? [];
+  if (unknown.length > 0) {
+    throw new Error(`--only takes ${PAID_KEYS.join(", ")}, not "${unknown.join(", ")}"`);
+  }
+  return { ...values, only };
 }
 const flags = await (async () => {
   try {
@@ -126,7 +145,7 @@ const flags = await (async () => {
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     console.log(`FAIL  ${detail}`);
-    await tell({ type: "result", key: "start", outcome: "FAIL", detail });
+    await tell({ type: "result", key: "start", outcome: "FAIL", problems: [detail] });
     process.exit(2);
   }
 })();
@@ -155,14 +174,20 @@ function report(outcome: "PASS" | "FAIL" | "SKIP" | "INFO", name: string, detail
 }
 
 /** The reason is often a cause further down, below the first error's stack. */
-const causeText = (cause: Cause.Cause<unknown>, separator: string) =>
+const causeLines = (cause: Cause.Cause<unknown>) =>
   Cause.pretty(cause)
     .split("\n")
-    .filter((line) => !/^\s+at /.test(line))
-    .slice(0, 6)
-    .join(separator);
+    .filter((line) => !/^\s+at /.test(line));
 
 const decodeSettings = Schema.decodeUnknownEffect(GitHubCopilotSettings);
+
+/** The Copilot CLI that T3 Code would start. */
+const installedCopilot = Effect.fn("forkLive.installedCopilot")(function* () {
+  const binary = BINARY || "copilot";
+  return yield* copilotLaunchCommand(
+    (yield* resolveCommandPath(binary, { env: process.env })) ?? binary,
+  );
+});
 
 /** A check that dies or runs out of time is a FAIL line, not a stack trace or a hang. */
 const guarded = <E, R>(name: string, check: Effect.Effect<unknown, E, R>) =>
@@ -172,7 +197,7 @@ const guarded = <E, R>(name: string, check: Effect.Effect<unknown, E, R>) =>
       orElse: () => Effect.sync(() => report("FAIL", name, "timed out")),
     }),
     Effect.catchCause((cause) =>
-      Effect.sync(() => report("FAIL", name, causeText(cause, "\n      "))),
+      Effect.sync(() => report("FAIL", name, causeLines(cause).slice(0, 6).join("\n      "))),
     ),
   );
 
@@ -350,7 +375,9 @@ interface ModelCall {
 }
 const recordCall = (calls: Array<ModelCall>, event: SessionEvent) => {
   if (event.type !== "assistant.usage" || event.agentId !== undefined) return;
-  const { model, responseModel, reasoningEffort } = event.data;
+  const { model, responseModel, reasoningEffort, interactionType } = event.data;
+  // Copilot's own errands, such as naming the session, run on a model of its choice.
+  if (/background|compaction|sampling/.test(interactionType ?? "")) return;
   calls.push({ model, responseModel, reasoningEffort });
 };
 
@@ -385,12 +412,7 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
     runtimeMode: input.runtimeMode,
   };
   const command =
-    input.observe === undefined && input.name === undefined
-      ? undefined
-      : yield* copilotLaunchCommand(
-          (yield* resolveCommandPath(BINARY || "copilot", { env: process.env })) ??
-            (BINARY || "copilot"),
-        );
+    input.observe === undefined && input.name === undefined ? undefined : yield* installedCopilot();
   const adapter = yield* makeGitHubCopilotAdapter({
     instanceId: INSTANCE_ID,
     settings: yield* decodeSettings({
@@ -481,6 +503,7 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
     let prompted = 0;
     const toolItems = new Set<string>();
     const replies = new Map<string, string>();
+    const everShown = new Set<string>();
     const terminal = yield* Effect.gen(function* () {
       while (true) {
         const event = yield* Queue.take(received);
@@ -514,6 +537,7 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
           event.turnItem.type === "assistant_message"
         ) {
           replies.set(event.turnItem.id, event.turnItem.text.trim());
+          if (input.name !== undefined) everShown.add(event.turnItem.text.trim());
         }
         if (event.type === "turn.terminal" && event.runOrdinal === runOrdinal) {
           failure = event.failure?.message;
@@ -527,11 +551,19 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
       toolCalls: toolItems.size,
       /** What the thread shows of Copilot's answer, one entry per message. */
       replies: [...replies.values()].filter((reply) => reply !== ""),
+      /** Every state a reply went through, also of one that was withdrawn again. */
+      everShown,
       failure,
       calls: calls.slice(callsBefore),
       /** What Copilot says is selected now. */
-      selected: yield* Effect.promise(async () => copilot?.currentModel()),
-      saved: yield* Effect.promise(async () => (await copilot?.history()) ?? []),
+      selected:
+        input.name === undefined
+          ? undefined
+          : yield* Effect.promise(async () => copilot?.currentModel()),
+      saved:
+        input.name === undefined
+          ? []
+          : yield* Effect.promise(async () => (await copilot?.history()) ?? []),
     };
   });
 
@@ -762,12 +794,15 @@ const trace = (name: string, event: SessionEvent) => {
 const openRuntime = Effect.fn("forkLive.openRuntime")(function* (
   cwd: string,
   extraRoots?: ReadonlyArray<string>,
+  paidCheck?: {
+    readonly name: string;
+    readonly observe: (event: SessionEvent) => void;
+    /** Whether what Copilot asks to do is the one thing the check wants done. */
+    readonly allows: (request: string) => boolean;
+  },
 ) {
-  const binary = BINARY || "copilot";
   const base = makeCopilotSdkClient({
-    command: yield* copilotLaunchCommand(
-      (yield* resolveCommandPath(binary, { env: process.env })) ?? binary,
-    ),
+    command: yield* installedCopilot(),
     args: [],
     env: process.env,
   });
@@ -776,8 +811,11 @@ const openRuntime = Effect.fn("forkLive.openRuntime")(function* (
   const restores: Array<string> = [];
   const trail: Array<string> = [];
   const calls: Array<ModelCall> = [];
+  let postponed = false;
   const runtime = yield* makeCopilotSdkRuntime({
     cwd,
+    // As in the app; without it every MCP tool's description is paid for.
+    ...(paidCheck === undefined ? {} : { deferMcpTools: true }),
     ...(extraRoots === undefined ? {} : { extraRoots }),
     client: {
       ...base,
@@ -789,7 +827,10 @@ const openRuntime = Effect.fn("forkLive.openRuntime")(function* (
             created.on((event) => {
               const line = trailLine(event);
               if (line !== undefined) trail.push(line);
-              if (flags.paid) trace("reaction", event);
+              if (paidCheck !== undefined) {
+                trace(paidCheck.name, event);
+                paidCheck.observe(event);
+              }
               recordCall(calls, event);
               handler(event);
             }),
@@ -797,16 +838,26 @@ const openRuntime = Effect.fn("forkLive.openRuntime")(function* (
             restores.push(mode);
             return created.setPermissionMode(mode);
           },
+          switchModel: async (change) => {
+            const result = await created.switchModel(change);
+            postponed = result.deferred === true;
+            return result;
+          },
         };
         return session;
       },
     },
   });
-  yield* runtime.handleRequestPermission(() =>
-    Effect.succeed({ outcome: { outcome: "selected", optionId: "allow_once" } }),
-  );
+  yield* runtime.handleRequestPermission(({ toolCall }) => {
+    const allowed = paidCheck?.allows(JSON.stringify(toolCall)) ?? true;
+    return Effect.succeed({
+      outcome: { outcome: "selected", optionId: allowed ? "allow_once" : "reject_once" },
+    });
+  });
   return {
     runtime,
+    /** Whether Copilot put the last model change off until its turn is over. */
+    changePostponed: () => postponed,
     restores,
     trail,
     calls,
@@ -1108,18 +1159,22 @@ const PAID_LIMIT = "6 minutes";
 
 type NamedModel = CopilotSdkModelCatalog["models"][number];
 
-/** Fails on any problem; `unverified` says what Copilot left open when nothing is wrong. */
+/** Fails on any problem; `unverified` is what Copilot left open, which is not a pass either. */
 const paidResult = (
   problems: ReadonlyArray<string | undefined>,
   unverified?: string | undefined,
 ): PaidResult => {
   const found = [...new Set(problems.filter((problem) => problem !== undefined))];
-  if (found.length > 0) return { outcome: "FAIL", detail: found.join("; ") };
-  return unverified === undefined ? { outcome: "PASS" } : { outcome: "SKIP", detail: unverified };
+  const open = unverified === undefined ? [] : [`not checked, ${unverified}`];
+  return {
+    outcome: found.length > 0 ? "FAIL" : open.length > 0 ? "SKIP" : "PASS",
+    problems: [...found, ...open],
+  };
 };
 
 const RELEASE_DATE = /^-(?:\d{6,8}|\d{4}-\d{2}-\d{2}|latest)$/;
 const plainModelId = (id: string) => id.toLowerCase().replaceAll(/[._]/g, "-");
+const familyOf = (id: string) => /^[a-z]+/i.exec(id)?.[0].toLowerCase();
 /** The listed model a provider's own name stands for, such as one with a release date added. */
 const listedModel = (name: string, ids: ReadonlyArray<string>) => {
   const plain = plainModelId(name);
@@ -1141,9 +1196,13 @@ function wrongAnswerer(
   if (calls.length === 0) return `picked ${picked}, but Copilot did not say which model answered`;
   const others = calls.flatMap(({ model, responseModel }) => {
     if (listedModel(model, ids) !== picked) return [model];
-    // A provider may answer under a name of its own; only another listed model is wrong.
-    const responder = responseModel === undefined ? undefined : listedModel(responseModel, ids);
-    return responder === undefined || responder === picked ? [] : [responder];
+    if (responseModel === undefined) return [];
+    const responder = listedModel(responseModel, ids);
+    if (responder !== undefined) return responder === picked ? [] : [responder];
+    // A provider may answer under a name of its own, but not under one of this family's others.
+    const isFamilyName = ids.some((id) => familyOf(id) === familyOf(responseModel));
+    const extendsPicked = plainModelId(responseModel).startsWith(plainModelId(picked));
+    return isFamilyName && !extendsPicked ? [responseModel] : [];
   });
   return others.length === 0
     ? undefined
@@ -1203,15 +1262,18 @@ const checkCustomModel = Effect.fn("forkLive.checkCustomModel")(function* (
   return paidResult(turnProblems(turn, custom.id, ids));
 });
 
+/** Two to switch between. Copilot may leave out the effort of a call at `none`, so that is last. */
 const effortsOf = (model: NamedModel) =>
-  (model.supportedReasoningEfforts ?? []).filter((effort) => effort !== "none");
+  (model.supportedReasoningEfforts ?? [])
+    .toSorted((a, b) => Number(a === "none") - Number(b === "none"))
+    .slice(0, 2);
 
 /** Long context and reasoning effort, changed the way the model picker sends them. */
 const checkModelOptions = Effect.fn("forkLive.checkModelOptions")(function* (
   model: NamedModel,
   ids: ReadonlyArray<string>,
 ) {
-  const efforts = effortsOf(model).slice(0, 2);
+  const efforts = effortsOf(model);
   const turns = yield* runTurnsInMode({
     cwd: makeScratchRepository(),
     runtimeMode: "approval-required",
@@ -1222,6 +1284,11 @@ const checkModelOptions = Effect.fn("forkLive.checkModelOptions")(function* (
     })),
   });
   const tiers = copilotContextTiers(model);
+  const prices = model.billing?.tokenPrices;
+  const longCostsMore =
+    (prices?.longContext?.inputPrice ?? 0) > (prices?.inputPrice ?? Number.POSITIVE_INFINITY) ||
+    (prices?.longContext?.outputPrice ?? 0) > (prices?.outputPrice ?? Number.POSITIVE_INFINITY);
+  const showsCost = tiers.some((tier) => tier.id === "long_context" && tier.description);
   const usedIn = (index: number) =>
     (turns[index]?.calls ?? []).flatMap(({ reasoningEffort }) => reasoningEffort ?? []);
   report(
@@ -1252,8 +1319,14 @@ const checkModelOptions = Effect.fn("forkLive.checkModelOptions")(function* (
       tiers.every((tier) => tier.label.includes("("))
         ? undefined
         : `${model.id}: a context option shows no size`,
+      longCostsMore && !showsCost
+        ? `${model.id}: Long context costs more, but shows no cost note`
+        : undefined,
     ],
-    efforts.every((_, index) => usedIn(index).length > 0)
+    efforts.every(
+      (effort, index) =>
+        effort === "none" || turns[index]?.status !== "completed" || usedIn(index).length > 0,
+    )
       ? undefined
       : `${model.id}: Copilot did not report the effort it used`,
   );
@@ -1261,7 +1334,9 @@ const checkModelOptions = Effect.fn("forkLive.checkModelOptions")(function* (
 
 /** With Free thread titles on, the free model has to write the title, not the fallback. */
 const checkFreeTitle = Effect.fn("forkLive.checkFreeTitle")(function* (fallback: NamedModel) {
-  let accepted: boolean | undefined;
+  let usable: boolean | undefined;
+  let freeReply: string | undefined;
+  let written: string | undefined;
   const generation = makeGitHubCopilotTextGeneration({
     settings: yield* decodeSettings({ enabled: true, binaryPath: BINARY, freeThreadTitles: true }),
     environment: process.env,
@@ -1271,13 +1346,20 @@ const checkFreeTitle = Effect.fn("forkLive.checkFreeTitle")(function* (fallback:
       const client = makeCopilotSdkClient(options);
       return {
         ...client,
-        generateText: ({ utility, ...request }) =>
-          client.generateText({
+        generateText: async ({ utility, ...request }) => {
+          written = await client.generateText({
             ...request,
             ...(utility === undefined
               ? {}
-              : { utility: async (reply) => (accepted = await utility(reply)) }),
-          }),
+              : {
+                  utility: async (reply) => {
+                    freeReply = reply;
+                    return (usable = await utility(reply));
+                  },
+                }),
+          });
+          return written;
+        },
       };
     },
   });
@@ -1288,14 +1370,22 @@ const checkFreeTitle = Effect.fn("forkLive.checkFreeTitle")(function* (fallback:
   });
   return paidResult([
     title.trim() === "" ? "the title came back empty" : undefined,
-    accepted === undefined
-      ? `no free model answered, so ${fallback.id} wrote the title`
-      : undefined,
-    accepted === false
-      ? `the free model's title was unusable, so ${fallback.id} wrote it`
-      : undefined,
+    // A free reply that is late loses to the fallback, so only the text says who wrote it.
+    freeReply !== undefined && freeReply === written
+      ? undefined
+      : `expected a free model to write the title, but ${fallback.id} did: ${
+          freeReply === undefined
+            ? "no free model answered"
+            : usable
+              ? "the free model was too late"
+              : "the free model's reply was unusable"
+        }`,
   ]);
 });
+
+/** The one command the reaction check asks for, however the model spaces or quotes it. */
+const isWantedCommand = (request: string) =>
+  request.replaceAll(/\s/g, "").includes("setTimeout(()=>{},20000)");
 
 /**
  * The model is picked while Copilot reacts to a finished command. Copilot may postpone that, which
@@ -1306,64 +1396,97 @@ const checkModelAfterReaction = Effect.fn("forkLive.checkModelAfterReaction")(fu
   to: NamedModel,
   ids: ReadonlyArray<string>,
 ) {
-  const { runtime, calls, selectedModel } = yield* openRuntime(makeScratchRepository());
+  // Read from Copilot's own events: the runtime holds a reaction back until it is followed.
   const reacting = yield* Deferred.make<void>();
+  let phase: "command" | "ended" | "reacting" | "over" = "command";
+  const { runtime, calls, selectedModel, changePostponed } = yield* openRuntime(
+    makeScratchRepository(),
+    undefined,
+    {
+      name: "reaction",
+      allows: isWantedCommand,
+      observe: (event) => {
+        if (event.agentId !== undefined) return;
+        if (event.type === "system.notification" && event.data.kind.type === "shell_completed") {
+          phase = "ended";
+        } else if (event.type === "assistant.turn_start" && phase === "ended") {
+          phase = "reacting";
+          Deferred.doneUnsafe(reacting, Exit.void);
+        } else if (event.type === "session.idle" && phase === "reacting") {
+          phase = "over";
+        }
+      },
+    },
+  );
   let leftRunning = false;
   yield* runtime.copilotSdk.reportCommands({
     reportBackgroundCommands: ({ commands }) =>
       Effect.sync(() => {
         leftRunning ||= commands.length > 0;
       }),
-    offerContinuation: () => Deferred.succeed(reacting, undefined).pipe(Effect.asVoid),
+    offerContinuation: () => Effect.void,
   });
   yield* runtime.start();
   yield* runtime.setModel(from.id);
   const ask = (text: string) =>
     runtime.prompt({ prompt: [{ type: "text", text }] }).pipe(Effect.timeoutOption(TURN_TIMEOUT));
-  yield* ask(COMMAND_PROMPT);
+  const ended = (response: Effect.Success<ReturnType<typeof ask>>) =>
+    Option.match(response, { onNone: () => "by timeout", onSome: ({ stopReason }) => stopReason });
+  const first = ended(yield* ask(COMMAND_PROMPT));
+  if (first !== "end_turn") {
+    return paidResult([`${from.id}: the message that starts the command ended ${first}`]);
+  }
   if (!leftRunning) return paidResult([], `${from.id} left no command running`);
-  const reacted = yield* Deferred.await(reacting).pipe(Effect.timeoutOption("60 seconds"));
-  if (Option.isNone(reacted)) {
-    return paidResult([`${from.id}: Copilot did not react to the finished command`]);
+  if (phase !== "command") {
+    return paidResult([], `the command was over before ${from.id} finished its message`);
   }
   const answeredFirst = wrongAnswerer(calls, from.id, ids);
-  let over = false;
+  const reacted = yield* Deferred.await(reacting).pipe(Effect.timeoutOption("60 seconds"));
+  if (Option.isNone(reacted)) {
+    return paidResult([
+      answeredFirst,
+      `expected ${from.id} to react to the finished command, but it did not`,
+    ]);
+  }
+  const callsBeforeReaction = calls.length;
   const following = yield* runtime.copilotSdk.followReaction.pipe(
     Effect.timeoutOption(TURN_TIMEOUT),
-    Effect.ensuring(Effect.sync(() => (over = true))),
     Effect.forkChild,
   );
   yield* Effect.yieldNow;
-  const changedInTime = !over;
+  const changedInTime = String(phase) === "reacting";
   const change = yield* runtime.setModel(to.id).pipe(Effect.exit);
-  const followUp = yield* Fiber.join(following);
-  if (Exit.isFailure(change)) {
-    report("INFO", `reaction: changing the model reported ${reasonOf(change.cause)}`);
-    yield* runtime.setModel(to.id);
-  }
+  const refused =
+    Exit.isFailure(change) && !changePostponed()
+      ? `changing to ${to.id} during the follow-up failed: ${reasonOf(change.cause)}`
+      : undefined;
+  const followUp = ended(yield* Fiber.join(following));
+  const answeredCommand = calls.length > callsBeforeReaction;
+  if (Exit.isFailure(change)) yield* runtime.setModel(to.id);
   const before = calls.length;
-  const next = yield* ask(OK_PROMPT);
+  const next = ended(yield* ask(OK_PROMPT));
   const selected = yield* selectedModel;
-  const ended = (response: typeof next) => Option.getOrUndefined(response)?.stopReason;
   return paidResult(
     [
       answeredFirst,
-      ended(followUp) === "end_turn"
+      refused,
+      followUp === "end_turn"
         ? undefined
-        : `the follow-up to the finished command ended ${ended(followUp) ?? "by timeout"}`,
-      ended(next) === "end_turn"
+        : `${from.id}: the follow-up to the finished command ended ${followUp}`,
+      answeredCommand
         ? undefined
-        : `${to.id}: the next message ended ${ended(next) ?? "by timeout"}`,
+        : `${from.id}: the follow-up to the finished command brought no answer`,
+      next === "end_turn" ? undefined : `${to.id}: the next message ended ${next}`,
       selected === to.id ? undefined : `picked ${to.id}, but Copilot has ${selected} selected`,
       wrongAnswerer(calls.slice(before), to.id, ids),
     ],
-    changedInTime ? undefined : "the follow-up ended before the model could be changed",
+    changedInTime ? undefined : `${from.id} finished the follow-up before the model was changed`,
   );
 }, Effect.scoped);
 
 /** The thread shows each text Copilot kept once, and none of what a phase drafted. */
 const checkFusion = Effect.fn("forkLive.checkFusion")(function* (tierId: string) {
-  let drafts = 0;
+  const drafts = new Map<string, string>();
   const [turn] = yield* runTurnsInMode({
     cwd: makeScratchRepository(),
     runtimeMode: "approval-required",
@@ -1371,7 +1494,13 @@ const checkFusion = Effect.fn("forkLive.checkFusion")(function* (tierId: string)
     prompts: [{ text: FUSION_PROMPT, selection: select(MODEL.model, { auto_tier: tierId }) }],
     turnTimeout: PAID_LIMIT,
     observe: (event) => {
-      if (isProvisionalCopilotText(event)) drafts++;
+      if (!isProvisionalCopilotText(event)) return;
+      if (event.type === "assistant.message_delta") {
+        const { messageId, deltaContent } = event.data;
+        drafts.set(messageId, (drafts.get(messageId) ?? "") + deltaContent);
+      } else if (event.type === "assistant.message") {
+        drafts.set(event.data.messageId, event.data.content);
+      }
     },
   });
   if (turn?.status !== "completed") return paidResult([`the turn ${endedBadly(turn)}`]);
@@ -1385,18 +1514,27 @@ const checkFusion = Effect.fn("forkLive.checkFusion")(function* (tierId: string)
       : [],
   );
   const shown = turn.replies;
+  const isPartOf = (texts: Iterable<string>, state: string) =>
+    [...texts].some((text) => text.trim().startsWith(state));
+  const draftSeen = [...turn.everShown].some(
+    (state) => state !== "" && isPartOf(drafts.values(), state) && !isPartOf(kept, state),
+  );
   return paidResult(
     [
       turn.selected?.autoTier === tierId
         ? undefined
         : `picked ${tierId}, but Copilot has ${turn.selected?.autoTier} selected`,
       shown.length > 0 ? undefined : "no reply is shown",
+      draftSeen ? "a draft that Copilot threw away was shown" : undefined,
+      // The answer to this prompt is long, so the same text twice is no coincidence.
       new Set(shown).size === shown.length ? undefined : "a reply is shown twice",
       shown.join("\n") === kept.join("\n")
         ? undefined
         : `the thread shows ${shown.length} message(s), but Copilot kept ${kept.length} and they differ`,
     ],
-    drafts > 0 ? undefined : "Copilot answered without drafting, so there was no draft to hide",
+    drafts.size > 0
+      ? undefined
+      : "Copilot answered without drafting, so there was no draft to hide",
   );
 });
 
@@ -1442,71 +1580,87 @@ function paidChecks(
   catalog: CopilotSdkModelCatalog,
   named: ReadonlyArray<NamedModel>,
   pricing: Pricing,
+  autoUsedUp: boolean,
 ) {
   const [first, second] = named;
-  if (first === undefined || second === undefined) return [];
   const ids = catalog.models.map((model) => model.id);
   const tunable = named.find(
     (model) => effortsOf(model).length > 1 && copilotContextTiers(model).length > 0,
   );
-  const commander = named.find((model) => model.capabilities?.supports?.toolCalls !== false);
+  const canCall = (model: NamedModel) => model.capabilities?.supports?.toolCalls;
+  const commander =
+    named.find((model) => canCall(model) === true) ??
+    named.find((model) => canCall(model) === undefined);
   const successor = named.find((model) => model !== commander);
-  const turns = (...models: ReadonlyArray<NamedModel>) => ({
-    uses: models.map((model) => model.id).join(", "),
+  const uses = (...models: ReadonlyArray<NamedModel>) => ({
+    models: [...new Set(models.map((model) => model.id))].join(", "),
     price: models.reduce((sum, model) => sum + priceOf(model, pricing), 0),
   });
   const missing = (reason: string) => ({
-    uses: `nothing: ${reason}`,
+    models: undefined,
     price: 0,
+    note: `nothing: ${reason}`,
     run: Effect.succeed(paidResult([], reason)),
   });
+  const pair = first === undefined || second === undefined ? undefined : ([first, second] as const);
+  const needsTwo = "this needs two named models with allowance left";
+  const fusion = ({ fusionTier, id }: (typeof FUSION_TIERS)[number]) => {
+    const tier = visibleCopilotAutoTiers(catalog.auto).find(
+      (candidate) => candidate.fusionTier === fusionTier || candidate.id === id,
+    );
+    if (tier === undefined) return missing("this account does not offer this tier");
+    if (autoUsedUp) return missing("the allowance for auto is used up");
+    return {
+      models: `${MODEL.model}, tier ${tier.displayName}`,
+      price: Number.POSITIVE_INFINITY,
+      run: checkFusion(tier.id),
+    };
+  };
   return [
-    { key: "models", ...turns(first, second), run: checkModels([first, second], ids) },
-    { key: "custom", ...turns(first), run: checkCustomModel(first, second, ids) },
+    {
+      key: "models",
+      ...(pair === undefined
+        ? missing(needsTwo)
+        : { ...uses(...pair), run: checkModels(pair, ids) }),
+    },
+    {
+      key: "custom",
+      ...(pair === undefined
+        ? missing(needsTwo)
+        : { ...uses(pair[0]), run: checkCustomModel(pair[0], pair[1], ids) }),
+    },
     {
       key: "options",
       ...(tunable === undefined
         ? missing("no model offers both reasoning efforts and Long context")
-        : { ...turns(tunable, tunable), run: checkModelOptions(tunable, ids) }),
+        : { ...uses(tunable, tunable), run: checkModelOptions(tunable, ids) }),
     },
     {
       key: "title",
-      uses: `a free utility model; ${first.id} only if that fails`,
-      price: priceOf(first, pricing),
-      run: checkFreeTitle(first),
+      ...(first === undefined
+        ? missing("this needs a named model with allowance left")
+        : {
+            ...uses(first),
+            note: `a free utility model; ${first.id} only if that fails`,
+            run: checkFreeTitle(first),
+          }),
     },
     {
       key: "reaction",
       ...(commander === undefined || successor === undefined
-        ? missing("no model can run commands")
+        ? missing(`${needsTwo}, one of which can run commands`)
         : {
-            ...turns(commander, commander, successor),
+            ...uses(commander, commander, successor),
             run: checkModelAfterReaction(commander, successor, ids),
           }),
     },
-    ...FUSION_TIERS.map(({ key, fusionTier, id }) => {
-      const tier = visibleCopilotAutoTiers(catalog.auto).find(
-        (candidate) => candidate.fusionTier === fusionTier || candidate.id === id,
-      );
-      return {
-        key,
-        ...(tier === undefined
-          ? missing("this account does not offer this tier")
-          : {
-              uses: `${MODEL.model}, tier ${tier.displayName}`,
-              price: Number.POSITIVE_INFINITY,
-              run: checkFusion(tier.id),
-            }),
-      };
-    }),
+    ...FUSION_TIERS.map((tier) => ({ key: tier.key, ...fusion(tier) })),
   ];
 }
 
 /** The catalog with how this account pays for it, which the provider itself has no use for. */
 const readCatalog = Effect.fn("forkLive.readCatalog")(function* () {
-  const path = yield* copilotLaunchCommand(
-    (yield* resolveCommandPath(BINARY || "copilot", { env: process.env })) ?? (BINARY || "copilot"),
-  );
+  const path = yield* installedCopilot();
   return yield* Effect.promise(async () => {
     const client = new CopilotClient({
       mode: "coding-agent",
@@ -1515,7 +1669,9 @@ const readCatalog = Effect.fn("forkLive.readCatalog")(function* () {
         args: [],
         // Copilot refuses to start with this set, as it is in a shell Copilot itself opened.
         env: Object.fromEntries(
-          Object.entries(process.env).filter(([key]) => key !== "COPILOT_ASSISTED_APPROVAL"),
+          Object.entries(process.env).filter(
+            ([key]) => key.toUpperCase() !== "COPILOT_ASSISTED_APPROVAL",
+          ),
         ),
       }),
     });
@@ -1547,7 +1703,8 @@ const readCatalog = Effect.fn("forkLive.readCatalog")(function* () {
 const reasonOf = (cause: Cause.Cause<unknown>) => {
   console.log(Cause.pretty(cause));
   return (
-    causeText(cause, " ")
+    causeLines(cause)
+      .join(" ")
       .split("[cause]: ")
       .at(-1)
       ?.replace(/[\s}]+$/, "") ?? "unknown error"
@@ -1559,17 +1716,19 @@ const settled = <E, R>(run: Effect.Effect<PaidResult, E, R>) =>
   run.pipe(
     Effect.timeoutOrElse({
       duration: PAID_LIMIT,
-      orElse: () => Effect.succeed(paidResult([`did not finish in ${PAID_LIMIT}`])),
+      orElse: () =>
+        Effect.succeed(paidResult([`expected to finish in ${PAID_LIMIT}, but did not`])),
     }),
     Effect.catchCause((cause) => Effect.sync(() => paidResult([reasonOf(cause)]))),
   );
 
 const stopPaid = (detail: string) => {
   report("FAIL", "start", detail);
-  void tell({ type: "result", key: "start", outcome: "FAIL", detail });
+  void tell({ type: "result", key: "start", outcome: "FAIL", problems: [detail] });
 };
 
 const paid = Effect.gen(function* () {
+  void tell({ type: "checks", checks: (flags.only ?? PAID_KEYS).map((key) => ({ key })) });
   const status = yield* checkStatus({
     name: "installed CLI: starts, signed in, compatible with the SDK pin",
   });
@@ -1580,32 +1739,33 @@ const paid = Effect.gen(function* () {
   const usedUp = (status.usageLimits?.windows ?? []).filter(
     (window) => (window.usedPercent ?? 0) >= 100,
   );
+  const isUsedUp = (id: string) =>
+    usedUp.some(({ modelIds }) => modelIds === undefined || modelIds.includes(id));
+  const offered = catalog.models.filter(
+    (model) =>
+      !isCopilotAutoModel(model.id) &&
+      (model.policy === undefined || model.policy.state === "enabled"),
+  );
+  if (offered.length < 2) return stopPaid("this sign-in does not offer two named models");
   const named = cheapestFirst(
-    catalog.models.filter(
-      (model) =>
-        !isCopilotAutoModel(model.id) &&
-        (model.policy === undefined || model.policy.state === "enabled") &&
-        !usedUp.some(({ modelIds }) => modelIds === undefined || modelIds.includes(model.id)),
-    ),
+    offered.filter((model) => !isUsedUp(model.id)),
     pricing,
   );
-  const all = paidChecks(catalog, named, pricing);
-  if (all.length === 0) {
-    return stopPaid("this sign-in does not offer two named models with allowance left");
-  }
-  const only = flags.only?.split(",");
-  const unknown = only?.filter((key) => !all.some((check) => check.key === key)) ?? [];
-  if (unknown.length > 0) return stopPaid(`--only names no such check: ${unknown.join(", ")}`);
-  const checks = all.filter(({ key }) => only?.includes(key) ?? true);
+  const all = paidChecks(catalog, named, pricing, isUsedUp(MODEL.model));
+  const checks = all.filter(({ key }) => flags.only?.includes(key) ?? true);
   if (flags.plan) {
     for (const model of named) {
       const long = copilotContextTiers(model).length > 0 ? "long" : "";
-      const efforts = effortsOf(model).join(",");
+      const efforts = (model.supportedReasoningEfforts ?? []).join(",");
       const price = formatPrice(priceOf(model, pricing), pricing);
       report("INFO", `${model.id.padEnd(32)} ${price.padEnd(16)} ${long.padEnd(4)}  ${efforts}`);
     }
-    for (const { key, uses, price } of checks) {
-      report("INFO", `plan ${key.padEnd(11)} ${formatPrice(price, pricing).padEnd(16)} ${uses}`);
+    for (const check of checks) {
+      const { key, price, models } = check;
+      report(
+        "INFO",
+        `plan ${key.padEnd(11)} ${formatPrice(price, pricing).padEnd(16)} ${("note" in check ? check.note : undefined) ?? models}`,
+      );
     }
     const known = checks.map(({ price }) => price).filter(Number.isFinite);
     const total = known.reduce((sum, price) => sum + price, 0);
@@ -1619,7 +1779,10 @@ const paid = Effect.gen(function* () {
     );
     return;
   }
-  void tell({ type: "checks", keys: checks.map(({ key }) => key) });
+  void tell({
+    type: "checks",
+    checks: checks.map(({ key, models }) => ({ key, ...(models === undefined ? {} : { models }) })),
+  });
   yield* Effect.forEach(
     checks,
     ({ key, run }) =>
@@ -1627,7 +1790,11 @@ const paid = Effect.gen(function* () {
         const startedAt = yield* Clock.currentTimeMillis;
         const result = yield* settled<unknown, Effect.Services<typeof run>>(run);
         const seconds = Math.round(((yield* Clock.currentTimeMillis) - startedAt) / 1000);
-        report(result.outcome, `${key} (${seconds}s)`, result.detail);
+        report(
+          result.outcome,
+          `${key} (${seconds}s)`,
+          result.problems.length === 0 ? undefined : result.problems.join("\n      "),
+        );
         void tell({ type: "result", key, ...result });
       }),
     { concurrency: "unbounded", discard: true },
