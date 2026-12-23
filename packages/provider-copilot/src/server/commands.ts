@@ -70,6 +70,10 @@ export function commandResultText(result: CopilotSdkCommandResult): string | und
     case "completed":
     case "set-plan-model":
       return result.message;
+    case "add-timeline-entry":
+      return result.entry.text;
+    case "set-model":
+      return result.warning;
     case "select-subcommand":
       return [result.title, ...result.options.map((option) => `- ${option.name}`)].join("\n");
     case "show-dialog":

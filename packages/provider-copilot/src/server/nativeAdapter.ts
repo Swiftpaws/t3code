@@ -2507,7 +2507,11 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
         const { notice, prompt } = outcome;
         if (notice !== undefined) {
           yield* locked(
-            showNotice(current, { level: "info", title: "Autopilot is on", description: notice }),
+            showNotice(current, {
+              level: "info",
+              title: name === "autopilot" ? "Autopilot is on" : `/${name}`,
+              description: notice,
+            }),
           );
         }
         // Another provider's part of the conversation comes with the message, not in the session.
@@ -3113,9 +3117,11 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     const handleError = Effect.fnUntraced(function* (
       thread: OpenThread,
       current: Turn,
-      { data }: EventOf<"session.error">,
+      { data, ephemeral }: EventOf<"session.error">,
     ) {
       if (data.originatingMessageId && !isOurs(current, data.originatingMessageId)) return;
+      // Copilot could not save the session yet. It tries again and goes on replying.
+      if (data.errorType === "persistence" && ephemeral === true) return;
       if (data.errorType === "hook") {
         // Copilot carries on after a hook it could not run.
         return yield* showNotice(current, {

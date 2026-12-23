@@ -131,10 +131,14 @@ export function makeReplyTracker(): ReplyTracker {
           return showWhole("reasoning", reasoningId, content, fusion?.commitId !== undefined);
         }
         case "assistant.message": {
-          const { messageId, content, fusion } = event.data;
+          const { messageId, content, reasoningText = "", fusion } = event.data;
           // The new output can also be a tool call alone.
           const changes = [
             ...withdrawRetried(),
+            // The thought's own event comes after the message, too late to go above it.
+            ...(attempt.length === 0
+              ? showWhole("reasoning", messageId, reasoningText, false)
+              : []),
             ...showWhole("assistant", messageId, content, fusion?.commitId !== undefined),
           ];
           endMessage();

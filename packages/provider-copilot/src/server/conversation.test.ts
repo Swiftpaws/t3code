@@ -45,6 +45,14 @@ it("replaces what a retried message showed once its new output arrives", () => {
     [[...cut, message("b", "Right")], ["Right"]],
     [[...cut, message("b", "")], []],
     [
+      [
+        ...cut,
+        message("b", "Right", { reasoningText: "Oh" }),
+        event("assistant.reasoning", { reasoningId: "r2", content: "Oh" }),
+      ],
+      ["thought: Oh", "Right"],
+    ],
+    [
       [...cut, abort, text("b", "Next")],
       ["thought: Hm", "Wrong", "Next"],
     ],

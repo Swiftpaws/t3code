@@ -84,9 +84,17 @@ const limitedOutput = (output: Record<string, unknown>) =>
 const stringOf = (value: unknown) => (typeof value === "string" ? value : undefined);
 const nonBlank = (value: unknown) => stringOf(value)?.trim() || undefined;
 
+/** Copilot's searches take `paths`, one or a list, where T3 Code's clients read `path`. */
+const withSearchedPath = (name: string, input: Record<string, unknown>) => {
+  if (TOOL_ITEMS.get(name) !== "file_search" || input.path !== undefined) return input;
+  const paths = [input.paths].flat();
+  return paths.length === 1 && Predicate.isString(paths[0]) ? { ...input, path: paths[0] } : input;
+};
+
 export function startedToolCall(data: ToolExecutionStartData): CopilotToolCall {
   const { toolCallId, toolName: name, mcpServerName: server, mcpToolName: tool } = data;
-  const input = Predicate.isObject(data.arguments) ? data.arguments : {};
+  const reported = Predicate.isObject(data.arguments) ? data.arguments : {};
+  const input = server === undefined ? withSearchedPath(name, reported) : reported;
   const label = nonBlank(input.description) ?? nonBlank(data.toolTitle);
   const call = {
     toolCallId,

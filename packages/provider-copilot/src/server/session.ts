@@ -883,6 +883,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
     ): Effect.fn.Return<CopilotCommandOutcome | undefined, CopilotSessionError> {
       const owned = t3OwnedCommand(name);
       if (owned !== undefined) {
+        if (!isWanted(stillWanted)) return undefined;
         const text = yield* answerOwnedCommand(owned, input ?? "");
         return isWanted(stillWanted) ? { type: "answer", text } : undefined;
       }
@@ -907,6 +908,11 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
                   Effect.succeed({ kind: "text" as const, text: NOTHING_TO_COMPACT }),
                 ),
               );
+          // Copilot leaves the mode a command asks for to the host.
+          if ("mode" in invoked && invoked.mode !== undefined) {
+            yield* setMode(invoked.mode);
+            reportedMode = invoked.mode;
+          }
           yield* ensurePermissionMode;
           return invoked;
         }).pipe(
@@ -918,16 +924,17 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
         ),
       );
       if (result === undefined) return undefined;
-      const notice =
+      const autopilotNotice =
         name === "autopilot" &&
         (reportedMode ?? (yield* Effect.orElseSucceed(mode, () => undefined))) === "autopilot"
           ? AUTOPILOT_NOTICE
           : undefined;
       if (result.kind === "agent-prompt") {
+        const notice = [result.notice, autopilotNotice].filter(Boolean).join("\n\n");
         return {
           type: "prompt",
           prompt: result.prompt,
-          ...(notice === undefined ? {} : { notice }),
+          ...(notice === "" ? {} : { notice }),
         };
       }
       const sandboxNotice =
@@ -937,7 +944,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
           ? yield* applySavedSandbox
           : undefined;
       const text =
-        [commandResultText(result), sandboxNotice, notice].filter(Boolean).join("\n\n") ||
+        [commandResultText(result), sandboxNotice, autopilotNotice].filter(Boolean).join("\n\n") ||
         undefined;
       return result.kind === "set-model"
         ? { type: "model", model: result.model, text }

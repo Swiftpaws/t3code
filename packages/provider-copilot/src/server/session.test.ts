@@ -849,9 +849,13 @@ it.effect("runs a command Copilot has, and says what came of it", () =>
       yield* run("sandbox", { kind: "text", text: "On.", runtimeSettingsChanged: true }),
       { type: "answer", text: "On.\n\nCopilot's sandbox is on in this thread." },
     );
-    fake.setMode("autopilot");
-    const autopilot = yield* run("autopilot", prompt, "do it");
-    assert.include(autopilot?.type === "prompt" ? autopilot.notice : "", "stays on");
+    const autopilot = yield* run(
+      "autopilot",
+      { ...prompt, mode: "autopilot", notice: "Up to 5 rounds." },
+      "do it",
+    );
+    assert.match(autopilot?.type === "prompt" ? autopilot.notice! : "", /5 rounds.*stays on/s);
+    assert.strictEqual(yield* session.mode, "autopilot");
     assert.deepEqual(yield* session.runCommand("skills", "reload", yes), {
       type: "answer",
       text: "Reloaded skills.",

@@ -1,4 +1,4 @@
-import type { Model } from "@microsoft/copilot-sdk";
+import type { Model, SessionEvent } from "@microsoft/copilot-sdk";
 import { assert, describe, it } from "@effect/vitest";
 import {
   type ChatAttachment,
@@ -441,6 +441,19 @@ describe("GitHubCopilotAdapter events Copilot repeats or sends late", () => {
       say("Second.", { idle: true });
       assert.strictEqual((yield* second.awaitTerminal()).status, "completed");
       assert.strictEqual(harness.assistantText(second), "Second.");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.skipIf(IS_BRIDGE)("goes on after an error Copilot recovers from", () =>
+    Effect.gen(function* () {
+      const { fake, harness, begin, say } = yield* openCopilot();
+      const turn = yield* begin("one");
+      const unsaved = event("session.error", { errorType: "persistence", message: "Disk is busy" });
+      fake.emit({ ...unsaved, ephemeral: true } as SessionEvent);
+      fake.emit(event("session.error", { errorType: "hook", message: "The hook failed" }));
+      say("Done.", { idle: true });
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+      assert.strictEqual(harness.assistantText(turn), "Done.");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

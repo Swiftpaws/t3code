@@ -189,6 +189,20 @@ it("keeps what a command printed, and how it ended", () => {
   assert.notProperty(interrupted, "exitCode");
 });
 
+it("names the one file or folder a search was limited to", () => {
+  const search = (paths: string | Array<string>, content: string) =>
+    row(succeeded(started("grep", { arguments: { pattern: "foo", paths } }), { content }));
+  for (const paths of ["src/a.ts", ["src/a.ts"]]) {
+    assert.deepInclude(search(paths, "const foo = 1"), {
+      title: "Searched foo in a.ts",
+      results: [{ fileName: "src/a.ts", preview: "const foo = 1" }],
+    });
+  }
+  assert.deepInclude(search(["src", "test"], "src/a.ts:12:const foo = 1"), {
+    title: "Searched foo",
+  });
+});
+
 it("names a tool by its own name, and T3's tools by the one that ran", () => {
   const sql = started("sql", { arguments: { query: "select 1", description: "Mark task done" } });
   assert.deepInclude(row(sql), { title: "Mark task done", toolName: "sql" });

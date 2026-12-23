@@ -350,7 +350,11 @@ function wrapSession(session: Awaited<ReturnType<CopilotClient["createSession"]>
         ...(options.attachments === undefined ? {} : { attachments: [...options.attachments] }),
         ...(options.mode === undefined ? {} : { mode: options.mode }),
       }),
-    abort: () => session.abort(),
+    // The SDK's own `abort` does not say when Copilot refused.
+    abort: async () => {
+      const { success, error } = await session.rpc.abort({});
+      if (!success) throw new Error(error ?? "Copilot did not stop.");
+    },
     currentModel: () => session.rpc.model.getCurrent(),
     currentMode: () => session.rpc.mode.get(),
     switchModel: (input) => session.rpc.model.switchTo(input),
