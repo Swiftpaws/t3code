@@ -3,13 +3,16 @@
 //
 // Started by `node scripts/fork-check.ts dry|live`. `live` uses the installed Copilot CLI and `dry`
 // is handed the SDK's own runtime. Prints one PASS, FAIL, SKIP or INFO line per check.
-// `live --list-models` prints the sign-in's models, cheapest first, and runs nothing else.
+// `live --paid` runs the checks that need model choice, all at once, and tells `fork-check.ts` how
+// each went; `--plan` prints the sign-in's models, cheapest first, and what those checks would cost,
+// and spends nothing.
 // It asserts on what happened (a prompt, a tool call, a file on disk), never on a reply's wording.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import type { SessionEvent } from "@microsoft/copilot-sdk";
+import * as NodeUtil from "node:util";
+import { CopilotClient, RuntimeConnection, type SessionEvent } from "@microsoft/copilot-sdk";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -34,9 +37,12 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -50,12 +56,19 @@ import { resolveCommandPath } from "@t3tools/shared/shell";
 
 import { GitHubCopilotSettings } from "../settings.ts";
 import { makeGitHubCopilotAdapter } from "./adapter.ts";
-import { copilotLaunchCommand, makeCopilotSdkClient } from "./copilotSdkClient.ts";
+import {
+  copilotLaunchCommand,
+  makeCopilotSdkClient,
+  type CopilotSdkModelCatalog,
+  type CopilotSdkSession,
+} from "./copilotSdkClient.ts";
 import {
   COPILOT_STEER_TURN_ID,
   copilotContextTiers,
   copilotSdkForkBoundary,
   isCopilotAutoModel,
+  isProvisionalCopilotText,
+  visibleCopilotAutoTiers,
 } from "./copilotSdkEvents.ts";
 import { makeCopilotSdkRuntime } from "./copilotSdkRuntime.ts";
 import { checkGitHubCopilotProviderStatus } from "./status.ts";
@@ -63,23 +76,91 @@ import { makeGitHubCopilotTextGeneration } from "./textGeneration.ts";
 
 const TURN_TIMEOUT = "150 seconds";
 const INSTANCE_ID = ProviderInstanceId.make("copilot-fork-check");
-const [command, ...flags] = process.argv.slice(2);
-const flag = (name: string) => {
-  const index = flags.indexOf(name);
-  return index === -1 ? undefined : flags[index + 1];
-};
+/** How one paid check went. `detail` reaches the owner alone, so it has to explain itself. */
+interface PaidResult {
+  readonly outcome: "PASS" | "FAIL" | "SKIP";
+  readonly detail?: string | undefined;
+}
+/** What a `--paid` run tells `fork-check.ts`, which has the last word if this process dies. */
+export type PaidMessage =
+  | { readonly type: "line"; readonly text: string }
+  | { readonly type: "copilot"; readonly version: string }
+  | { readonly type: "login"; readonly login: string }
+  | { readonly type: "checks"; readonly keys: ReadonlyArray<string> }
+  | ({ readonly type: "result"; readonly key: string } & PaidResult)
+  | { readonly type: "done" };
+/** Resolves once the message is on its way; without a listener there is nothing to wait for. */
+const tell = (message: PaidMessage) =>
+  new Promise<void>((resolve) => {
+    if (process.send === undefined) resolve();
+    else process.send(message, undefined, undefined, () => resolve());
+  });
+
+const [command, ...args] = process.argv.slice(2);
+/** A mistyped flag must not fall through to checks that spend requests. */
+function readFlags() {
+  const { values } = NodeUtil.parseArgs({
+    args,
+    options: {
+      binary: { type: "string" },
+      "auto-only": { type: "boolean" },
+      "steer-only": { type: "boolean" },
+      "edges-only": { type: "boolean" },
+      paid: { type: "boolean" },
+      plan: { type: "boolean" },
+      only: { type: "string" },
+    },
+  });
+  const modes = [values["auto-only"], values["steer-only"], values["edges-only"], values.paid];
+  if (modes.filter(Boolean).length > 1) {
+    throw new Error("--auto-only, --steer-only, --edges-only and --paid exclude each other");
+  }
+  if (values.paid !== true && (values.plan === true || values.only !== undefined)) {
+    throw new Error("--plan and --only need --paid");
+  }
+  return values;
+}
+const flags = await (async () => {
+  try {
+    return readFlags();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.log(`FAIL  ${detail}`);
+    await tell({ type: "result", key: "start", outcome: "FAIL", detail });
+    process.exit(2);
+  }
+})();
 // `auto` is the one model every Copilot plan lists.
 const MODEL: ModelSelection = { instanceId: INSTANCE_ID, model: "auto" };
+const select = (model: string, options: Readonly<Record<string, string>> = {}): ModelSelection => ({
+  instanceId: INSTANCE_ID,
+  model,
+  options: Object.entries(options).map(([id, value]) => ({ id, value })),
+});
 const expectedRuntimeVersion = process.env.FORK_EXPECT_CLI;
 const mcpFixture = process.env.FORK_MCP_FIXTURE;
 // Empty means `copilot` on PATH, as in Settings. `dry` names the SDK's own runtime here.
-const BINARY = flag("--binary") ?? process.env.FORK_BINARY ?? "";
+const BINARY = flags.binary ?? process.env.FORK_BINARY ?? "";
 
 let failed = 0;
+let lastFailure: string | undefined;
 function report(outcome: "PASS" | "FAIL" | "SKIP" | "INFO", name: string, detail?: string) {
-  if (outcome === "FAIL") failed++;
-  console.log(`${outcome}  ${name}${detail === undefined ? "" : `\n      ${detail}`}`);
+  if (outcome === "FAIL") {
+    failed++;
+    lastFailure = detail;
+  }
+  const text = `${outcome}  ${name}${detail === undefined ? "" : `\n      ${detail}`}`;
+  console.log(text);
+  tell({ type: "line", text });
 }
+
+/** The reason is often a cause further down, below the first error's stack. */
+const causeText = (cause: Cause.Cause<unknown>, separator: string) =>
+  Cause.pretty(cause)
+    .split("\n")
+    .filter((line) => !/^\s+at /.test(line))
+    .slice(0, 6)
+    .join(separator);
 
 const decodeSettings = Schema.decodeUnknownEffect(GitHubCopilotSettings);
 
@@ -91,9 +172,7 @@ const guarded = <E, R>(name: string, check: Effect.Effect<unknown, E, R>) =>
       orElse: () => Effect.sync(() => report("FAIL", name, "timed out")),
     }),
     Effect.catchCause((cause) =>
-      Effect.sync(() =>
-        report("FAIL", name, Cause.pretty(cause).split("\n").slice(0, 6).join("\n      ")),
-      ),
+      Effect.sync(() => report("FAIL", name, causeText(cause, "\n      "))),
     ),
   );
 
@@ -212,6 +291,7 @@ function makeTurnInput(input: {
   readonly providerThread: ProviderAdapter.ProviderAdapterTurnInput["providerThread"];
   readonly ordinal: number;
   readonly text: string;
+  readonly selection: ModelSelection;
 }): ProviderAdapter.ProviderAdapterTurnInput {
   const now = DateTime.nowUnsafe();
   const key = `${input.threadId}-${input.ordinal}`;
@@ -223,7 +303,7 @@ function makeTurnInput(input: {
       projectId: ProjectId.make("fork-check"),
       title: "Fork check",
       providerInstanceId: INSTANCE_ID,
-      modelSelection: MODEL,
+      modelSelection: input.selection,
       runtimeMode: input.runtimeMode,
       interactionMode: "default",
       branch: null,
@@ -257,10 +337,22 @@ function makeTurnInput(input: {
       createdBy: "user",
       creationSource: "web",
     },
-    modelSelection: MODEL,
+    modelSelection: input.selection,
     runtimePolicy: { cwd: input.cwd, interactionMode: "default", runtimeMode: input.runtimeMode },
   };
 }
+
+/** One call of the main agent to a model, as Copilot reported it. */
+interface ModelCall {
+  readonly model: string;
+  readonly responseModel: string | undefined;
+  readonly reasoningEffort: string | undefined;
+}
+const recordCall = (calls: Array<ModelCall>, event: SessionEvent) => {
+  if (event.type !== "assistant.usage" || event.agentId !== undefined) return;
+  const { model, responseModel, reasoningEffort } = event.data;
+  calls.push({ model, responseModel, reasoningEffort });
+};
 
 /**
  * Runs turns through the whole adapter in one access mode, as a T3 Code thread does. Every
@@ -269,16 +361,31 @@ function makeTurnInput(input: {
 const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
   readonly cwd: string;
   readonly runtimeMode: RuntimeMode;
-  readonly prompts: ReadonlyArray<string>;
+  readonly prompts: ReadonlyArray<
+    string | { readonly text: string; readonly selection: ModelSelection }
+  >;
   readonly observe?: (event: SessionEvent) => void;
+  /** Tells threads apart that run at the same time, and records what Copilot did in each turn. */
+  readonly name?: string;
+  /** Named in Settings and left out of Copilot's list, as a custom model is. Needs `name`. */
+  readonly customModel?: string | undefined;
+  /** What the thread is opened with, when the first turn picks something else. */
+  readonly openWith?: ModelSelection;
+  readonly turnTimeout?: Duration.Input;
 }) {
+  const turns = input.prompts.map((prompt) =>
+    typeof prompt === "string" ? { text: prompt, selection: MODEL } : prompt,
+  );
+  const initialSelection = input.openWith ?? turns[0]?.selection ?? MODEL;
+  const calls: Array<ModelCall> = [];
+  let copilot: CopilotSdkSession | undefined;
   const runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy = {
     cwd: input.cwd,
     interactionMode: "default",
     runtimeMode: input.runtimeMode,
   };
   const command =
-    input.observe === undefined
+    input.observe === undefined && input.name === undefined
       ? undefined
       : yield* copilotLaunchCommand(
           (yield* resolveCommandPath(BINARY || "copilot", { env: process.env })) ??
@@ -286,7 +393,11 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
         );
   const adapter = yield* makeGitHubCopilotAdapter({
     instanceId: INSTANCE_ID,
-    settings: yield* decodeSettings({ enabled: true, binaryPath: BINARY }),
+    settings: yield* decodeSettings({
+      enabled: true,
+      binaryPath: BINARY,
+      customModels: input.customModel === undefined ? [] : [input.customModel],
+    }),
     environment: process.env,
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
@@ -305,9 +416,21 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
               deferMcpTools: true,
               client: {
                 ...client,
+                listModels: async () => {
+                  const catalog = await client.listModels();
+                  return {
+                    ...catalog,
+                    models: catalog.models.filter((model) => model.id !== input.customModel),
+                  };
+                },
                 createSession: async (config) => {
                   const session = await client.createSession(config);
-                  session.on(input.observe!);
+                  copilot = session;
+                  session.on((event) => {
+                    if (input.name !== undefined) trace(input.name, event);
+                    recordCall(calls, event);
+                    input.observe?.(event);
+                  });
                   return session;
                 },
               },
@@ -315,12 +438,13 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
           },
         }),
   });
-  const threadId = ThreadId.make(`fork-check-${input.runtimeMode}`);
-  const providerSessionId = ProviderSessionId.make(`fork-check-${input.runtimeMode}`);
+  const key = `fork-check-${input.name ?? input.runtimeMode}`;
+  const threadId = ThreadId.make(key);
+  const providerSessionId = ProviderSessionId.make(key);
   const session = yield* adapter.openSession({
     threadId,
     providerSessionId,
-    modelSelection: MODEL,
+    modelSelection: initialSelection,
     runtimePolicy,
   });
   const received = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
@@ -330,12 +454,15 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
   const providerThread = yield* session.ensureThread({
     threadId,
     providerSessionId,
-    modelSelection: MODEL,
+    modelSelection: initialSelection,
     runtimePolicy,
   });
 
   let ordinal = 0;
-  const runTurn = Effect.fn("forkLive.runTurn")(function* (text: string) {
+  const runTurn = Effect.fn("forkLive.runTurn")(function* ({
+    text,
+    selection,
+  }: (typeof turns)[number]) {
     ordinal++;
     const runOrdinal = ordinal;
     const turn = makeTurnInput({
@@ -345,11 +472,15 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
       providerThread,
       ordinal: runOrdinal,
       text,
+      selection,
     });
+    const callsBefore = calls.length;
     yield* session.startTurn(turn);
+    let failure: string | undefined;
     let providerTurnId: ProviderTurnId | undefined;
     let prompted = 0;
     const toolItems = new Set<string>();
+    const replies = new Map<string, string>();
     const terminal = yield* Effect.gen(function* () {
       while (true) {
         const event = yield* Queue.take(received);
@@ -377,17 +508,34 @@ const runTurnsInMode = Effect.fn("forkLive.runTurnsInMode")(function* (input: {
         ) {
           toolItems.add(event.turnItem.id);
         }
-        if (event.type === "turn.terminal" && event.runOrdinal === runOrdinal) return event.status;
+        if (
+          event.type === "turn_item.updated" &&
+          event.turnItem.runId === turn.runId &&
+          event.turnItem.type === "assistant_message"
+        ) {
+          replies.set(event.turnItem.id, event.turnItem.text.trim());
+        }
+        if (event.type === "turn.terminal" && event.runOrdinal === runOrdinal) {
+          failure = event.failure?.message;
+          return event.status;
+        }
       }
-    }).pipe(Effect.timeoutOption(TURN_TIMEOUT));
+    }).pipe(Effect.timeoutOption(input.turnTimeout ?? TURN_TIMEOUT));
     return {
       status: Option.getOrElse(terminal, () => "timed out"),
       prompted,
       toolCalls: toolItems.size,
+      /** What the thread shows of Copilot's answer, one entry per message. */
+      replies: [...replies.values()].filter((reply) => reply !== ""),
+      failure,
+      calls: calls.slice(callsBefore),
+      /** What Copilot says is selected now. */
+      selected: yield* Effect.promise(async () => copilot?.currentModel()),
+      saved: yield* Effect.promise(async () => (await copilot?.history()) ?? []),
     };
   });
 
-  return yield* Effect.forEach(input.prompts, runTurn);
+  return yield* Effect.forEach(turns, runTurn);
 }, Effect.scoped);
 
 interface TurnResult {
@@ -574,6 +722,8 @@ const TRAIL_EVENTS = new Set([
   "session.idle",
   "session.error",
   "session.autopilot_stopped",
+  "session.model_change",
+  "assistant.usage",
 ]);
 const TRAIL_FIELDS = [
   "messageId",
@@ -585,6 +735,11 @@ const TRAIL_FIELDS = [
   "aborted",
   "mode",
   "isAutopilotContinuation",
+  "model",
+  "newModel",
+  "responseModel",
+  "reasoningEffort",
+  "message",
 ];
 const trailFields = (data: unknown) =>
   Object.fromEntries(
@@ -592,6 +747,16 @@ const trailFields = (data: unknown) =>
       TRAIL_FIELDS.includes(key),
     ),
   );
+
+const trailLine = (event: SessionEvent) =>
+  event.agentId === undefined && TRAIL_EVENTS.has(event.type)
+    ? `${event.type} ${JSON.stringify(trailFields(event.data))}`
+    : undefined;
+/** Written as it happens, so a check that hangs or dies leaves its events in the log. */
+const trace = (name: string, event: SessionEvent) => {
+  const line = trailLine(event);
+  if (line !== undefined) console.log(`      ${name}: ${line}`);
+};
 
 /** A runtime on the installed CLI, with its session and what the runtime asked of it. */
 const openRuntime = Effect.fn("forkLive.openRuntime")(function* (
@@ -610,6 +775,7 @@ const openRuntime = Effect.fn("forkLive.openRuntime")(function* (
   let session: Awaited<ReturnType<typeof base.createSession>> | undefined;
   const restores: Array<string> = [];
   const trail: Array<string> = [];
+  const calls: Array<ModelCall> = [];
   const runtime = yield* makeCopilotSdkRuntime({
     cwd,
     ...(extraRoots === undefined ? {} : { extraRoots }),
@@ -621,9 +787,10 @@ const openRuntime = Effect.fn("forkLive.openRuntime")(function* (
           ...created,
           on: (handler) =>
             created.on((event) => {
-              if (event.agentId === undefined && TRAIL_EVENTS.has(event.type)) {
-                trail.push(`${event.type} ${JSON.stringify(trailFields(event.data))}`);
-              }
+              const line = trailLine(event);
+              if (line !== undefined) trail.push(line);
+              if (flags.paid) trace("reaction", event);
+              recordCall(calls, event);
               handler(event);
             }),
           setPermissionMode: (mode) => {
@@ -642,6 +809,8 @@ const openRuntime = Effect.fn("forkLive.openRuntime")(function* (
     runtime,
     restores,
     trail,
+    calls,
+    selectedModel: Effect.promise(async () => (await session?.currentModel())?.modelId),
     history: Effect.promise(async () => (await session?.history()) ?? []),
     permissionMode: Effect.promise(async () => session?.permissionMode()),
   };
@@ -929,49 +1098,547 @@ const dry = guarded(
   }),
 );
 
-/** The sign-in's quota and models, cheapest first, so a check can pick one; spends no request. */
-const listModels = Effect.gen(function* () {
-  yield* checkStatus({ name: "installed CLI: starts, signed in, compatible with the SDK pin" });
-  const client = makeCopilotSdkClient({
-    command: yield* copilotLaunchCommand(
-      (yield* resolveCommandPath(BINARY || "copilot", { env: process.env })) ??
-        (BINARY || "copilot"),
-    ),
-    args: [],
-    env: process.env,
+const OK_PROMPT = "Reply with just the word OK. Do not use any tools.";
+const FUSION_PROMPT =
+  "Without using any tools, write a JavaScript function that merges overlapping intervals given in any order, explain why it is correct, and list three edge cases it handles.";
+const COMMAND_PROMPT =
+  'Use your shell tool once, in async mode and not detached, to run `node -e "setTimeout(() => {}, 20000)"` in the background. Do not wait for it or read its output. Then reply with just the word STARTED.';
+/** Every paid check runs at once, so this also bounds the whole run. */
+const PAID_LIMIT = "6 minutes";
+
+type NamedModel = CopilotSdkModelCatalog["models"][number];
+
+/** Fails on any problem; `unverified` says what Copilot left open when nothing is wrong. */
+const paidResult = (
+  problems: ReadonlyArray<string | undefined>,
+  unverified?: string | undefined,
+): PaidResult => {
+  const found = [...new Set(problems.filter((problem) => problem !== undefined))];
+  if (found.length > 0) return { outcome: "FAIL", detail: found.join("; ") };
+  return unverified === undefined ? { outcome: "PASS" } : { outcome: "SKIP", detail: unverified };
+};
+
+const RELEASE_DATE = /^-(?:\d{6,8}|\d{4}-\d{2}-\d{2}|latest)$/;
+const plainModelId = (id: string) => id.toLowerCase().replaceAll(/[._]/g, "-");
+/** The listed model a provider's own name stands for, such as one with a release date added. */
+const listedModel = (name: string, ids: ReadonlyArray<string>) => {
+  const plain = plainModelId(name);
+  return (
+    ids.find((id) => plainModelId(id) === plain) ??
+    ids.find(
+      (id) =>
+        plain.startsWith(plainModelId(id)) &&
+        RELEASE_DATE.test(plain.slice(plainModelId(id).length)),
+    )
+  );
+};
+/** Undefined when every call went to the picked model, as far as Copilot names it. */
+function wrongAnswerer(
+  calls: ReadonlyArray<ModelCall>,
+  picked: string,
+  ids: ReadonlyArray<string>,
+) {
+  if (calls.length === 0) return `picked ${picked}, but Copilot did not say which model answered`;
+  const others = calls.flatMap(({ model, responseModel }) => {
+    if (listedModel(model, ids) !== picked) return [model];
+    // A provider may answer under a name of its own; only another listed model is wrong.
+    const responder = responseModel === undefined ? undefined : listedModel(responseModel, ids);
+    return responder === undefined || responder === picked ? [] : [responder];
   });
-  const catalog = yield* Effect.promise(async () => {
+  return others.length === 0
+    ? undefined
+    : `picked ${picked}, but ${[...new Set(others)].join(" and ")} answered`;
+}
+
+/** What went wrong in a turn that had to answer on `picked`. */
+function turnProblems(
+  turn: Effect.Success<ReturnType<typeof runTurnsInMode>>[number] | undefined,
+  picked: string,
+  ids: ReadonlyArray<string>,
+) {
+  if (turn?.status !== "completed") {
+    return [`${picked}: the turn ${endedBadly(turn)}`];
+  }
+  return [
+    turn.replies.length > 0 ? undefined : `${picked}: no reply is shown`,
+    turn.selected?.modelId === picked
+      ? undefined
+      : `picked ${picked}, but Copilot has ${turn.selected?.modelId} selected`,
+    wrongAnswerer(turn.calls, picked, ids),
+  ];
+}
+const endedBadly = (
+  turn: { readonly status: string; readonly failure?: string | undefined } | undefined,
+) =>
+  `ended ${turn?.status ?? "before it started"}${turn?.failure === undefined ? "" : `: ${turn.failure}`}`;
+
+/** Two listed models, one after the other in one thread. */
+const checkModels = Effect.fn("forkLive.checkModels")(function* (
+  models: readonly [NamedModel, NamedModel],
+  ids: ReadonlyArray<string>,
+) {
+  const turns = yield* runTurnsInMode({
+    cwd: makeScratchRepository(),
+    runtimeMode: "approval-required",
+    name: "models",
+    prompts: models.map((model) => ({ text: OK_PROMPT, selection: select(model.id) })),
+  });
+  return paidResult(models.flatMap((model, index) => turnProblems(turns[index], model.id, ids)));
+});
+
+/** A name only Settings knows, picked in a thread that was opened with a listed model. */
+const checkCustomModel = Effect.fn("forkLive.checkCustomModel")(function* (
+  custom: NamedModel,
+  listed: NamedModel,
+  ids: ReadonlyArray<string>,
+) {
+  const [turn] = yield* runTurnsInMode({
+    cwd: makeScratchRepository(),
+    runtimeMode: "approval-required",
+    name: "custom",
+    customModel: custom.id,
+    openWith: select(listed.id),
+    prompts: [{ text: OK_PROMPT, selection: select(custom.id) }],
+  });
+  return paidResult(turnProblems(turn, custom.id, ids));
+});
+
+const effortsOf = (model: NamedModel) =>
+  (model.supportedReasoningEfforts ?? []).filter((effort) => effort !== "none");
+
+/** Long context and reasoning effort, changed the way the model picker sends them. */
+const checkModelOptions = Effect.fn("forkLive.checkModelOptions")(function* (
+  model: NamedModel,
+  ids: ReadonlyArray<string>,
+) {
+  const efforts = effortsOf(model).slice(0, 2);
+  const turns = yield* runTurnsInMode({
+    cwd: makeScratchRepository(),
+    runtimeMode: "approval-required",
+    name: "options",
+    prompts: efforts.map((effort) => ({
+      text: OK_PROMPT,
+      selection: select(model.id, { reasoning_effort: effort, context_tier: "long_context" }),
+    })),
+  });
+  const tiers = copilotContextTiers(model);
+  const usedIn = (index: number) =>
+    (turns[index]?.calls ?? []).flatMap(({ reasoningEffort }) => reasoningEffort ?? []);
+  report(
+    "INFO",
+    `options: ${model.id} offers ${tiers
+      .map((tier) => [tier.label, tier.description].filter(Boolean).join(", "))
+      .join(" | ")}`,
+  );
+  return paidResult(
+    [
+      ...efforts.flatMap((effort, index) => {
+        const turn = turns[index];
+        if (turn?.status !== "completed") return turnProblems(turn, model.id, ids);
+        const other = usedIn(index).find((used) => used !== effort);
+        return [
+          ...turnProblems(turn, model.id, ids),
+          turn.selected?.reasoningEffort === effort
+            ? undefined
+            : `${model.id}: set effort ${effort}, but Copilot has ${turn.selected?.reasoningEffort} selected`,
+          other === undefined
+            ? undefined
+            : `${model.id}: set effort ${effort}, but Copilot used ${other}`,
+          turn.selected?.contextTier === "long_context"
+            ? undefined
+            : `${model.id}: set Long context, but Copilot has ${turn.selected?.contextTier} at effort ${effort}`,
+        ];
+      }),
+      tiers.every((tier) => tier.label.includes("("))
+        ? undefined
+        : `${model.id}: a context option shows no size`,
+    ],
+    efforts.every((_, index) => usedIn(index).length > 0)
+      ? undefined
+      : `${model.id}: Copilot did not report the effort it used`,
+  );
+});
+
+/** With Free thread titles on, the free model has to write the title, not the fallback. */
+const checkFreeTitle = Effect.fn("forkLive.checkFreeTitle")(function* (fallback: NamedModel) {
+  let accepted: boolean | undefined;
+  const generation = makeGitHubCopilotTextGeneration({
+    settings: yield* decodeSettings({ enabled: true, binaryPath: BINARY, freeThreadTitles: true }),
+    environment: process.env,
+    fileSystem: yield* FileSystem.FileSystem,
+    path: yield* Path.Path,
+    makeClient: (options) => {
+      const client = makeCopilotSdkClient(options);
+      return {
+        ...client,
+        generateText: ({ utility, ...request }) =>
+          client.generateText({
+            ...request,
+            ...(utility === undefined
+              ? {}
+              : { utility: async (reply) => (accepted = await utility(reply)) }),
+          }),
+      };
+    },
+  });
+  const { title } = yield* generation.generateThreadTitle({
+    cwd: makeScratchRepository(),
+    message: "can you check why the nightly build fails on windows with more than 80 files",
+    modelSelection: select(fallback.id),
+  });
+  return paidResult([
+    title.trim() === "" ? "the title came back empty" : undefined,
+    accepted === undefined
+      ? `no free model answered, so ${fallback.id} wrote the title`
+      : undefined,
+    accepted === false
+      ? `the free model's title was unusable, so ${fallback.id} wrote it`
+      : undefined,
+  ]);
+});
+
+/**
+ * The model is picked while Copilot reacts to a finished command. Copilot may postpone that, which
+ * T3 Code shows as an error; the next message then picks it again, as a thread does.
+ */
+const checkModelAfterReaction = Effect.fn("forkLive.checkModelAfterReaction")(function* (
+  from: NamedModel,
+  to: NamedModel,
+  ids: ReadonlyArray<string>,
+) {
+  const { runtime, calls, selectedModel } = yield* openRuntime(makeScratchRepository());
+  const reacting = yield* Deferred.make<void>();
+  let leftRunning = false;
+  yield* runtime.copilotSdk.reportCommands({
+    reportBackgroundCommands: ({ commands }) =>
+      Effect.sync(() => {
+        leftRunning ||= commands.length > 0;
+      }),
+    offerContinuation: () => Deferred.succeed(reacting, undefined).pipe(Effect.asVoid),
+  });
+  yield* runtime.start();
+  yield* runtime.setModel(from.id);
+  const ask = (text: string) =>
+    runtime.prompt({ prompt: [{ type: "text", text }] }).pipe(Effect.timeoutOption(TURN_TIMEOUT));
+  yield* ask(COMMAND_PROMPT);
+  if (!leftRunning) return paidResult([], `${from.id} left no command running`);
+  const reacted = yield* Deferred.await(reacting).pipe(Effect.timeoutOption("60 seconds"));
+  if (Option.isNone(reacted)) {
+    return paidResult([`${from.id}: Copilot did not react to the finished command`]);
+  }
+  const answeredFirst = wrongAnswerer(calls, from.id, ids);
+  let over = false;
+  const following = yield* runtime.copilotSdk.followReaction.pipe(
+    Effect.timeoutOption(TURN_TIMEOUT),
+    Effect.ensuring(Effect.sync(() => (over = true))),
+    Effect.forkChild,
+  );
+  yield* Effect.yieldNow;
+  const changedInTime = !over;
+  const change = yield* runtime.setModel(to.id).pipe(Effect.exit);
+  const followUp = yield* Fiber.join(following);
+  if (Exit.isFailure(change)) {
+    report("INFO", `reaction: changing the model reported ${reasonOf(change.cause)}`);
+    yield* runtime.setModel(to.id);
+  }
+  const before = calls.length;
+  const next = yield* ask(OK_PROMPT);
+  const selected = yield* selectedModel;
+  const ended = (response: typeof next) => Option.getOrUndefined(response)?.stopReason;
+  return paidResult(
+    [
+      answeredFirst,
+      ended(followUp) === "end_turn"
+        ? undefined
+        : `the follow-up to the finished command ended ${ended(followUp) ?? "by timeout"}`,
+      ended(next) === "end_turn"
+        ? undefined
+        : `${to.id}: the next message ended ${ended(next) ?? "by timeout"}`,
+      selected === to.id ? undefined : `picked ${to.id}, but Copilot has ${selected} selected`,
+      wrongAnswerer(calls.slice(before), to.id, ids),
+    ],
+    changedInTime ? undefined : "the follow-up ended before the model could be changed",
+  );
+}, Effect.scoped);
+
+/** The thread shows each text Copilot kept once, and none of what a phase drafted. */
+const checkFusion = Effect.fn("forkLive.checkFusion")(function* (tierId: string) {
+  let drafts = 0;
+  const [turn] = yield* runTurnsInMode({
+    cwd: makeScratchRepository(),
+    runtimeMode: "approval-required",
+    name: tierId,
+    prompts: [{ text: FUSION_PROMPT, selection: select(MODEL.model, { auto_tier: tierId }) }],
+    turnTimeout: PAID_LIMIT,
+    observe: (event) => {
+      if (isProvisionalCopilotText(event)) drafts++;
+    },
+  });
+  if (turn?.status !== "completed") return paidResult([`the turn ${endedBadly(turn)}`]);
+  // From the saved session, which never holds a draft, so this does not lean on the provider's idea
+  // of what a draft is.
+  const kept = turn.saved.flatMap((event) =>
+    event.type === "assistant.message" &&
+    event.agentId === undefined &&
+    event.data.content.trim() !== ""
+      ? [event.data.content.trim()]
+      : [],
+  );
+  const shown = turn.replies;
+  return paidResult(
+    [
+      turn.selected?.autoTier === tierId
+        ? undefined
+        : `picked ${tierId}, but Copilot has ${turn.selected?.autoTier} selected`,
+      shown.length > 0 ? undefined : "no reply is shown",
+      new Set(shown).size === shown.length ? undefined : "a reply is shown twice",
+      shown.join("\n") === kept.join("\n")
+        ? undefined
+        : `the thread shows ${shown.length} message(s), but Copilot kept ${kept.length} and they differ`,
+    ],
+    drafts > 0 ? undefined : "Copilot answered without drafting, so there was no draft to hide",
+  );
+});
+
+/** Copilot bills an account in AI credits per token or in premium requests per message. */
+interface Pricing {
+  readonly inCredits: boolean;
+  /** Models whose token prices are quoted in billionths of a credit. */
+  readonly inNanoCredits: ReadonlySet<string>;
+}
+const multiplierOf = (model: NamedModel) => model.billing?.multiplier ?? Number.POSITIVE_INFINITY;
+/** An estimate for one short turn: mostly Copilot's own instructions in, few tokens out. */
+const creditsOf = (model: NamedModel, pricing: Pricing) => {
+  const prices = model.billing?.tokenPrices;
+  if (prices?.inputPrice === undefined || prices.outputPrice === undefined) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const cost =
+    (20_000 * prices.inputPrice + 500 * prices.outputPrice) / (prices.batchSize ?? 1_000_000);
+  return pricing.inNanoCredits.has(model.id) ? cost / 1_000_000_000 : cost;
+};
+const priceOf = (model: NamedModel, pricing: Pricing) =>
+  pricing.inCredits ? creditsOf(model, pricing) : multiplierOf(model);
+const formatPrice = (price: number, pricing: Pricing) => {
+  const amount = Number.isFinite(price) ? Number(price.toPrecision(3)) : "?";
+  return pricing.inCredits ? `~${amount} credits` : `x${amount}`;
+};
+const cheapestFirst = (models: ReadonlyArray<NamedModel>, pricing: Pricing) => {
+  const compare = (a: number, b: number) => (a === b ? 0 : a < b ? -1 : 1);
+  return models.toSorted(
+    (a, b) =>
+      compare(priceOf(a, pricing), priceOf(b, pricing)) ||
+      compare(creditsOf(a, pricing), creditsOf(b, pricing)),
+  );
+};
+
+const FUSION_TIERS = [
+  { key: "fusion-high", fusionTier: "high", id: "hydrafusion" },
+  { key: "fusion-max", fusionTier: "max", id: "hydrafusion-max" },
+];
+
+/** What `--paid` runs: every behaviour, each on the cheapest models that can show it. */
+function paidChecks(
+  catalog: CopilotSdkModelCatalog,
+  named: ReadonlyArray<NamedModel>,
+  pricing: Pricing,
+) {
+  const [first, second] = named;
+  if (first === undefined || second === undefined) return [];
+  const ids = catalog.models.map((model) => model.id);
+  const tunable = named.find(
+    (model) => effortsOf(model).length > 1 && copilotContextTiers(model).length > 0,
+  );
+  const commander = named.find((model) => model.capabilities?.supports?.toolCalls !== false);
+  const successor = named.find((model) => model !== commander);
+  const turns = (...models: ReadonlyArray<NamedModel>) => ({
+    uses: models.map((model) => model.id).join(", "),
+    price: models.reduce((sum, model) => sum + priceOf(model, pricing), 0),
+  });
+  const missing = (reason: string) => ({
+    uses: `nothing: ${reason}`,
+    price: 0,
+    run: Effect.succeed(paidResult([], reason)),
+  });
+  return [
+    { key: "models", ...turns(first, second), run: checkModels([first, second], ids) },
+    { key: "custom", ...turns(first), run: checkCustomModel(first, second, ids) },
+    {
+      key: "options",
+      ...(tunable === undefined
+        ? missing("no model offers both reasoning efforts and Long context")
+        : { ...turns(tunable, tunable), run: checkModelOptions(tunable, ids) }),
+    },
+    {
+      key: "title",
+      uses: `a free utility model; ${first.id} only if that fails`,
+      price: priceOf(first, pricing),
+      run: checkFreeTitle(first),
+    },
+    {
+      key: "reaction",
+      ...(commander === undefined || successor === undefined
+        ? missing("no model can run commands")
+        : {
+            ...turns(commander, commander, successor),
+            run: checkModelAfterReaction(commander, successor, ids),
+          }),
+    },
+    ...FUSION_TIERS.map(({ key, fusionTier, id }) => {
+      const tier = visibleCopilotAutoTiers(catalog.auto).find(
+        (candidate) => candidate.fusionTier === fusionTier || candidate.id === id,
+      );
+      return {
+        key,
+        ...(tier === undefined
+          ? missing("this account does not offer this tier")
+          : {
+              uses: `${MODEL.model}, tier ${tier.displayName}`,
+              price: Number.POSITIVE_INFINITY,
+              run: checkFusion(tier.id),
+            }),
+      };
+    }),
+  ];
+}
+
+/** The catalog with how this account pays for it, which the provider itself has no use for. */
+const readCatalog = Effect.fn("forkLive.readCatalog")(function* () {
+  const path = yield* copilotLaunchCommand(
+    (yield* resolveCommandPath(BINARY || "copilot", { env: process.env })) ?? (BINARY || "copilot"),
+  );
+  return yield* Effect.promise(async () => {
+    const client = new CopilotClient({
+      mode: "coding-agent",
+      runtime: RuntimeConnection.forSpawnedStdio({
+        path,
+        args: [],
+        // Copilot refuses to start with this set, as it is in a shell Copilot itself opened.
+        env: Object.fromEntries(
+          Object.entries(process.env).filter(([key]) => key !== "COPILOT_ASSISTED_APPROVAL"),
+        ),
+      }),
+    });
     try {
       await client.start();
-      return await client.listModels();
+      const [catalog, { units }, { authInfo }] = await Promise.all([
+        client.rpc.models.list({}),
+        client.rpc.models.listTokenPriceUnits({}),
+        client.rpc.account.getCurrentAuth(),
+      ]);
+      const user = authInfo !== undefined && "copilotUser" in authInfo ? authInfo : undefined;
+      const pricing: Pricing = {
+        inCredits:
+          user?.copilotUser?.token_based_billing ??
+          !catalog.models.some((model) => model.billing?.multiplier !== undefined),
+        inNanoCredits: new Set(
+          units.flatMap(({ modelId, unit }) => (unit === "nano_aiu" ? [modelId] : [])),
+        ),
+      };
+      const login = authInfo !== undefined && "login" in authInfo ? authInfo.login : undefined;
+      return { catalog, pricing, login };
     } finally {
       await client.stop().catch(() => undefined);
     }
   });
-  const rows = catalog.models
-    .filter(
-      (model) =>
-        !isCopilotAutoModel(model.id) &&
-        (model.policy === undefined || model.policy.state === "enabled"),
-    )
-    .map((model) => ({
-      id: model.id,
-      multiplier: model.billing?.multiplier ?? Number.POSITIVE_INFINITY,
-      long: copilotContextTiers(model).some((tier) => tier.id === "long_context") ? "long" : "",
-      efforts: (model.supportedReasoningEfforts ?? []).join(","),
-    }))
-    .sort((a, b) => a.multiplier - b.multiplier);
-  if (rows.length === 0) report("INFO", "no named models: this sign-in offers only `auto`");
-  for (const row of rows) {
-    const price = Number.isFinite(row.multiplier) ? `x${row.multiplier}` : "x?";
-    report("INFO", `${row.id.padEnd(32)} ${price.padEnd(6)} ${row.long.padEnd(4)}  ${row.efforts}`);
-  }
 });
 
+/** The innermost cause says what happened; the errors around it only name our own steps. */
+const reasonOf = (cause: Cause.Cause<unknown>) => {
+  console.log(Cause.pretty(cause));
+  return (
+    causeText(cause, " ")
+      .split("[cause]: ")
+      .at(-1)
+      ?.replace(/[\s}]+$/, "") ?? "unknown error"
+  );
+};
+
+/** A check that dies or runs out of time still has a result. */
+const settled = <E, R>(run: Effect.Effect<PaidResult, E, R>) =>
+  run.pipe(
+    Effect.timeoutOrElse({
+      duration: PAID_LIMIT,
+      orElse: () => Effect.succeed(paidResult([`did not finish in ${PAID_LIMIT}`])),
+    }),
+    Effect.catchCause((cause) => Effect.sync(() => paidResult([reasonOf(cause)]))),
+  );
+
+const stopPaid = (detail: string) => {
+  report("FAIL", "start", detail);
+  void tell({ type: "result", key: "start", outcome: "FAIL", detail });
+};
+
+const paid = Effect.gen(function* () {
+  const status = yield* checkStatus({
+    name: "installed CLI: starts, signed in, compatible with the SDK pin",
+  });
+  if (status === undefined) return stopPaid(lastFailure ?? "Copilot is not ready");
+  void tell({ type: "copilot", version: status.version ?? "unknown" });
+  const { catalog, pricing, login } = yield* readCatalog();
+  if (login !== undefined) void tell({ type: "login", login });
+  const usedUp = (status.usageLimits?.windows ?? []).filter(
+    (window) => (window.usedPercent ?? 0) >= 100,
+  );
+  const named = cheapestFirst(
+    catalog.models.filter(
+      (model) =>
+        !isCopilotAutoModel(model.id) &&
+        (model.policy === undefined || model.policy.state === "enabled") &&
+        !usedUp.some(({ modelIds }) => modelIds === undefined || modelIds.includes(model.id)),
+    ),
+    pricing,
+  );
+  const all = paidChecks(catalog, named, pricing);
+  if (all.length === 0) {
+    return stopPaid("this sign-in does not offer two named models with allowance left");
+  }
+  const only = flags.only?.split(",");
+  const unknown = only?.filter((key) => !all.some((check) => check.key === key)) ?? [];
+  if (unknown.length > 0) return stopPaid(`--only names no such check: ${unknown.join(", ")}`);
+  const checks = all.filter(({ key }) => only?.includes(key) ?? true);
+  if (flags.plan) {
+    for (const model of named) {
+      const long = copilotContextTiers(model).length > 0 ? "long" : "";
+      const efforts = effortsOf(model).join(",");
+      const price = formatPrice(priceOf(model, pricing), pricing);
+      report("INFO", `${model.id.padEnd(32)} ${price.padEnd(16)} ${long.padEnd(4)}  ${efforts}`);
+    }
+    for (const { key, uses, price } of checks) {
+      report("INFO", `plan ${key.padEnd(11)} ${formatPrice(price, pricing).padEnd(16)} ${uses}`);
+    }
+    const known = checks.map(({ price }) => price).filter(Number.isFinite);
+    const total = known.reduce((sum, price) => sum + price, 0);
+    report(
+      "INFO",
+      `plan total       ${formatPrice(total, pricing)}${
+        known.length === checks.length
+          ? ""
+          : " plus the lines with ?, which Copilot lists no price for"
+      }`,
+    );
+    return;
+  }
+  void tell({ type: "checks", keys: checks.map(({ key }) => key) });
+  yield* Effect.forEach(
+    checks,
+    ({ key, run }) =>
+      Effect.gen(function* () {
+        const startedAt = yield* Clock.currentTimeMillis;
+        const result = yield* settled<unknown, Effect.Services<typeof run>>(run);
+        const seconds = Math.round(((yield* Clock.currentTimeMillis) - startedAt) / 1000);
+        report(result.outcome, `${key} (${seconds}s)`, result.detail);
+        void tell({ type: "result", key, ...result });
+      }),
+    { concurrency: "unbounded", discard: true },
+  );
+}).pipe(
+  Effect.catchCause((cause) => Effect.sync(() => stopPaid(reasonOf(cause)))),
+  Effect.provide(makeHostLayer(NodeOS.tmpdir())),
+);
+
 const scratchRepository =
-  command === "live" && !flags.includes("--list-models")
-    ? makeScratchRepository()
-    : NodeOS.tmpdir();
+  command === "live" && flags.paid !== true ? makeScratchRepository() : NodeOS.tmpdir();
 
 const live = Effect.gen(function* () {
   const cwd = scratchRepository;
@@ -984,14 +1651,14 @@ const live = Effect.gen(function* () {
   if (status === undefined) {
     return report("SKIP", "all turn checks", "the installed CLI is not ready");
   }
-  if (flags.includes("--steer-only")) return yield* guarded("steer", checkSteer(cwd));
-  if (flags.includes("--edges-only")) {
+  if (flags["steer-only"]) return yield* guarded("steer", checkSteer(cwd));
+  if (flags["edges-only"]) {
     yield* guarded("stop", checkStopBeforeSend(cwd));
     yield* guarded("allow-all", checkAllowAllRestore(cwd));
     return yield* guarded("autopilot", checkAutopilotSteers(cwd));
   }
   yield* guarded("auto", checkAssisted(cwd));
-  if (flags.includes("--auto-only")) return;
+  if (flags["auto-only"]) return;
   yield* guarded("stop", checkStopBeforeSend(cwd));
   yield* guarded("allow-all", checkAllowAllRestore(cwd));
   yield* guarded("full-access", checkUnpromptedMode(cwd));
@@ -1001,13 +1668,7 @@ const live = Effect.gen(function* () {
 }).pipe(Effect.provide(makeHostLayer(scratchRepository)));
 
 const program =
-  command === "dry"
-    ? dry
-    : command === "live"
-      ? flags.includes("--list-models")
-        ? listModels
-        : live
-      : undefined;
+  command === "dry" ? dry : command === "live" ? (flags.paid ? paid : live) : undefined;
 if (program === undefined) {
   console.log("usage: run through `node scripts/fork-check.ts dry|live`");
   process.exit(2);
@@ -1031,5 +1692,6 @@ for (const folder of scratchFolders) {
     // A Copilot process may still hold a file open; the folder is in the system temp directory.
   }
 }
+await tell({ type: "done" });
 // Copilot's child processes can outlive their sessions; do not wait on them.
 process.exit(failed === 0 ? 0 : 1);

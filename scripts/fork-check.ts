@@ -1,11 +1,14 @@
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console -- Standalone git/pnpm wrapper with no Effect runtime.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console, effecttsgo/global-timers -- Standalone git/pnpm wrapper with no Effect runtime.
 // Fork-only tooling (see FORK.md and the fork-* skills). Never include in a pull request to another repository.
 //
 //   node scripts/fork-check.ts status               what is newer upstream, at sensslen, and on npm
 //   node scripts/fork-check.ts verify               checks after merging a release or bumping the SDK
 //   node scripts/fork-check.ts dry                  the SDK's runtime starts; needs no Copilot sign-in
-//   node scripts/fork-check.ts live [--binary <path>] [--auto-only | --steer-only | --edges-only | --list-models]
-//                                                   real turns, or the sign-in's models; needs a sign-in
+//   node scripts/fork-check.ts live [--binary <path>] [--auto-only | --steer-only | --edges-only]
+//                                                   real turns; needs a sign-in
+//   node scripts/fork-check.ts live --paid [--plan] [--only <check,...>]
+//                                                   the checks that need model choice, ending in one
+//                                                   block that says OK or what is wrong; or their cost
 //
 // Output is one line per step plus the tail of any failure, so an agent can run it cheaply.
 import * as NodeChildProcess from "node:child_process";
@@ -13,12 +16,15 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import type { PaidMessage } from "../packages/provider-copilot/src/server/forkLive.ts";
+
 const UPSTREAM = "https://github.com/pingdotgg/t3code";
 const SENSSLEN = "https://github.com/sensslen/t3code";
 const SDK = "@microsoft/copilot-sdk";
 const STABLE = /^v\d+\.\d+\.\d+$/;
 const GAPS_FILE = "scripts/fork-copilot-gaps.txt";
 const CHANGES_FILE = "docs/fork/changes.md";
+const PAID_TIMEOUT_MS = 8 * 60_000;
 const OTHER_PROVIDERS = /\b(kiro|muse|antigravity|opencode|grok|cursor|codex)\b/g;
 
 const root = NodePath.join(import.meta.dirname, "..");
@@ -128,15 +134,33 @@ function fetchRuntime() {
   return { binary: find(), detail: tail(result.out, 8) };
 }
 
+const provider = NodePath.join(root, "packages/provider-copilot");
+const worker = NodePath.join(provider, "src/server/forkLive.ts");
+
+function installedSdk(): { version: string; copilotCliVersion: string } {
+  const pin = sdkPin();
+  const manifest = NodePath.join(provider, "node_modules", SDK, "package.json");
+  if (!NodeFS.existsSync(manifest)) throw new Error("the Copilot SDK is not installed");
+  const sdk = JSON.parse(NodeFS.readFileSync(manifest, "utf8"));
+  if (sdk.version !== pin) {
+    throw new Error(`installed SDK is ${sdk.version}, the pin is ${pin}; install first`);
+  }
+  return sdk;
+}
+
+const workerEnvironment = (sdk: { copilotCliVersion: string }) => ({
+  ...process.env,
+  FORK_EXPECT_CLI: sdk.copilotCliVersion,
+  FORK_MCP_FIXTURE: NodePath.join(root, "scripts/fork-mcp-fixture.mjs"),
+});
+
 /** Runs the checks that need the provider's own code, which only resolves inside its package. */
 function runtimeChecks(mode: "dry" | "live", flags: ReadonlyArray<string>) {
-  const pin = sdkPin();
-  const provider = NodePath.join(root, "packages/provider-copilot");
-  const sdk = JSON.parse(
-    NodeFS.readFileSync(NodePath.join(provider, "node_modules", SDK, "package.json"), "utf8"),
-  );
-  if (sdk.version !== pin) {
-    console.log(`FAIL  installed SDK is ${sdk.version}, the pin is ${pin}; install first`);
+  let sdk: ReturnType<typeof installedSdk>;
+  try {
+    sdk = installedSdk();
+  } catch (error) {
+    console.log(`FAIL  ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;
     return;
   }
@@ -150,21 +174,118 @@ function runtimeChecks(mode: "dry" | "live", flags: ReadonlyArray<string>) {
     return;
   }
 
-  const worker = NodeChildProcess.spawnSync(
-    process.execPath,
-    [NodePath.join(provider, "src/server/forkLive.ts"), mode, ...flags],
-    {
-      cwd: provider,
-      stdio: "inherit",
-      env: {
-        ...process.env,
-        ...(runtime?.binary === undefined ? {} : { FORK_BINARY: runtime.binary }),
-        FORK_EXPECT_CLI: sdk.copilotCliVersion,
-        FORK_MCP_FIXTURE: NodePath.join(root, "scripts/fork-mcp-fixture.mjs"),
-      },
+  const { status } = NodeChildProcess.spawnSync(process.execPath, [worker, mode, ...flags], {
+    cwd: provider,
+    stdio: "inherit",
+    env: {
+      ...workerEnvironment(sdk),
+      ...(runtime?.binary === undefined ? {} : { FORK_BINARY: runtime.binary }),
     },
+  });
+  process.exitCode = status === 0 ? 0 : 1;
+}
+
+/** What the owner passes on by hand, so nothing in it may identify them or their machine. */
+function shareable(text: string, login: string | undefined) {
+  let shared = text
+    .replaceAll(/\s+/g, " ")
+    .replaceAll(/\b[a-z][a-z+.-]*:\/\/\S+/gi, "<link>")
+    .replaceAll(/\S+@\S+\.\w+/g, "<email>")
+    .replaceAll(/(?:\b[a-z]:[\\/]|\\\\|(?<![\w<])\/(?=\w+\/))[^\s"'`]+/gi, "<path>")
+    .replaceAll(
+      /\b(?=[\w:-]*\d)(?:[0-9a-f]{4,}[:-]){2,}[0-9a-f]+\b|\b(?=\w*\d)[0-9a-f]{16,}\b/gi,
+      "<id>",
+    );
+  for (const name of [NodeOS.userInfo().username, NodeOS.hostname(), login]) {
+    if (name) shared = shared.replaceAll(new RegExp(RegExp.escape(name), "gi"), "<private>");
+  }
+  return shared.length > 240 ? `${shared.slice(0, 239)}…` : shared;
+}
+
+/** Ends the worker with the Copilot processes it started, which would go on spending. */
+function endWorker(child: NodeChildProcess.ChildProcess) {
+  if (HOST.startsWith("win32")) run(`taskkill /PID ${child.pid} /T /F`);
+  else child.kill("SIGKILL");
+}
+
+/**
+ * The paid checks run where nobody can look, and what comes back is what the owner passes on. So
+ * this always ends in one block that says OK or what is wrong, also when the worker dies.
+ */
+async function paidChecks(flags: ReadonlyArray<string>) {
+  const log = NodePath.join(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "fork-verify-paid-")),
+    "log.txt",
   );
-  process.exitCode = worker.status === 0 ? 0 : 1;
+  const results = new Map<string, Extract<PaidMessage, { type: "result" }>>();
+  let keys: ReadonlyArray<string> = [];
+  let copilot = "unknown";
+  let login: string | undefined;
+  let done = false;
+  let ending: string | undefined;
+  try {
+    const sdk = installedSdk();
+    const output = NodeFS.openSync(log, "a");
+    const child = NodeChildProcess.spawn(process.execPath, [worker, "live", ...flags], {
+      cwd: provider,
+      stdio: ["ignore", output, output, "ipc"],
+      env: workerEnvironment(sdk),
+    });
+    child.on("message", (message: PaidMessage) => {
+      if (message.type === "line") console.log(message.text);
+      else if (message.type === "copilot") copilot = message.version;
+      else if (message.type === "login") login = message.login;
+      else if (message.type === "checks") keys = message.keys;
+      else if (message.type === "result") results.set(message.key, message);
+      else done = true;
+    });
+    const timer = setTimeout(() => {
+      ending = `stopped at ${PAID_TIMEOUT_MS / 60_000} minutes`;
+      endWorker(child);
+    }, PAID_TIMEOUT_MS);
+    // The last messages can arrive after the exit.
+    const heard = new Promise((resolve) => child.once("disconnect", resolve));
+    const code = await new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", resolve);
+    });
+    clearTimeout(timer);
+    await heard;
+    NodeFS.closeSync(output);
+    if (!done && !results.has("start")) ending ??= `ended early with code ${String(code)}`;
+  } catch (error) {
+    ending = error instanceof Error ? error.message : String(error);
+  }
+
+  const problems = [
+    ...(ending === undefined ? [] : [`run: ${ending}`]),
+    ...[...results.values()].flatMap(({ key, outcome, detail }) =>
+      outcome === "PASS"
+        ? []
+        : [`${key}: ${outcome === "SKIP" ? "not checked, " : ""}${detail ?? "failed"}`],
+    ),
+    ...keys.filter((key) => !results.has(key)).map((key) => `${key}: did not finish`),
+  ];
+  if (problems.length === 0 && results.size === 0) problems.push("run: nothing was checked");
+  process.exitCode = problems.length === 0 ? 0 : 1;
+
+  const partial = flags.some((flag) => flag.startsWith("--only"));
+  if (!partial) problems.push("app: not checked");
+  const { version } = JSON.parse(
+    NodeFS.readFileSync(NodePath.join(root, "apps/desktop/package.json"), "utf8"),
+  );
+  const changed = run("git status --porcelain").out.trim() !== "";
+  const tested = [
+    `T3 Code ${version}`,
+    `commit ${run("git rev-parse --short=10 HEAD").out.trim()}${changed ? " with uncommitted changes" : ""}`,
+    `Copilot ${copilot}`,
+    `SDK ${sdkPin()}`,
+  ].join(", ");
+  console.log(`\nlog: ${log}\n`);
+  console.log(
+    `${problems.length === 0 ? "OK" : "NOT OK"}${partial ? ` (only ${keys.join(", ") || "part of the checks"})` : ""}: ${tested}`,
+  );
+  for (const problem of problems) console.log(shareable(problem, login));
 }
 
 type Step = { name: string; check: () => { ok: boolean; detail?: string } };
@@ -283,10 +404,12 @@ function indent(text: string) {
 const [command, ...rest] = process.argv.slice(2);
 if (command === "status") status();
 else if (command === "verify") verify();
+else if (command === "live" && rest.includes("--paid") && !rest.includes("--plan"))
+  await paidChecks(rest);
 else if (command === "dry" || command === "live") runtimeChecks(command, rest);
 else {
   console.log(
-    "usage: node scripts/fork-check.ts status | verify | dry | live [--binary <path>] [--auto-only | --steer-only | --edges-only | --list-models]",
+    "usage: node scripts/fork-check.ts status | verify | dry | live [--binary <path>] [--auto-only | --steer-only | --edges-only | --paid [--plan] [--only <check,...>]]",
   );
   process.exitCode = 2;
 }

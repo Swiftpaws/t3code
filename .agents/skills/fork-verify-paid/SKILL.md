@@ -1,6 +1,6 @@
 ---
 name: fork-verify-paid
-description: Final acceptance of the latest commit on a Copilot plan with model choice, covering only what fork-verify-free cannot, then the Windows installer build and install. Spends premium requests, so show the owner a plan first. Use when the owner asks to "verify paid", run final acceptance, or build the installer. Fork-only; see FORK.md.
+description: Final acceptance of the latest commit on a Copilot plan with model choice, covering only what fork-verify-free cannot, in at most 15 minutes. Also builds and installs the Windows installer, as a separate step the owner asks for. Spends premium requests, so show the owner a plan first. Use when the owner asks to "verify paid", run final acceptance, or build the installer. Fork-only; see FORK.md.
 ---
 
 # Verify paid
@@ -8,39 +8,60 @@ description: Final acceptance of the latest commit on a Copilot plan with model 
 Runs on a machine whose Copilot sign-in offers model choice, on the latest commit of the working
 branch with a clean tree and dependencies installed.
 
+Whoever fixes a failure cannot see this machine, and nothing is posted anywhere. All the owner passes
+on is your final message, so it is the result block and nothing else.
+
+The checks take at most 15 minutes from the owner's OK: up to 8 for the script, the rest for the
+app. Note the time of the OK. After 13 minutes, stop whatever still runs and write the block. Do not
+investigate a failure or try it again within the run.
+
 ## 1. Plan, then ask
 
-`node scripts/fork-check.ts live --list-models` lists the sign-in's quota and models, cheapest
-first, and spends nothing. If it says only `auto` is offered, stop: this sign-in cannot run these
-checks. Its `premium_interactions` line must stop some models, not every model, unless overage is
-allowed (then none).
+`node scripts/fork-check.ts live --paid --plan` spends nothing. It prints the quota, the models
+cheapest first, and the models and price of each check with the total. If it fails because the
+sign-in offers no two named models, stop: this sign-in cannot run these checks. A
+`premium_interactions` line must stop some models, not every model, unless overage is allowed (then
+none); if it does not, add `quota:` and what it says to the block.
 
-Pick the cheapest model for each check (`x0` costs no premium requests), and for Long context the
-cheapest one marked `long`. Show the owner a short table of each check with its model and
-requests, and the total, then wait for an OK.
+Show the owner the plan lines and add one short turn on the first model listed for the app, then
+wait for an OK.
 
 ## 2. Checks
 
-Only what `fork-verify-free` cannot cover. In the app through the `test-t3-app` skill, on its
-isolated dev state:
+Start both at the same time:
 
-- **Models:** named models are listed; picking one in a thread uses it; switching mid-thread takes
-  effect once Copilot accepts it.
-- **Reasoning effort:** offered for a model that has it; a change applies to the next turn.
-- **Long context:** Default and Long show their sizes; Long shows a cost note when it costs more;
-  Long survives a reasoning-effort change.
-- **Titles:** with Free thread titles on, a new thread gets a title from a utility model; an
-  `auto`-only sign-in lists none.
-- **Custom model names** from Settings can be picked in a running thread.
-- **Model change while Copilot reacts to a finished command:** have Copilot leave a command running,
-  let it end, and pick another model before the follow-up is over. The follow-up finishes and the
-  next message uses the new model. Copilot can postpone such a change, which T3 Code reports as an
-  error.
-- **Copilot High and Max (Fusion):** the reply appears once, without the drafts Copilot throws away.
+- `node scripts/fork-check.ts live --paid`, in the background. It runs every check at once:
+  - `models`: a switch between two named models applies to the next turn;
+  - `custom`: a model named only in Settings can be picked in a running thread;
+  - `options`: a new reasoning effort applies, and Long context stays;
+  - `title`: a free utility model writes the title;
+  - `reaction`: a model picked while Copilot reacts to a finished command is used afterwards;
+  - `fusion-high`, `fusion-max`: the reply appears once, without its drafts.
+- The app, through the `test-t3-app` skill on its isolated dev state, for what only a person sees.
+  In one thread, open the model picker: named models are listed, reasoning effort is offered, and
+  Default and Long show their sizes, Long with a cost note when it costs more. Pick the first model
+  of the plan and send one message; the reply streams. Nothing else belongs here.
 
-## 3. Acceptance, build and install
+## 3. Report
 
-Report each check. If all pass:
+The script ends with the block: `OK` or `NOT OK` with what was tested, then a line for each check
+that failed, was skipped or did not finish. Until you fill it in, it says `NOT OK` and
+`app: not checked`.
+
+- The app was fine: remove the `app` line. If no other line is left, change `NOT OK` to `OK`.
+- The app was not fine, or time ran out: write on that line what you expected and what happened, or
+  what is left unchecked. Leave out names, accounts, paths and links.
+- Change no other line. A skipped check is not a pass.
+
+The block is your whole final message. The log it names above stays on this machine; read it only
+when the owner asks for more. Do not offer or start a build.
+
+After a fix, `--only models,title` runs just those checks again and says so in its block. Ask first:
+it spends requests.
+
+## 4. Build and install, only when the owner asks
+
+Only for a commit whose checks passed, unless the owner says otherwise.
 
 1. Back up the T3 Code data folder (`~/.t3/userdata`) by copying it.
 2. Run `vp run dist:desktop:win:x64`.

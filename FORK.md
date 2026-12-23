@@ -28,14 +28,14 @@ These override `AGENTS.md` where they differ.
 
 ## Workflows
 
-| The owner says                                       | Skill                 |
-| ---------------------------------------------------- | --------------------- |
-| "update to the newest release"                       | `fork-update-release` |
-| "update to the newest SDK"                           | `fork-update-sdk`     |
-| "research other Copilot integrations"                | `fork-research`       |
-| "verify dry"                                         | `fork-verify-dry`     |
-| "verify free"                                        | `fork-verify-free`    |
-| "verify paid", final acceptance, build the installer | `fork-verify-paid`    |
+| The owner says                                         | Skill                 |
+| ------------------------------------------------------ | --------------------- |
+| "update to the newest release"                         | `fork-update-release` |
+| "update to the newest SDK"                             | `fork-update-sdk`     |
+| "research other Copilot integrations"                  | `fork-research`       |
+| "verify dry"                                           | `fork-verify-dry`     |
+| "verify free"                                          | `fork-verify-free`    |
+| "verify paid", final acceptance; "build the installer" | `fork-verify-paid`    |
 
 `node scripts/fork-check.ts status` says whether a release, the SDK or sensslen's branch is newer.
 Order when several are: release, then SDK, then verification.
