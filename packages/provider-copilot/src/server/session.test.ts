@@ -801,6 +801,7 @@ it.effect("answers the commands T3 Code owns without running them in Copilot", (
     for (const [name, input, answer] of [
       ["Allow-All", "off", "Permissions menu"],
       ["yolo", undefined, "Nothing was changed"],
+      ["model", "model-b", "model picker"],
       ["plan", "add a page", "Use Plan mode in the composer"],
       ["fleet", "go", "did not run this"],
       ["every", "list", "3: say hi"],
@@ -820,7 +821,7 @@ it.effect("runs a command Copilot has, and says what came of it", () =>
   Effect.gen(function* () {
     const { fake, session } = yield* openSession({
       savedSandbox: { enabled: true },
-      commands: ["usage", "grilling", "model", "sandbox", "autopilot", "compact"].map((name) => ({
+      commands: ["usage", "grilling", "sandbox", "autopilot", "compact"].map((name) => ({
         name,
         description: "",
       })),
@@ -836,11 +837,6 @@ it.effect("runs a command Copilot has, and says what came of it", () =>
       text: "Used.",
     });
     assert.deepEqual(yield* run("grilling", prompt), { type: "prompt", prompt: "Expanded." });
-    assert.deepEqual(yield* run("model", { kind: "set-model", model: "model-b" }), {
-      type: "model",
-      model: "model-b",
-      text: undefined,
-    });
     assert.deepEqual(yield* run("nonsense", prompt), { type: "unknown" });
     // Copilot saves this setting without changing the open session.
     assert.deepEqual(

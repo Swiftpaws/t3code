@@ -236,12 +236,10 @@ export function gitHubCopilotSlashCommands(
   return [
     COMPACT_SLASH_COMMAND,
     ...commands
-      // T3 Code's own /model is in the same menu and picks the thread's model.
       .filter(
         (command) =>
           command.kind !== "skill" &&
           command.name !== COMPACT_SLASH_COMMAND.name &&
-          command.name !== "model" &&
           t3OwnedCommand(command.name) === undefined,
       )
       .map((command) => ({

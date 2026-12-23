@@ -132,7 +132,6 @@ export type CopilotCommandOutcome =
   | { readonly type: "answer"; readonly text: string | undefined }
   /** `notice` is for the user, next to the reply. */
   | { readonly type: "prompt"; readonly prompt: string; readonly notice?: string }
-  | { readonly type: "model"; readonly model: string; readonly text: string | undefined }
   /** Copilot has no such command, so the message is ordinary text. */
   | { readonly type: "unknown" };
 
@@ -829,6 +828,8 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       switch (owned) {
         case "permissions":
           return "T3 Code decides what Copilot may do. Nothing was changed. Use the thread's Permissions menu to see or change it.";
+        case "model":
+          return "T3 Code sets the model. Nothing was changed. Use the thread's model picker to change it.";
         case "reset-approvals":
           yield* resetApprovals;
           return "Cleared this session's Always allow answers.";
@@ -911,9 +912,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       const text =
         [commandResultText(result), sandboxNotice, autopilotNotice].filter(Boolean).join("\n\n") ||
         undefined;
-      return result.kind === "set-model"
-        ? { type: "model", model: result.model, text }
-        : { type: "answer", text };
+      return { type: "answer", text };
     });
 
     const hintFor = ({ message, errorCode }: Parameters<CopilotSession["explain"]>[0]) => {

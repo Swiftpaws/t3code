@@ -10,11 +10,13 @@ export function slashCommand(text: string) {
 /** Commands T3 Code answers itself, by their native names and aliases. */
 const T3_OWNED_COMMANDS: ReadonlyMap<
   string,
-  "permissions" | "reset-approvals" | "plan" | "fleet" | "schedule"
+  "permissions" | "model" | "reset-approvals" | "plan" | "fleet" | "schedule"
 > = new Map([
   ["allow-all", "permissions"],
   ["yolo", "permissions"],
   ["permissions", "permissions"],
+  ["model", "model"],
+  ["models", "model"],
   ["reset-allowed-tools", "reset-approvals"],
   ["plan", "plan"],
   ["fleet", "fleet"],
@@ -24,7 +26,7 @@ const T3_OWNED_COMMANDS: ReadonlyMap<
 ]);
 
 /**
- * Copilot would change the thread's permissions or plan behind T3 Code, or go on working after the
+ * Copilot would change the thread's settings or plan behind T3 Code, or go on working after the
  * turn ended. A skill with one of these names cannot run: Copilot runs its command instead.
  */
 export const t3OwnedCommand = (name: string) => T3_OWNED_COMMANDS.get(name.toLowerCase());
@@ -72,8 +74,6 @@ export function commandResultText(result: CopilotSdkCommandResult): string | und
       return result.message;
     case "add-timeline-entry":
       return result.entry.text;
-    case "set-model":
-      return result.warning;
     case "select-subcommand":
       return [result.title, ...result.options.map((option) => `- ${option.name}`)].join("\n");
     case "show-dialog":
