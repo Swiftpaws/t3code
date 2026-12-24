@@ -187,103 +187,181 @@ function runtimeChecks(mode: "dry" | "live", flags: ReadonlyArray<string>) {
 
 /** What the owner passes on by hand, so nothing in it may identify them or their machine. */
 function shareable(text: string, login: string | undefined) {
+  // A folder name can hold spaces, so a path runs on to its last separator.
+  const segments = String.raw`(?:[^\\/:*?"'<>|]*[\\/])*[^\s\\/:*?"'<>|,;)]*`;
   let shared = text
     .replaceAll(/\s+/g, " ")
+    // Its last folder is often a full name, which the pattern for paths would cut at the space.
+    .replaceAll(new RegExp(`${RegExp.escape(NodeOS.homedir())}(?![\\w-])`, "gi"), "C:/home")
     .replaceAll(/\b[a-z][a-z+.-]*:\/\/\S+/gi, "<link>")
     .replaceAll(/\S+@\S+\.\w+/g, "<email>")
-    .replaceAll(/(?:\b[a-z]:[\\/]|\\\\|(?<![\w<])\/(?=\w+\/))[^\s"'`]+/gi, "<path>")
+    .replaceAll(/\b(?:gh[a-z]|github_pat)_\w+|\beyJ[\w.-]+|(?<=\bbearer )\S+/gi, "<token>")
+    .replaceAll(new RegExp(String.raw`\b[a-z]:[\\/]${segments}`, "gi"), "<path>")
+    .replaceAll(new RegExp(String.raw`\\\\${segments}`, "g"), "<path>")
+    .replaceAll(new RegExp(String.raw`(?<![\w<>.)])[/~](?=[^\s/]+/)${segments}`, "g"), "<path>")
     .replaceAll(
       /\b(?=[\w:-]*\d)(?:[0-9a-f]{4,}[:-]){2,}[0-9a-f]+\b|\b(?=\w*\d)[0-9a-f]{16,}\b/gi,
       "<id>",
-    );
+    )
+    .replaceAll(/(?<![\w.-])\d{6,}(?![\w-])/g, "<id>");
   for (const name of [NodeOS.userInfo().username, NodeOS.hostname(), login]) {
-    if (name) shared = shared.replaceAll(new RegExp(RegExp.escape(name), "gi"), "<private>");
+    if (!name) continue;
+    // Whole words only, or a user called "max" would hide the name of a check.
+    const whole = new RegExp(`(?<![\\w-])${RegExp.escape(name)}(?![\\w-])`, "gi");
+    shared = shared.replaceAll(whole, "<private>");
   }
-  return shared.length > 240 ? `${shared.slice(0, 239)}…` : shared;
+  return shared.length > 300 ? `${shared.slice(0, 299)}…` : shared;
 }
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** Read before the run, which someone may follow up with a pull. Unreadable is not a reason to stop. */
+function testedVersions() {
+  const read = (value: () => string) => {
+    try {
+      return value();
+    } catch {
+      return "unknown";
+    }
+  };
+  const release = read(
+    () =>
+      JSON.parse(NodeFS.readFileSync(NodePath.join(root, "apps/desktop/package.json"), "utf8"))
+        .version,
+  );
+  const head = run("git rev-parse --short=10 HEAD");
+  const commit = head.ok ? head.out.trim() : "unknown";
+  const changed = run("git status --porcelain").out.trim() !== "";
+  return {
+    source: `T3 Code ${release}, commit ${commit}${changed ? " with uncommitted changes" : ""}`,
+    sdk: read(() => installedSdk().version),
+  };
+}
+
+const ENDING_GRACE_MS = 10_000;
 
 /** Ends the worker with the Copilot processes it started, which would go on spending. */
 function endWorker(child: NodeChildProcess.ChildProcess) {
-  if (HOST.startsWith("win32")) run(`taskkill /PID ${child.pid} /T /F`);
-  else child.kill("SIGKILL");
+  if (HOST.startsWith("win32") && run(`taskkill /PID ${child.pid} /T /F`).ok) return;
+  try {
+    // Outside Windows the worker leads a process group of its own.
+    if (!HOST.startsWith("win32") && child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+  } catch {
+    // The group is already gone.
+  }
+  child.kill("SIGKILL");
+}
+
+/** Runs the worker to its end or the time limit. Returns what was wrong with the run itself. */
+async function runPaidWorker(
+  flags: ReadonlyArray<string>,
+  log: string,
+  listen: (message: PaidMessage) => void,
+) {
+  const sdk = installedSdk();
+  const output = NodeFS.openSync(log, "a");
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  try {
+    const child = NodeChildProcess.spawn(process.execPath, [worker, "live", ...flags], {
+      cwd: provider,
+      stdio: ["ignore", output, output, "ipc"],
+      env: workerEnvironment(sdk),
+      detached: !HOST.startsWith("win32"),
+    });
+    let done = false;
+    let failed = false;
+    let stopping = false;
+    child.on("message", (message: PaidMessage) => {
+      if (message.type === "done") done = true;
+      else listen(message);
+      if (message.type === "result" && message.outcome === "FAIL") failed = true;
+    });
+    // The last messages can arrive after the exit.
+    const heard = new Promise((resolve) => child.once("disconnect", resolve));
+    const ended = new Promise<string | undefined>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", async (code) => {
+        await heard;
+        const expected = done && code === (failed ? 1 : 0);
+        resolve(expected ? undefined : `ended unexpectedly with code ${code}`);
+      });
+    });
+    const stopped = new Promise<string>((resolve) => {
+      timers.push(
+        setTimeout(() => {
+          stopping = true;
+          const reason = `stopped at the limit of ${PAID_TIMEOUT_MS / 60_000} minutes`;
+          endWorker(child);
+          child.once("exit", () => resolve(reason));
+          timers.push(
+            setTimeout(() => {
+              child.unref();
+              if (child.connected) child.disconnect();
+              resolve(`${reason}, but its processes may still run`);
+            }, ENDING_GRACE_MS),
+          );
+        }, PAID_TIMEOUT_MS),
+      );
+    });
+    // On a stop, `ended` settles as well, a moment later than `stopped`.
+    return await Promise.race([ended.then((ending) => (stopping ? stopped : ending)), stopped]);
+  } finally {
+    for (const timer of timers) clearTimeout(timer);
+    NodeFS.closeSync(output);
+  }
 }
 
 /**
  * The paid checks run where nobody can look, and what comes back is what the owner passes on. So
  * this always ends in one block that says OK or what is wrong, also when the worker dies.
  */
-async function paidChecks(flags: ReadonlyArray<string>) {
-  const log = NodePath.join(
-    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "fork-verify-paid-")),
-    "log.txt",
-  );
+async function runPaid(flags: ReadonlyArray<string>) {
+  const { source, sdk } = testedVersions();
   const results = new Map<string, Extract<PaidMessage, { type: "result" }>>();
-  let keys: ReadonlyArray<string> = [];
+  let checks: Extract<PaidMessage, { type: "checks" }>["checks"] = [];
   let copilot = "unknown";
   let login: string | undefined;
-  let done = false;
+  let log = "none";
   let ending: string | undefined;
   try {
-    const sdk = installedSdk();
-    const output = NodeFS.openSync(log, "a");
-    const child = NodeChildProcess.spawn(process.execPath, [worker, "live", ...flags], {
-      cwd: provider,
-      stdio: ["ignore", output, output, "ipc"],
-      env: workerEnvironment(sdk),
-    });
-    child.on("message", (message: PaidMessage) => {
+    const folder = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "fork-verify-paid-"));
+    log = NodePath.join(folder, "log.txt");
+    ending = await runPaidWorker(flags, log, (message) => {
       if (message.type === "line") console.log(message.text);
       else if (message.type === "copilot") copilot = message.version;
       else if (message.type === "login") login = message.login;
-      else if (message.type === "checks") keys = message.keys;
+      else if (message.type === "checks") checks = message.checks;
       else if (message.type === "result") results.set(message.key, message);
-      else done = true;
     });
-    const timer = setTimeout(() => {
-      ending = `stopped at ${PAID_TIMEOUT_MS / 60_000} minutes`;
-      endWorker(child);
-    }, PAID_TIMEOUT_MS);
-    // The last messages can arrive after the exit.
-    const heard = new Promise((resolve) => child.once("disconnect", resolve));
-    const code = await new Promise((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", resolve);
-    });
-    clearTimeout(timer);
-    await heard;
-    NodeFS.closeSync(output);
-    if (!done && !results.has("start")) ending ??= `ended early with code ${String(code)}`;
   } catch (error) {
-    ending = error instanceof Error ? error.message : String(error);
+    ending = messageOf(error);
   }
 
+  const start = results.get("start");
+  const unfinished = checks.filter(({ key }) => !results.has(key));
+  const partial = flags.some((flag) => flag.startsWith("--only"));
   const problems = [
-    ...(ending === undefined ? [] : [`run: ${ending}`]),
-    ...[...results.values()].flatMap(({ key, outcome, detail }) =>
-      outcome === "PASS"
-        ? []
-        : [`${key}: ${outcome === "SKIP" ? "not checked, " : ""}${detail ?? "failed"}`],
+    ...(start?.problems ?? []).map((problem) => `start: ${problem}`),
+    ...(ending === undefined || start !== undefined ? [] : [`run: ${ending}`]),
+    ...checks.flatMap(({ key, models }) =>
+      (results.get(key)?.problems ?? []).map(
+        (problem) => `${key}${models === undefined ? "" : ` (${models})`}: ${problem}`,
+      ),
     ),
-    ...keys.filter((key) => !results.has(key)).map((key) => `${key}: did not finish`),
+    ...unfinished.map(
+      ({ key, models }) =>
+        `${key}${models === undefined ? "" : ` (${models})`}: ${start === undefined ? "did not finish" : "not checked"}`,
+    ),
+    ...(checks.length === 0 && start === undefined ? ["run: no check was started"] : []),
+    ...(partial ? [] : ["app: not checked"]),
   ];
   if (problems.length === 0 && results.size === 0) problems.push("run: nothing was checked");
   process.exitCode = problems.length === 0 ? 0 : 1;
 
-  const partial = flags.some((flag) => flag.startsWith("--only"));
-  if (!partial) problems.push("app: not checked");
-  const { version } = JSON.parse(
-    NodeFS.readFileSync(NodePath.join(root, "apps/desktop/package.json"), "utf8"),
-  );
-  const changed = run("git status --porcelain").out.trim() !== "";
-  const tested = [
-    `T3 Code ${version}`,
-    `commit ${run("git rev-parse --short=10 HEAD").out.trim()}${changed ? " with uncommitted changes" : ""}`,
-    `Copilot ${copilot}`,
-    `SDK ${sdkPin()}`,
-  ].join(", ");
+  const only = checks.map(({ key }) => key).join(", ") || "part of the checks";
   console.log(`\nlog: ${log}\n`);
   console.log(
-    `${problems.length === 0 ? "OK" : "NOT OK"}${partial ? ` (only ${keys.join(", ") || "part of the checks"})` : ""}: ${tested}`,
+    `${problems.length === 0 ? "OK" : "NOT OK"}${partial ? ` (only ${only})` : ""}: ${source}, Copilot ${copilot}, SDK ${sdk}`,
   );
   for (const problem of problems) console.log(shareable(problem, login));
 }
@@ -405,7 +483,7 @@ const [command, ...rest] = process.argv.slice(2);
 if (command === "status") status();
 else if (command === "verify") verify();
 else if (command === "live" && rest.includes("--paid") && !rest.includes("--plan"))
-  await paidChecks(rest);
+  await runPaid(rest);
 else if (command === "dry" || command === "live") runtimeChecks(command, rest);
 else {
   console.log(
