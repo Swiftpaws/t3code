@@ -1,5 +1,7 @@
 import type { PermissionHandler, PermissionRequest } from "@microsoft/copilot-sdk";
 import { assert, describe, it } from "@effect/vitest";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
@@ -656,13 +658,20 @@ describe("GitHubCopilotAdapter Stop", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect("does not send a message stopped while it was prepared", () =>
+  it.effect.each([
+    { name: "a message stopped while it was prepared", text: "go", held: "permissionMode" },
+    {
+      name: "a skill stopped before Copilot gave its prompt",
+      text: "/grilling",
+      held: "invokeCommand",
+    },
+  ] as const)("does not send $name", ({ text, held }) =>
     Effect.gen(function* () {
       // Copilot has nothing to stop, so it says nothing either.
       const { fake, harness, thread, begin, say } = yield* openCopilot();
       const abort = fake.hold("abort");
-      const check = fake.hold("permissionMode");
-      const starting = yield* thread.startTurn("go").pipe(Effect.forkChild);
+      const check = fake.hold(held);
+      const starting = yield* thread.startTurn(text).pipe(Effect.forkChild);
       yield* Effect.promise(() => check.entered);
       const { providerTurn } = yield* harness.awaitEventOf("provider_turn.updated");
       const stop = yield* harness.session
@@ -692,28 +701,79 @@ describe("GitHubCopilotAdapter Stop", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect("stops a message on its way only once Copilot has it", () =>
+  it.effect("ends a turn whose start was given up as it began", () =>
     Effect.gen(function* () {
-      const { fake, harness, thread } = yield* openCopilot({ onAbort: stopsAtOnce });
-      const sending = fake.hold("send");
-      const starting = yield* thread.startTurn("go").pipe(Effect.forkChild);
-      yield* Effect.promise(() => sending.entered);
-      const { providerTurn } = yield* harness.awaitEventOf("provider_turn.updated");
-      const stop = yield* harness.session
-        .interruptTurn({
-          providerThread: thread.currentProviderThread(),
-          providerTurnId: providerTurn.id,
-          ...USER_STOP,
-        })
-        .pipe(Effect.forkChild);
+      const host = yield* ProviderHost.ProviderHost;
+      const publishing = yield* Deferred.make<void>();
+      const canPublish = yield* Deferred.make<void>();
+      const { harness, thread, begin, say } = yield* openCopilot({
+        onAbort: stopsAtOnce,
+        // Showing the sign-in is the last step before the message goes out.
+        onOpen: (copilot) =>
+          copilot.emit(
+            event("session.mcp_servers_loaded", {
+              servers: [{ name: "tracker", status: "needs-auth" }],
+            }),
+          ),
+      }).pipe(
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          settings: {
+            ...host.settings,
+            get: Deferred.succeed(publishing, undefined).pipe(
+              Effect.andThen(Deferred.await(canPublish)),
+              Effect.andThen(host.settings.get),
+            ),
+          },
+        }),
+      );
       yield* settle;
-      assert.notInclude(fake.calls, "abort");
-      sending.release();
-      yield* Fiber.join(stop);
-      yield* Fiber.await(starting);
-      assert.include(fake.calls, "abort");
-      assert.strictEqual((yield* harness.awaitEventOf("turn.terminal")).status, "interrupted");
+      const starting = yield* thread.startTurn("go").pipe(Effect.forkChild);
+      yield* Deferred.await(publishing);
+      yield* Fiber.interrupt(starting);
+      yield* Deferred.succeed(canPublish, undefined);
+      yield* settle;
+      yield* TestClock.adjust("1 second");
+      yield* settle;
+      assert.deepEqual(
+        harness.terminals().map(({ status }) => status),
+        ["interrupted"],
+      );
+      const next = yield* begin("next");
+      say("Next.", { idle: true });
+      assert.strictEqual((yield* next.awaitTerminal()).status, "completed");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each([{ kind: "message" }, { kind: "steer" }] as const)(
+    "stops a $kind on its way only once Copilot has it",
+    ({ kind }) =>
+      Effect.gen(function* () {
+        const { fake, harness, thread, begin } = yield* openCopilot({ onAbort: stopsAtOnce });
+        const running = kind === "steer" ? yield* begin("go") : undefined;
+        const sending = fake.hold("send");
+        const delivery = yield* (
+          running === undefined
+            ? Effect.exit(thread.startTurn("go"))
+            : Effect.exit(running.steer("pivot"))
+        ).pipe(Effect.forkChild);
+        yield* Effect.promise(() => sending.entered);
+        const { providerTurn } = yield* harness.awaitEventOf("provider_turn.updated");
+        const stop = yield* harness.session
+          .interruptTurn({
+            providerThread: thread.currentProviderThread(),
+            providerTurnId: providerTurn.id,
+            ...USER_STOP,
+          })
+          .pipe(Effect.forkChild);
+        yield* settle;
+        assert.notInclude(fake.calls, "abort");
+        sending.release();
+        yield* Fiber.join(stop);
+        yield* Fiber.join(delivery);
+        assert.include(fake.calls, "abort");
+        assert.strictEqual((yield* harness.awaitEventOf("turn.terminal")).status, "interrupted");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("ends a turn stopped just as Copilot had finished", () =>

@@ -138,6 +138,67 @@ describe("GitHubCopilotAdapter rewind and fork", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("finishes a rewind its caller has given up before the next message goes out", () =>
+    Effect.gen(function* () {
+      const { fake, thread, turnOf, rewindTo } = yield* openThread();
+      yield* thread.turn("one");
+      yield* thread.turn("two");
+      const cutting = fake.hold("truncate");
+      const rewinding = yield* rewindTo(turnOf(1)).pipe(Effect.forkChild);
+      yield* Effect.promise(() => cutting.entered);
+      yield* Fiber.interrupt(rewinding);
+      const next = yield* thread.turn("three").pipe(Effect.forkChild);
+      yield* settle;
+      cutting.release();
+      assert.strictEqual((yield* Fiber.join(next)).terminal.status, "completed");
+      // The rewind took "two", and not the message after it.
+      assert.lengthOf(fake.historyOf("copilot-session-1").filter(isPrompt), 2);
+      assert.include(lastSent(fake.calls), "<runtime_info>");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("ends Copilot's process when it does not answer a rewind", () =>
+    Effect.gen(function* () {
+      const { fake, thread, turnOf, rewindTo } = yield* openThread();
+      yield* thread.turn("one");
+      yield* thread.turn("two");
+      const cutting = fake.hold("truncate");
+      const rewinding = yield* rewindTo(turnOf(1)).pipe(Effect.forkChild);
+      yield* Effect.promise(() => cutting.entered);
+      yield* TestClock.adjust("1 second").pipe(
+        Effect.andThen(settle),
+        Effect.repeat({ times: 90 }),
+      );
+      yield* Fiber.join(rewinding);
+      // The cut could still come, and would take what is said from here on.
+      assert.strictEqual(fake.stops(), 1);
+      assert.strictEqual((yield* thread.turn("three")).terminal.status, "completed");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("does not rewind beside an agent Copilot does not stop", () =>
+    Effect.gen(function* () {
+      const { fake, begin, say, turnOf, rewindTo } = yield* openThread({});
+      const first = yield* begin("one");
+      say("One.", { idle: true });
+      yield* first.awaitTerminal();
+      const second = yield* begin("two");
+      const agent = { toolCallId: "agent", agentName: "explore", agentDisplayName: "Explore" };
+      const input = { prompt: "Find", mode: "background" };
+      fake.emit(
+        fakeSdkEvent("tool.execution_start", { ...agent, toolName: "task", arguments: input }),
+      );
+      fake.emit(fakeSdkEvent("subagent.started", { ...agent, executionMode: "background" }));
+      fake.runAgent("agent");
+      fake.emit(fakeSdkEvent("session.error", { errorType: "query", message: "No model" }));
+      yield* second.awaitTerminal();
+      fake.override.cancelTask = async () => false;
+      yield* rewindTo(turnOf(1));
+      assert.strictEqual(fake.stops(), 1);
+      assert.lengthOf(fake.historyOf("copilot-session-1").filter(isPrompt), 1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("starts a new session where the old one no longer has the turn", () =>
     Effect.gen(function* () {
       const { fake, harness, thread, turnOf, rewindTo } = yield* openThread();
@@ -350,9 +411,9 @@ const STORED_HISTORY = [
 ];
 
 /** The stored session as the server opens it, before it says for which thread. */
-const openStoredSession = Effect.fnUntraced(function* () {
+const openStoredSession = Effect.fnUntraced(function* ({ isKept = true } = {}) {
   const { fake, adapter } = yield* makeCopilotFixture({ answer: "Done." });
-  fake.remember(STORED_SESSION, STORED_HISTORY);
+  if (isKept) fake.remember(STORED_SESSION, STORED_HISTORY);
   const harness = yield* AdapterHarness.open(adapter, {
     cwd: "/repo",
     model: MODEL,
@@ -450,6 +511,20 @@ describe("GitHubCopilotAdapter threads stored by an earlier release", () => {
       assert.deepEqual(fake.historyOf(STORED_SESSION), kept);
       assert.deepEqual(fake.historyOf(forked.nativeThreadRef?.nativeId ?? ""), kept);
       assert.strictEqual(thread.currentProviderThread().id, STORED_THREAD.id);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("are rewound also when Copilot no longer has the session", () =>
+    Effect.gen(function* () {
+      const { harness, cuts } = yield* openStoredSession({ isKept: false });
+      const target = storedTurn(1, "ask-1");
+      // The server rewinds without opening the thread first.
+      yield* harness.session.rollbackThread({
+        providerThread: STORED_THREAD,
+        target: rewindToStored(target),
+        providerThreadTurns: [target, storedTurn(4, "ask-4")],
+      });
+      assert.deepEqual(cuts(), ["create:copilot-session-1"]);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

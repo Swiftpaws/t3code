@@ -209,7 +209,10 @@ export interface CopilotSession {
 
 /** One Copilot process. */
 export interface CopilotConnection {
-  readonly connected: () => boolean;
+  /** Until the process is gone or given up. It starts with the first thing it is asked. */
+  readonly isUsable: () => boolean;
+  /** Nothing more goes to this process. `close` ends it. */
+  readonly giveUp: () => void;
   readonly ping: Asked<void>;
   readonly models: Asked<CopilotSdkModelCatalog>;
   readonly open: (options: CopilotSessionOptions) => Asked<CopilotSession>;
@@ -361,7 +364,7 @@ const sessionConfig = (
           {
             ...server,
             tools: ["*"],
-            // The model has to see T3 Code's own tools without searching for them.
+            // T3 Code's server lists its own tools on demand, so Copilot must not defer it as well.
             ...(name === "t3-code" ? { deferTools: "never" as const } : {}),
           },
         ]),
@@ -423,6 +426,8 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
   const live = new Map<string, LiveSession>();
   const closed = yield* Deferred.make<never, CopilotProcessLostError>();
   let isClosing = false;
+  let isGivenUp = false;
+  let hasStarted = false;
   let starting: Promise<void> | undefined;
   let catalog: CopilotSdkModelCatalog = { models: [] };
 
@@ -433,8 +438,12 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
     }
   };
 
+  const giveUp = () => {
+    isGivenUp = true;
+  };
+
   const isLost = (text: string) =>
-    !client.connected() || LOST_SESSION_TEXTS.some((lost) => text.includes(lost));
+    isGivenUp || !client.connected() || LOST_SESSION_TEXTS.some((lost) => text.includes(lost));
 
   const failure = (operation: string, text: string, cause?: unknown) => {
     const detail = text.slice(0, MAX_DETAIL);
@@ -446,7 +455,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
   const call = <A>(
     operation: string,
     run: () => Promise<A>,
-    { limit = REQUEST_LIMIT, namesSession = false } = {},
+    { limit = REQUEST_LIMIT, namesSession = false, isChange = false } = {},
   ) =>
     Effect.tryPromise({
       try: run,
@@ -460,6 +469,8 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
           : error;
       },
     }).pipe(
+      // Also how a call ends that takes too long.
+      Effect.onInterrupt(() => (isChange ? Effect.sync(giveUp) : Effect.void)),
       Effect.timeoutOrElse({
         duration: limit,
         orElse: () =>
@@ -476,13 +487,25 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
   const request: typeof call = (operation, run, limits) =>
     Effect.raceFirst(Deferred.await(closed), call(operation, run, limits));
 
+  /**
+   * Has Copilot change something. A change nobody waits for any more can still happen, and would
+   * then hit whatever the session does next, so the process is not used again.
+   */
+  const change: typeof call = (operation, run, limits) =>
+    Effect.raceFirst(Deferred.await(closed), call(operation, run, { ...limits, isChange: true }));
+
   /** Starts the client once; after a failure the next call tries again. */
   const startClient = () =>
-    (starting ??= client.start().catch((cause: unknown) => {
-      starting = undefined;
-      const mismatch = copilotProtocolMismatchMessage(cause);
-      throw mismatch === undefined ? cause : new Error(mismatch, { cause });
-    }));
+    (starting ??= client.start().then(
+      () => {
+        hasStarted = true;
+      },
+      (cause: unknown) => {
+        starting = undefined;
+        const mismatch = copilotProtocolMismatchMessage(cause);
+        throw mismatch === undefined ? cause : new Error(mismatch, { cause });
+      },
+    ));
   const start = request("start", startClient);
 
   const models = request("start", async () => {
@@ -518,12 +541,11 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
     const mode = request("say which mode it is in", () => sdk.currentMode(), { limit: READ_LIMIT });
     const history = request("read the conversation", () => sdk.history(), { namesSession: true });
     const commands = request("list its commands", () => sdk.commands());
-    const setMode = (next: SdkMode) => request("change the mode", () => sdk.setMode(next));
+    const setMode = (next: SdkMode) => change("change the mode", () => sdk.setMode(next));
 
     const applyPermissionMode = Effect.fnUntraced(function* (next: CopilotPermissionMode) {
       const operation = "change the permission mode";
-      const set = (to: CopilotPermissionMode) =>
-        request(operation, () => sdk.setPermissionMode(to));
+      const set = (to: CopilotPermissionMode) => change(operation, () => sdk.setPermissionMode(to));
       let result = yield* set(next);
       // Managed policy can refuse Assisted, which leaves the CLI where a command put it. Manual
       // still routes the request to the user, and the thread's own mode is kept so it does not
@@ -545,7 +567,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
 
     const resetApprovals = Effect.gen(function* () {
       const operation = "clear its session approvals";
-      const { success } = yield* request(operation, () => sdk.resetSessionApprovals());
+      const { success } = yield* change(operation, () => sdk.resetSessionApprovals());
       if (!success) {
         return yield* failure(operation, "Copilot could not clear its session approvals.");
       }
@@ -555,7 +577,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       input: Parameters<CopilotSdkSession["switchModel"]>[0],
     ) {
       const operation = "change the model";
-      const result = yield* request(operation, () => sdk.switchModel(input));
+      const result = yield* change(operation, () => sdk.switchModel(input));
       if (result.deferred || result.status === "confirmation_required") {
         return yield* failure(
           operation,
@@ -605,7 +627,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
         }
         if (reasoningEffort !== undefined) {
           if (catalogModel()?.supportedReasoningEfforts?.some((id) => id === reasoningEffort)) {
-            yield* request("change the reasoning level", () =>
+            yield* change("change the reasoning level", () =>
               sdk.setReasoningEffort(reasoningEffort),
             );
             model = { ...model, reasoningEffort };
@@ -616,7 +638,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
             isAutoModel(model.modelId ?? "") &&
             visibleAutoTiers(catalog.auto).some(({ id }) => id === autoTier)
           ) {
-            yield* request("change the tier", () => sdk.setAutoTier(autoTier));
+            yield* change("change the tier", () => sdk.setAutoTier(autoTier));
           } else yield* skipOption("tier", autoTier);
         }
         // Selecting the context window already in use would switch the model for nothing.
@@ -647,7 +669,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
     ) =>
       ensurePermissionMode.pipe(
         Effect.andThen(
-          request(operation, async () => {
+          change(operation, async () => {
             if (!isWanted(stillWanted)) return undefined;
             work.isReplying = true;
             // One that never came back belongs to an earlier turn.
@@ -784,7 +806,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
      */
     const applySavedSandbox = Effect.gen(function* () {
       const saved = yield* request("read the sandbox setting", () => client.savedSandbox());
-      const { enabled } = yield* request("apply the sandbox setting", () =>
+      const { enabled } = yield* change("apply the sandbox setting", () =>
         sdk.applySandbox(saved ?? { enabled: false }),
       );
       return `Copilot's sandbox is ${enabled ? "on" : "off"} in this thread.`;
@@ -863,7 +885,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
           reportedMode = undefined;
           const invoked = yield* isReload
             ? reloadSkills
-            : request("run the command", () => sdk.invokeCommand(name, input), {
+            : change("run the command", () => sdk.invokeCommand(name, input), {
                 limit: Duration.infinity,
               }).pipe(
                 Effect.catchIf(isNothingToCompact, () =>
@@ -942,14 +964,14 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
     // its rules still serve `/sandbox enable session`.
     const { sessionChoice } = yield* request("read the sandbox state", () => sdk.sandboxState());
     if (savedSandbox?.enabled === false && !sessionChoice) {
-      yield* request("apply the sandbox setting", () => sdk.applySandbox(savedSandbox));
+      yield* change("apply the sandbox setting", () => sdk.applySandbox(savedSandbox));
     }
     const choice =
       sandboxChoices.get(memoryKey(sessionId)) ??
       (threadId === undefined ? undefined : sandboxChoices.get(memoryKey(threadId)));
     if (choice !== undefined && !sessionChoice) {
       const operation = "restore the thread's sandbox";
-      yield* request(operation, () => sdk.invokeCommand("sandbox", `${choice} session`));
+      yield* change(operation, () => sdk.invokeCommand("sandbox", `${choice} session`));
       const { enabled } = yield* request(operation, () => sdk.sandboxState());
       if (choice === "enable" && !enabled) {
         return yield* failure(operation, "Copilot could not turn this thread's sandbox back on.");
@@ -1046,7 +1068,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
       abortCompaction: request("stop compacting", () => sdk.abortCompaction(), {
         limit: STOP_LIMIT,
       }).pipe(Effect.ignore),
-      compact: request("compact the conversation", () => sdk.compact(), {
+      compact: change("compact the conversation", () => sdk.compact(), {
         limit: Duration.infinity,
       }).pipe(
         Effect.flatMap(({ success }) =>
@@ -1084,7 +1106,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
         if (!boundary.found) return yield* new CopilotTurnMissingError({ sessionId, turnEventId });
         const { nextEventId } = boundary;
         if (nextEventId === undefined) return events;
-        yield* request("rewind the conversation", () => sdk.truncate(nextEventId));
+        yield* change("rewind the conversation", () => sdk.truncate(nextEventId));
         return events.slice(
           0,
           events.findIndex(({ id }) => id === nextEventId),
@@ -1124,7 +1146,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
         // Closing a handle the session was resumed past would close the new one with it.
         if (live.get(sessionId) !== self) return Effect.void;
         live.delete(sessionId);
-        return request("close the session", () => sdk.disconnect(), { limit: READ_LIMIT }).pipe(
+        return change("close the session", () => sdk.disconnect(), { limit: READ_LIMIT }).pipe(
           Effect.ignore,
         );
       }),
@@ -1140,11 +1162,13 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
     const sandbox = yield* request("read the sandbox setting", () => client.savedSandbox());
     const inbox = makeInbox(sessionOptions.deliver);
     const config = sessionConfig(sessionOptions, sandbox, inbox);
-    const sdk = yield* resumedId === undefined
-      ? request("open a session", () => client.createSession(config))
-      : request("resume the session", () => client.resumeSession(resumedId, config), {
-          namesSession: true,
-        });
+    const sdk = yield* (
+      resumedId === undefined
+        ? change("open a session", () => client.createSession(config))
+        : change("resume the session", () => client.resumeSession(resumedId, config), {
+            namesSession: true,
+          })
+    ).pipe(Effect.onError(() => Effect.sync(inbox.leave)));
     const before = live.get(sdk.sessionId);
     return yield* makeSession(sdk, sessionOptions, inbox, resumedId !== undefined, sandbox).pipe(
       Effect.onError(() =>
@@ -1155,7 +1179,7 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
           if (current !== undefined && current === before) return Effect.void;
           current?.leave();
           live.delete(sdk.sessionId);
-          return request("close the session", () => sdk.disconnect(), { limit: READ_LIMIT }).pipe(
+          return change("close the session", () => sdk.disconnect(), { limit: READ_LIMIT }).pipe(
             Effect.ignore,
           );
         }),
@@ -1203,7 +1227,8 @@ export const makeCopilotConnection = Effect.fn("makeCopilotConnection")(function
   yield* Effect.addFinalizer(() => close);
 
   const connection: CopilotConnection = {
-    connected: client.connected,
+    isUsable: () => !isClosing && !isGivenUp && (!hasStarted || client.connected()),
+    giveUp,
     ping: request("respond", () => client.ping(), { limit: PING_LIMIT }).pipe(Effect.asVoid),
     models,
     open: Effect.fn("CopilotConnection.open")((sessionOptions) => openSession(sessionOptions)),

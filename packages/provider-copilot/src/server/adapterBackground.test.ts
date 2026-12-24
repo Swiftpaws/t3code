@@ -1,8 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { RunId, ThreadId } from "@t3tools/contracts";
+import { ChatAttachmentId, type RunId, type ThreadId } from "@t3tools/contracts";
 import { ProviderAdapterTurnStartError } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -66,6 +69,23 @@ describe("GitHubCopilotAdapter commands that outlive their turn", () => {
       assert.deepEqual(listed(), ["run a", "run b"]);
       assert.isTrue(yield* isPending);
       assert.strictEqual(harness.providerTurns()[0]?.nativeTurnRef?.nativeId, "end:STARTED");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("ends the turn although Copilot did not list them the first time", () =>
+    Effect.gen(function* () {
+      const { fake, begin, say, listed } = yield* openThread();
+      const turn = yield* begin("start it");
+      fake.runShells("a");
+      yield* settle;
+      fake.override.tasks = async () => {
+        delete fake.override.tasks;
+        throw new Error("Request session.tasks.list failed with message: busy");
+      };
+      say("STARTED");
+      yield* pass(5);
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "completed");
+      assert.deepEqual(listed(), ["run a"]);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -481,6 +501,24 @@ describe("GitHubCopilotAdapter replies Copilot starts by itself", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("ends Copilot's process when it does not stop such a reply", () =>
+    Effect.gen(function* () {
+      const { fake, thread, offers } = yield* openWithCommands("a");
+      fake.runShells();
+      fake.emit(shellCompleted("a"));
+      fake.emit(event("assistant.turn_start"));
+      yield* settle;
+      fake.override.abort = async () => {
+        throw new Error("Request session.abort failed with message: busy");
+      };
+      yield* offers[0]!.clearIfCurrent!();
+      yield* settle;
+      yield* thread.startTurn("next");
+      yield* fake.message(2);
+      assert.deepEqual([fake.starts(), fake.stops()], [2, 1]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("withdraws the offer on Stop", () =>
     Effect.gen(function* () {
       const { fake, turn, offers, ask, isCurrent, isPending } = yield* openWithCommands("a", "b");
@@ -681,6 +719,48 @@ describe("GitHubCopilotAdapter process exit", () => {
       );
       assert.deepEqual(thread.currentProviderThread().nativeThreadRef, nativeThreadRef);
       assert.lengthOf(harness.terminals(), 3);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("does not start a turn when Copilot exits while an attachment is read", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const host = yield* ProviderHost.ProviderHost;
+      const reading = yield* Deferred.make<void>();
+      const canRead = yield* Deferred.make<void>();
+      const { fake, thread, begin, say } = yield* openCopilot().pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fileSystem,
+          readFile: (path) =>
+            Deferred.succeed(reading, undefined).pipe(
+              Effect.andThen(Deferred.await(canRead)),
+              Effect.andThen(fileSystem.readFile(path)),
+            ),
+        }),
+      );
+      const image = {
+        type: "image" as const,
+        id: ChatAttachmentId.make("shot"),
+        name: "shot.png",
+        mimeType: "image/png",
+        sizeBytes: 2,
+      };
+      yield* fileSystem.writeFileString(host.resolveAttachmentPath(image)!, "hi");
+      const first = yield* begin("one");
+      // Work left running has the adapter look whether Copilot is still there.
+      fake.runShells("server");
+      say("ONE");
+      yield* first.awaitTerminal();
+      const starting = yield* thread
+        .startTurn("two", { attachments: [image] })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* Deferred.await(reading);
+      fake.disconnect();
+      yield* noticeExit;
+      yield* Deferred.succeed(canRead, undefined);
+      const error = yield* Fiber.join(starting);
+      assert.isTrue(error._tag === "ProviderAdapterTurnStartError" && error.refusedBeforePrompt);
+      yield* begin("three");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

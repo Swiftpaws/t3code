@@ -425,6 +425,11 @@ describe("GitHubCopilotAdapter settings", () => {
       delete fake.override.setMode;
       yield* thread.turn("eight", { modelSelection: auto });
       assert.deepEqual(seen.at(-1), last);
+      // A message refused in Plan does not keep the thread there.
+      yield* thread.turn("nine", { modelSelection: auto, runtimePolicy: plan });
+      yield* refuse({ modelSelection: select("gone") });
+      yield* thread.turn("ten", { modelSelection: auto });
+      assert.deepEqual(seen.at(-1), last);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -761,6 +766,24 @@ describe("GitHubCopilotAdapter steering", () => {
       fake.emit(event("session.error", error));
       const { status, failure } = yield* turn.awaitTerminal();
       assert.deepEqual([status, failure?.message], ["failed", "No model"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("goes back to the server when its sender is gone, unless Copilot reads it", () =>
+    Effect.gen(function* () {
+      const { fake, harness, begin, say } = yield* openCopilot();
+      const states = () => harness.eventsOf("steer.updated").map(({ status }) => status);
+      const turn = yield* begin("go");
+      const steer = yield* turn.steer("pivot now").pipe(Effect.forkChild);
+      const { messageId } = yield* fake.message(2);
+      yield* settle;
+      yield* Fiber.interrupt(steer);
+      yield* settle;
+      assert.deepEqual(states(), ["pending"]);
+      fake.read(messageId, "steering");
+      say("Pivoted.", { idle: true });
+      yield* turn.awaitTerminal();
+      assert.deepEqual(states(), ["pending", "completed"]);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
