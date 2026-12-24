@@ -146,7 +146,7 @@ it.each([
     .mockImplementation(async (config) => session(config.workingDirectory));
   using resume = vi.spyOn(CopilotClient.prototype, "resumeSession").mockResolvedValue(session());
   using _delete = vi.spyOn(CopilotClient.prototype, "deleteSession").mockResolvedValue(undefined);
-  const client = makeCopilotSdkClient({ command: "copilot", args: [], env: {} });
+  const client = makeCopilotSdkClient({ command: "copilot", env: {} });
   const config = {
     workingDirectory: "/plain",
     enableConfigDiscovery: true,

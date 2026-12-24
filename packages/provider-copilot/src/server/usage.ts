@@ -219,7 +219,7 @@ export const gitHubCopilotUsageFormat: TranscriptUsageFormat<CopilotScanStateTyp
   },
 };
 
-export function resolveCopilotSessionStateDir(
+function resolveCopilotSessionStateDir(
   environment: NodeJS.ProcessEnv,
   hostHome: string,
   platform: NodeJS.Platform,

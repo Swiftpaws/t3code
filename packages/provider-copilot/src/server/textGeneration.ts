@@ -48,7 +48,6 @@ export function makeGitHubCopilotTextGeneration(input: {
     }
     const client = makeClient({
       command: yield* copilotLaunchCommand(command),
-      args: [],
       env: input.environment,
     });
     // Off unless the user turns it on: the free model adds a wait when it is slow or unusable.

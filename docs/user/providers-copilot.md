@@ -17,8 +17,8 @@ If `copilot` is not on your `PATH`, set **Binary path** in the provider's settin
 
 Send a follow-up while Copilot works, with or without images. Copilot reads it before its next
 step and changes course in the same turn; nothing it is running is stopped. Use **Stop** to end the
-turn instead. A skill you pick waits in the
-queue until the turn ends, because Copilot runs skills only between turns.
+turn instead. A skill you pick waits in the queue until the turn ends, because Copilot runs skills
+only between turns.
 
 A steer uses the running turn's permissions, even when it has to wait for that turn to end. If you
 choose looser **Permissions** while Copilot works, they apply from your next message after that turn.
@@ -117,13 +117,8 @@ The Usage page shows what Copilot charged in AI credits, with the amount in doll
 Totals across providers are in dollars, and so is an amount T3 Code partly had to estimate or that uses
 prices you set.
 
-T3 Code reads your Copilot account quota and reset dates directly from the Copilot SDK
-(`account.getQuota`) and parses local Copilot session transcripts under
-`~/.copilot/session-state/*/events.jsonl` (or under `COPILOT_HOME` when you set it) for the Usage
-dashboard.
-
-T3 Code session instructions are appended via the Copilot SDK `systemMessage` hook rather than
-prepended to the first user message.
+T3 Code reads your quota and reset dates from Copilot, and your usage from Copilot's local session
+files (in `COPILOT_HOME` if you set it).
 
 Your own Copilot skills, custom agents and the hooks in your Copilot home (`~/.copilot/skills`,
 `~/.copilot/agents`, `~/.copilot/hooks`) load in T3 Code threads, as does GitHub's built-in MCP

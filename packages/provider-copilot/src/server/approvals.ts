@@ -22,7 +22,7 @@ export interface ApprovalCard {
   readonly options: ReadonlyArray<ProviderApprovalOption>;
 }
 
-export type ApprovalDecision =
+type ApprovalDecision =
   | { readonly type: "answer"; readonly result: PermissionRequestResult }
   | {
       readonly type: "ask";

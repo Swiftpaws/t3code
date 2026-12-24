@@ -81,7 +81,7 @@ export type CopilotSdkTask = Awaited<
   ReturnType<CopilotSession["rpc"]["tasks"]["list"]>
 >["tasks"][number];
 
-export interface CopilotSdkSandboxState {
+interface CopilotSdkSandboxState {
   readonly enabled: boolean;
   /** Set while a `/sandbox … session` choice is in force. */
   readonly sessionChoice: boolean;
@@ -697,7 +697,6 @@ export function resolveQuotaResetDate(input: {
 
 export function makeCopilotSdkClient(input: {
   readonly command: string;
-  readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv | undefined;
 }): CopilotSdkClient {
   let loaded: CopilotClient | undefined;
@@ -711,7 +710,6 @@ export function makeCopilotSdkClient(input: {
       mode: "coding-agent",
       runtime: RuntimeConnection.forSpawnedStdio({
         path: input.command,
-        args: [...input.args],
         // Copilot drops `enableMcpApps` unless this override or its own rollout flag is on.
         env: { ...definedEnvironment(input.env ?? {}), COPILOT_MCP_APPS: "true" },
       }),

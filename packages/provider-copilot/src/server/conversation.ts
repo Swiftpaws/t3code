@@ -36,7 +36,7 @@ const isProvisional = (event: SessionEvent) =>
 
 type TextKind = "assistant" | "reasoning";
 
-export type ReplyChange =
+type ReplyChange =
   | {
       readonly type: "text";
       readonly kind: TextKind;
@@ -315,7 +315,7 @@ const USER_REQUEST =
 const RUNTIME_INFO = /\r?\n\r?\n<runtime_info>[\s\S]*$/;
 
 /** The user's own text out of a prompt in Copilot's history, where T3 Code wrapped it. */
-export const withoutT3Instructions = (prompt: string) => {
+const withoutT3Instructions = (prompt: string) => {
   const told = prompt.replace(APP_NOTES, "");
   return (
     USER_REQUEST.exec(told)?.[1] ?? told.replace(T3_INSTRUCTIONS, "").replace(RUNTIME_INFO, "")

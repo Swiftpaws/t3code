@@ -14,7 +14,7 @@ import type {
 
 type SessionConfig = Parameters<CopilotSdkClient["createSession"]>[0];
 
-export type FakeSentMessage = Parameters<CopilotSdkSession["send"]>[0] & {
+type FakeSentMessage = Parameters<CopilotSdkSession["send"]>[0] & {
   readonly messageId: string;
 };
 

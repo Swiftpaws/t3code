@@ -87,7 +87,7 @@ export interface CopilotSettings {
   readonly permissionMode?: CopilotPermissionMode;
 }
 
-export type CopilotMcpServers = Readonly<Record<string, MCPServerConfig>>;
+type CopilotMcpServers = Readonly<Record<string, MCPServerConfig>>;
 
 export interface CopilotSessionOptions {
   readonly cwd: string;
@@ -128,7 +128,7 @@ export interface CopilotTasks {
   readonly agentRunning: boolean;
 }
 
-export type CopilotCommandOutcome =
+type CopilotCommandOutcome =
   | { readonly type: "answer"; readonly text: string | undefined }
   /** `notice` is for the user, next to the reply. */
   | { readonly type: "prompt"; readonly prompt: string; readonly notice?: string }
@@ -137,7 +137,7 @@ export type CopilotCommandOutcome =
 
 type Asked<A> = Effect.Effect<A, CopilotFailure>;
 
-export interface CopilotMcp {
+interface CopilotMcp {
   /** `undefined` when the session has no server of this name. */
   readonly status: (server: string) => Asked<string | undefined>;
   /** The page to approve on; `undefined` when saved credentials already connected the server. */

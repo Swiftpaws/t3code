@@ -18,6 +18,7 @@ import {
   type RuntimeRequestId,
   type ThreadId,
   mcpServerVariableRecord,
+  ProviderSetupError,
   RUN_STOPPED_BY_USER_REASON,
 } from "@t3tools/contracts";
 import {
@@ -108,7 +109,7 @@ import {
 } from "./copilotSdkClient.ts";
 import {
   type CopilotFailure,
-  type CopilotProcessLostError,
+  CopilotProcessLostError,
   isCopilotFailure,
   isUsageLimit,
 } from "./errors.ts";
@@ -178,7 +179,7 @@ type InboundOf<Type extends CopilotInbound["type"]> = Extract<
   { readonly type: Type }
 >;
 
-export interface GitHubCopilotAdapterOptions {
+interface GitHubCopilotAdapterOptions {
   readonly instanceId: ProviderInstanceId;
   readonly settings: GitHubCopilotSettings;
   readonly environment: NodeJS.ProcessEnv;
@@ -436,11 +437,14 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
     // The SDK only checks that the file exists, so it never searches PATH itself.
     const command = yield* findCommand(binary, environment);
     if (command === null) {
-      return yield* protocolError(`Could not find the GitHub Copilot CLI \`${binary}\`.`);
+      return yield* new ProviderSetupError({
+        instanceId,
+        operation: "runtime",
+        detail: `Could not find the GitHub Copilot CLI \`${binary}\`.`,
+      });
     }
     return makeCopilotSdkClient({
       command: yield* copilotLaunchCommand(command),
-      args: [],
       env: environment,
     });
   });
@@ -3110,9 +3114,11 @@ export const makeGitHubCopilotAdapter = Effect.fn("makeGitHubCopilotAdapter")(fu
           if (!isAwaited()) return;
           // Copilot can have gone since the thread was loaded.
           if (openThread !== thread || !isAlive(thread)) {
-            return yield* refuse(protocolError(STOPPED_UNEXPECTEDLY), {
-              refusedBeforePrompt: true,
+            const cause = new CopilotProcessLostError({
+              operation: "take the message",
+              detail: STOPPED_UNEXPECTEDLY,
             });
+            return yield* refuse(cause, { refusedBeforePrompt: true });
           }
           // An old follow-up can come late, when its reply was shown or dropped.
           const reply = isReport && held?.messageId !== message.messageId ? undefined : held;

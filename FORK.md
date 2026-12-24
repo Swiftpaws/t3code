@@ -60,4 +60,7 @@ everything the fork adds; `git log --first-parent` is its history.
 ## Fork-only files
 
 Never in a pull request to another repository: anything named `fork*` in any case, `docs/fork/`,
-`README.md`, and the fork lines in `AGENTS.md`, `CLAUDE.md`, `.gitignore` and `knip.jsonc`.
+`README.md`, the fork lines in `AGENTS.md`, `CLAUDE.md`, `.gitignore` and `knip.jsonc`, the build
+commit in Settings (`branding.ts`, `AboutVersionTitle.tsx`, `settingsSearch.ts`, `vite.config.ts`
+and `src/vite-env.d.ts` in `apps/web`), and the version bumps in the desktop, server, web and
+contracts `package.json`.

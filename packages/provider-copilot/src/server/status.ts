@@ -1,6 +1,5 @@
 import {
   type ModelCapabilities,
-  ProviderDriverKind,
   type ServerProvider,
   type ServerProviderAuth,
   type ServerProviderModel,
@@ -55,6 +54,7 @@ import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 import sdkManifest from "../../node_modules/@microsoft/copilot-sdk/package.json" with { type: "json" };
 import type { GitHubCopilotSettings } from "../settings.ts";
 import { t3OwnedCommand } from "./commands.ts";
+import { GITHUB_COPILOT_PROVIDER } from "./capabilities.ts";
 import {
   copilotLaunchCommand,
   copilotProtocolMismatchMessage,
@@ -73,7 +73,6 @@ class GitHubCopilotProbeError extends Schema.TaggedError<GitHubCopilotProbeError
   { cause: Schema.Defect() },
 ) {}
 
-const DRIVER_KIND = ProviderDriverKind.make("githubCopilot");
 const PRESENTATION = {
   displayName: "GitHub Copilot",
   supportedRuntimeModes: ["approval-required", "auto", "full-access"],
@@ -85,7 +84,6 @@ const BUILT_IN_MODELS: ReadonlyArray<ServerProviderModel> = [
 const VERSION_PROBE_TIMEOUT_MS = 10_000;
 const LOGIN_HINT = "Run `copilot login`.";
 
-/** Only the models this account can use, each with its own reasoning levels. */
 const REASONING_LABELS: ReadonlyMap<string, string> = new Map([
   ["none", "None"],
   ["low", "Low"],
@@ -294,7 +292,7 @@ const snapshot = (
   slashCommands: ReadonlyArray<ServerProviderSlashCommand> = [COMPACT_SLASH_COMMAND],
 ): ServerProviderDraft => ({
   ...buildServerProvider({
-    driver: DRIVER_KIND,
+    driver: GITHUB_COPILOT_PROVIDER,
     presentation: PRESENTATION,
     enabled: settings.enabled,
     checkedAt,
@@ -392,7 +390,7 @@ export const readGitHubCopilotAccount = (
     return { auth, models, commands, quota };
   });
 
-export const readGitHubCopilotQuota = (client: CopilotSdkClient, environment: NodeJS.ProcessEnv) =>
+const readGitHubCopilotQuota = (client: CopilotSdkClient, environment: NodeJS.ProcessEnv) =>
   withCopilotSdkProbe(client, environment, async (sdk) => {
     await sdk.start();
     const auth = await sdk.authStatus();
@@ -474,7 +472,7 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
         : brokenVersionDetail({
             name: "GitHub Copilot CLI",
             version,
-            advisory: yield* compatibility(DRIVER_KIND, version),
+            advisory: yield* compatibility(GITHUB_COPILOT_PROVIDER, version),
           });
     if (broken !== undefined) {
       return snapshot(settings, checkedAt, {
@@ -490,7 +488,6 @@ export const checkGitHubCopilotProviderStatus = Effect.fn("checkGitHubCopilotPro
     const account = yield* readGitHubCopilotAccount(
       makeClient({
         command: launch,
-        args: [],
         env: environment,
       }),
       environment,
@@ -551,7 +548,7 @@ export const checkGitHubCopilotUsageLimits = Effect.fn("checkGitHubCopilotUsageL
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const launch = yield* resolveCopilotLaunch(settings, environment);
   const result = yield* readGitHubCopilotQuota(
-    makeClient({ command: launch, args: [], env: environment }),
+    makeClient({ command: launch, env: environment }),
     environment,
   ).pipe(Effect.result);
   if (Result.isFailure(result) || Option.isNone(result.success)) {
@@ -577,7 +574,7 @@ export const checkGitHubCopilotSkills = Effect.fn("checkGitHubCopilotSkills")(fu
 > {
   const launch = yield* resolveCopilotLaunch(settings, environment);
   const found = yield* withCopilotSdkProbe(
-    makeClient({ command: launch, args: [], env: environment }),
+    makeClient({ command: launch, env: environment }),
     environment,
     async (sdk) => {
       await sdk.start();

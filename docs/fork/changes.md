@@ -99,6 +99,10 @@ merge conflict in its files, and before porting something that touches it. Paths
   and a rewind is refused until then. Other systems have only Copilot's word. Commands Copilot
   starts detached count too, though it neither waits for them nor reports their end. Closing a
   thread leaves those running, because outliving the session is what they are for.
+- **A change Copilot leaves unanswered costs its process** (`change` in `session.ts`, `lose` in
+  `adapter.ts`). After a timeout or a cancelled call nobody knows whether Copilot made the change, so
+  the next turn could run with the wrong model, mode or permissions. The same goes for an agent it
+  will not stop. The next message opens the session in a new process.
 - **`/autopilot` stays on until it is sent again**, as in Copilot. It is the only way into Autopilot
   from T3 Code, so it is not blocked like `/plan`; the reply says that it stays on.
 - **Fusion drafts are not shown** (`isProvisional` in `conversation.ts`). A Fusion
@@ -116,9 +120,18 @@ merge conflict in its files, and before porting something that touches it. Paths
   `apps/server` (sessions scanned before charges were read are read again),
   `ProviderTurnStartService` and `Orchestrator` in `apps/server` (a session the provider rewound
   itself keeps its history instead of starting empty), `CheckpointRollbackService` (says when a
-  rewind was refused because a command still runs), `canStopNativeSubagent` in `packages/contracts`
-  (a provider says for each subagent whether Stop reaches it), and in the web app, emptied task
-  lists and the **Turn on** button beside a turned-off MCP server.
+  rewind was refused because a command still runs), `nativeSessionLost` on the turn start error in
+  `packages/provider-core` (the server then goes on in a new session), `snapshotMcpApp` in its
+  `ProviderHost` (stores the page of an MCP app with the thread), `costReported` in
+  `packages/shared` (tells the amounts Copilot recorded from estimates), `canStopNativeSubagent` in
+  `packages/contracts` (a provider says for each subagent whether Stop reaches it), and in the web
+  app, emptied task lists and the **Turn on** button beside a turned-off MCP server.
+- **Permissions belong to the thread in the web app**, for every provider. A steer does not save the
+  thread's settings (`persistNextTurnSettings`), because changing them can detach the session. A
+  choice made while a queued message is edited goes to the thread (`threadDraftTarget`).
+- **The Windows installer's file limit leaves out `server-compile-cache`**
+  (`scripts/build-desktop-artifact.ts`). It came with the first provider commit. Try upstream's
+  version at the next installer build, and drop ours if that passes.
 - **Settings names the exact build.** About shows the commit after the version
   (`apps/web/vite/forkBuild.ts`): the T3 Code version alone is the same for every build of the fork
   between two releases. The Copilot provider's page shows the bundled SDK beside the installed CLI
@@ -155,12 +168,11 @@ Checked by `fork-update-sdk` and `fork-research` before proposing anything again
   commands, and session totals for CLIs that recorded no usage per call.
 - From SDK 2.0.16:
   - `acceptAssistedApproval()`: it labels an answer as Assisted's; without it Copilot records the
-    answer as the user's. The shared approval path cannot tell an automatic yes from a person's.
+    answer as the user's.
   - Instruction files from a thread's extra folders (`includeAdditionalDirectories`): off in
     Copilot by default, and every request would carry them.
   - Escalate & Fix, Fusion feedback and parking a blocked Autopilot approval: experimental, and
     each needs UI or a suspend and resume T3 Code does not have.
-
 - Fixes for other ACP agents that went with the shared ACP changes, in `0237f47951`: live command
   output, no empty row for a reply the agent takes back, and a stopped subagent shown as stopped.
   Copilot no longer needs them.

@@ -318,7 +318,7 @@ const openThread = Effect.fn("forkLive.openThread")(function* (input: {
     environment: input.environment ?? process.env,
     continuationRequests: { offer: () => Effect.asVoid(Deferred.succeed(reacted, undefined)) },
     makeClient: (env) => {
-      const client = makeCopilotSdkClient({ command, args: [], env });
+      const client = makeCopilotSdkClient({ command, env });
       return {
         ...client,
         listModels: async () => {
@@ -799,7 +799,6 @@ const dry = guarded(
     if (BINARY === "") return report("FAIL", DRY_NAME, "FORK_BINARY is not set");
     const client = makeCopilotSdkClient({
       command: yield* copilotCommand,
-      args: [],
       env: process.env,
     });
     yield* Effect.promise(async () => {
